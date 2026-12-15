@@ -1,0 +1,25 @@
+name: Bug report
+description: Describe a problem with Glint on Windows.
+title: "[Bug] "
+body:
+  - type: input
+    id: environment
+    attributes:
+      label: Glint version and Windows build
+      description: Include display count and scaling if the issue involves layout or motion.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: How can we reproduce this?
+      description: Include the starting state, exact actions and how often the problem occurs.
+    validations:
+      required: true
+  - type: textarea
+    id: behavior
+    attributes:
+      label: What happened and what did you expect?
+      description: Use demo data for captures. Omit account names, networks and personal notifications.
+    validations:
+      required: true

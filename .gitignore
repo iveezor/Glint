@@ -1,0 +1,36 @@
+# Local builds and portable distributions
+/target/
+/dist/
+/artifacts/
+*.exe
+*.pdb
+*.msi
+*.zip
+*.tmp
+*.log
+/SHA256.txt
+
+# Preferences, captures and machine-local data
+.env
+.env.*
+*.pfx
+*.key
+*.pem
+*.raw
+*.dmp
+*.etl
+*.mp4
+/dock.txt
+/today.txt
+/display.txt
+/autohide.txt
+/taskbar.txt
+/native-start.txt
+/position.txt
+
+# Editors and Explorer
+/.vs/
+/.vscode/
+/.idea/
+Thumbs.db
+[Dd]esktop.ini

@@ -1,0 +1,434 @@
+//! Input and data binding for Quick settings.
+use crate::{
+    audio::{Channel, Edit},
+    devices::Update,
+    flyout::Owner,
+    model::Action,
+    paint::Box2,
+    panel,
+    quick::{self, Command, Page},
+    App, QUICK_NOTICE, REFRESH,
+};
+use std::time::Instant;
+use windows::{
+    core::Result,
+    Win32::UI::Input::KeyboardAndMouse::{GetCapture, ReleaseCapture, SetCapture},
+};
+use Page::*;
+
+#[derive(Copy, Clone)]
+pub struct Drag {
+    channel: Channel,
+    start: f32,
+    width: f32,
+}
+
+impl App {
+    pub fn in_controls(&self) -> bool {
+        self.v
+            .fly
+            .as_ref()
+            .is_some_and(|f| f.owner == Owner::Controls)
+    }
+    fn paint_status(&self) -> Result<()> {
+        self.v
+            .scene
+            .paint(&self.v.status, |c| panel::tray(c, &self.s.quick))
+    }
+    pub fn paint_controls(&mut self, transition: bool) -> Result<()> {
+        if !self.in_controls() {
+            return Ok(());
+        }
+        self.s.quick.validate_index();
+        if transition {
+            self.v.clear_lens();
+        }
+        let scene = &self.v.scene;
+        if let Some(f) = &mut self.v.fly {
+            if transition {
+                f.navigate(scene, None)?;
+            }
+            f.draw(scene, &self.s)?;
+        }
+        Ok(())
+    }
+    pub fn query_devices(&mut self) {
+        let show = self.in_controls();
+        let q = &self.s.quick;
+        if let Some(d) = &mut self.devices {
+            if self.drag.is_none() {
+                d.audio(show, show && q.page == Mixer, false, None);
+                if show && q.page == Main {
+                    d.light(None, false);
+                }
+            }
+            if q.changing.is_none() {
+                // Only query connected accessories on demand. No discovery while tucked.
+                let detail = show
+                    && (q.page == Bluetooth
+                        || (q.page == Main
+                            && q.last_devices.is_none_or(|t| t.elapsed().as_secs() >= 12)));
+                d.wireless(detail);
+            }
+        }
+    }
+    fn message(&mut self, text: &'static str) -> Result<()> {
+        self.s.quick.message = text;
+        self.v.timer(QUICK_NOTICE, 3400);
+        self.paint_controls(false)
+    }
+    pub fn device_updates(&mut self) -> Result<()> {
+        let mut tray = false;
+        let mut redraw = false;
+        let mut note = None;
+        let mut refresh = false;
+        while let Some(update) = self.devices.as_ref().and_then(|d| d.next()) {
+            let q = &mut self.s.quick;
+            match update {
+                Update::Audio(mut sound, full, mixer, error) => {
+                    note = error.or(note);
+                    if self
+                        .drag
+                        .is_some_and(|drag| drag.channel != Channel::Brightness)
+                    {
+                        continue;
+                    }
+                    if !full {
+                        sound.mic = q.sound.mic.clone();
+                    }
+                    if !mixer {
+                        sound.apps = std::mem::take(&mut q.sound.apps);
+                    }
+                    tray |= sound.output != q.sound.output;
+                    let mic_changed = sound.mic != q.sound.mic;
+                    let apps_changed = if !mixer {
+                        false
+                    } else {
+                        sound.apps != q.sound.apps || !q.mixer_ready
+                    };
+                    redraw |= match q.page {
+                        Sound => tray || mic_changed || !q.sound_ready,
+                        Main => tray || !q.sound_ready,
+                        Mixer => apps_changed,
+                        _ => false,
+                    };
+                    q.sound = sound;
+                    q.sound_ready = true;
+                    q.mixer_ready |= mixer;
+                }
+                Update::Light(level, error) => {
+                    note = error.or(note);
+                    if self
+                        .drag
+                        .is_some_and(|drag| drag.channel == Channel::Brightness)
+                    {
+                        continue;
+                    }
+                    redraw |= q.page == Main && (q.light != level || !q.light_ready);
+                    q.light = level;
+                    q.light_ready = true;
+                }
+                Update::Radio(mut state, detail, error) => {
+                    note = error.or(note);
+                    if !detail && state.bluetooth == q.wireless.bluetooth {
+                        state.devices = q.wireless.devices.clone();
+                    }
+                    if detail {
+                        redraw |= q.page == Bluetooth && !q.devices_ready;
+                        q.devices_ready = true;
+                        q.last_devices = Some(Instant::now());
+                    }
+                    if state.bluetooth != q.wireless.bluetooth && !detail {
+                        q.devices_ready = false;
+                        q.last_devices = None;
+                    }
+                    if q.changing.take().is_some() {
+                        redraw = true;
+                    }
+                    if let Some((name, then)) = &q.joining {
+                        if name.matches_profile(&state.connected) || then.elapsed().as_secs() >= 12
+                        {
+                            if !name.matches_profile(&state.connected) {
+                                note = Some("Check the connection in Windows Wi-Fi.");
+                            }
+                            q.joining = None;
+                            redraw = true;
+                        }
+                    }
+                    if q.page == Networks && !q.reading {
+                        for net in &mut q.networks {
+                            let current = net.matches_profile(&state.connected);
+                            if net.connected != current {
+                                redraw = true;
+                                net.connected = current;
+                            }
+                        }
+                    }
+                    if q.wireless != state {
+                        tray = true;
+                        redraw |= matches!(q.page, Main | Wifi | Bluetooth | Networks);
+                        q.wireless = state;
+                    }
+                }
+                Update::Networks(res) => {
+                    if q.page != Networks || !q.reading {
+                        continue;
+                    }
+                    q.reading = false;
+                    q.denied = false;
+                    match res {
+                        Ok(nets) => q.networks = nets,
+                        Err(msg) => {
+                            q.denied = msg.starts_with("Allow");
+                            q.networks.clear();
+                            note = Some(msg);
+                        }
+                    }
+                    redraw = true;
+                }
+                Update::Joined(error) => {
+                    if error.is_some() {
+                        self.s.quick.joining = None;
+                        note = error;
+                    }
+                    refresh = true;
+                }
+            }
+        }
+        if tray {
+            self.paint_status()?;
+        }
+        if refresh {
+            self.query_devices();
+        }
+        if self.in_controls() {
+            if let Some(text) = note {
+                return self.message(text);
+            }
+            if redraw {
+                self.paint_controls(false)?;
+            }
+        }
+        Ok(())
+    }
+    pub fn quick_page(&mut self, page: Page, origin: Box2) -> Result<()> {
+        self.end_drag();
+        self.s.quick.mixer_from_sound =
+            page == Mixer && self.in_controls() && self.s.quick.page == Sound;
+        self.s.quick.set_page(page);
+        self.v.cancel(QUICK_NOTICE);
+        if self.in_controls() {
+            self.paint_controls(true)?;
+        } else {
+            self.fly(Owner::Controls, origin)?;
+        }
+        self.query_devices();
+        Ok(())
+    }
+    fn edit(&mut self, ch: Channel, edit: Edit) -> Result<()> {
+        let q = &mut self.s.quick;
+        let before = panel::sound_icon(q);
+        let streaming = self.drag.is_some();
+        let ok = if ch == Channel::Brightness {
+            let Edit::Level(level) = edit else {
+                return Ok(());
+            };
+            if q.light.is_none() || q.light == Some(level) {
+                return Ok(());
+            }
+            q.light = Some(level);
+            self.devices
+                .as_mut()
+                .is_none_or(|d| d.light(Some(level), streaming))
+        } else {
+            if let Edit::Level(n) = edit {
+                if q.level(ch) == Some(n) {
+                    return Ok(());
+                }
+            }
+            let Some(id) = q.sound.edit(ch, edit) else {
+                return Ok(());
+            };
+            self.devices
+                .as_mut()
+                .is_none_or(|d| d.audio(true, q.page == Mixer, streaming, Some((ch, id, edit))))
+        };
+        if !ok {
+            return self.message("Device unavailable. Try Windows settings.");
+        }
+        if ch == Channel::Output && before != panel::sound_icon(q) {
+            self.paint_status()?;
+        }
+        if matches!(edit, Edit::Mute(_)) {
+            return self.paint_controls(false);
+        }
+        if let Some(f) = &self.v.fly {
+            f.redraw_meter(&self.v.scene, &self.s, ch)?;
+        }
+        Ok(())
+    }
+    pub fn adjust(&mut self, ch: Channel, steps: i32) -> Result<()> {
+        if let Some(level) = self.s.quick.level(ch) {
+            self.edit(ch, Edit::Level((level as i32 + steps).clamp(0, 100) as u8))?;
+        }
+        Ok(())
+    }
+    pub fn over_meter(&self, x: f32, y: f32) -> Option<Channel> {
+        let f = self.v.fly.as_ref()?;
+        if let Action::Control(Command::Slide(ch)) = f.hits.get(f.hit(x, y)?)?.1 {
+            Some(ch)
+        } else {
+            None
+        }
+    }
+    pub fn begin_drag(&mut self, x: f32, y: f32) -> Result<()> {
+        let Some(f) = self.v.fly.as_ref() else {
+            return Ok(());
+        };
+        let Some((a, Action::Control(Command::Slide(ch)))) =
+            f.hit(x, y).and_then(|i| f.hits.get(i)).copied()
+        else {
+            return Ok(());
+        };
+        let start = f.layer.bounds.x + a.x + 7.;
+        self.drag = Some(Drag {
+            channel: ch,
+            start,
+            width: a.w - 14.,
+        });
+        self.v.clear_lens();
+        unsafe {
+            let _ = SetCapture(self.v.hwnd);
+        }
+        self.drag_level(x)
+    }
+    pub fn drag_level(&mut self, x: f32) -> Result<()> {
+        if let Some(d) = self.drag {
+            if self.in_controls() {
+                self.edit(d.channel, Edit::Level(quick::percent(x, d.start, d.width)))?;
+            }
+        }
+        Ok(())
+    }
+    pub fn end_drag(&mut self) {
+        if self.drag.take().is_some() {
+            unsafe {
+                if GetCapture() == self.v.hwnd {
+                    let _ = ReleaseCapture();
+                }
+            }
+            self.query_devices();
+        }
+    }
+    fn nearby(&mut self) -> Result<()> {
+        self.s.quick.set_page(Networks);
+        self.s.quick.denied = false;
+        self.s.quick.networks.clear();
+        if let Some(d) = &self.devices {
+            self.s.quick.reading = d.networks();
+            if !self.s.quick.reading {
+                return self.message("Network list unavailable. Try Windows Wi-Fi.");
+            }
+        } else {
+            self.s.quick.samples();
+        }
+        self.paint_controls(true)
+    }
+    pub fn control(&mut self, cmd: Command, origin: Box2) -> Result<()> {
+        match cmd {
+            Command::Page(page) => return self.quick_page(page, origin),
+            Command::Refresh => {
+                self.s.quick.last_devices = None;
+                self.s.quick.message = "";
+                if self.s.quick.page == Display {
+                    self.v.timer(REFRESH, 10);
+                }
+                self.query_devices();
+                self.paint_controls(true)?;
+            }
+            Command::Radio(kind) => {
+                if self.s.quick.changing.is_some() {
+                    return Ok(());
+                }
+                let state = self.s.quick.wireless.state(kind);
+                if !state.available() {
+                    return Ok(());
+                }
+                let on = state == crate::radios::Switch::Off;
+                if let Some(d) = &mut self.devices {
+                    if !d.radio(kind, on) {
+                        return self.message("Radio control unavailable. Try Windows settings.");
+                    }
+                    self.s.quick.changing = Some(kind);
+                } else {
+                    self.s.quick.simulate_switch(kind, on);
+                    self.paint_status()?;
+                }
+                self.s.quick.message = "";
+                self.paint_controls(false)?;
+            }
+            Command::Slide(_) => (),
+            Command::Mute(ch) => {
+                if let Some(line) = self.s.quick.sound.line(ch) {
+                    self.edit(ch, Edit::Mute(!line.muted))?;
+                }
+            }
+            Command::Move(delta) => {
+                let q = &mut self.s.quick;
+                q.index = (q.index as i32 + delta).rem_euclid(q.pages() as i32) as usize;
+                self.paint_controls(true)?;
+            }
+            Command::Networks => return self.nearby(),
+            Command::Connect(i) => {
+                let q = &mut self.s.quick;
+                if q.joining.is_some() {
+                    return Ok(());
+                }
+                let Some(net) = q
+                    .networks
+                    .get(i)
+                    .filter(|n| n.saved() && !n.connected)
+                    .cloned()
+                else {
+                    return Ok(());
+                };
+                q.message = "";
+                if let Some(d) = &self.devices {
+                    q.joining = Some((net.clone(), Instant::now()));
+                    if !d.join(net) {
+                        q.joining = None;
+                        return self.message("Network unavailable.");
+                    }
+                } else {
+                    q.wireless.connected = net.name;
+                    q.samples();
+                }
+                self.paint_controls(false)?;
+            }
+            Command::Follow | Command::Pin(_) => {
+                let q = &mut self.s.quick;
+                let preference = if let Command::Pin(i) = cmd {
+                    let Some(m) = q.monitors.get(i) else {
+                        return Ok(());
+                    };
+                    m.id.clone()
+                } else {
+                    String::new()
+                };
+                if !self.s.demo
+                    && !crate::shell::save("display.txt", std::slice::from_ref(&preference))
+                {
+                    return self.message("Couldn’t save the display preference.");
+                }
+                q.pin = preference;
+                if !self.s.demo {
+                    self.v.timer(REFRESH, 20);
+                } else if let Command::Pin(i) = cmd {
+                    q.current = i;
+                }
+                self.paint_controls(false)?;
+            }
+        }
+        Ok(())
+    }
+}

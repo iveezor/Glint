@@ -1,0 +1,172 @@
+//! Route a bare left or right Windows key tap to the launcher.
+//!
+//! The shell still sees normal modifier downs and every shortcut. We keep
+//! only a pending Windows-key side and whether it became a chord. No key
+//! history, character translation, app injection or system settings changes.
+use std::{
+    cell::Cell,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+};
+use windows::Win32::{
+    Foundation::*,
+    System::{LibraryLoader::GetModuleHandleW, Threading::GetCurrentThreadId},
+    UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
+};
+
+pub const TOGGLE: u32 = WM_APP + 5;
+const MARK: usize = 0x474C_494E_5457_494E;
+const MASK: VIRTUAL_KEY = VIRTUAL_KEY(0xE8);
+pub static ENABLED: AtomicBool = AtomicBool::new(false);
+thread_local! {
+    static TARGET: Cell<HWND> = const { Cell::new(HWND(std::ptr::null_mut())) };
+    static STATE: Cell<Tap> = const { Cell::new(Tap{held:0,chord:false}) };
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct Tap {
+    held: u16,
+    chord: bool,
+}
+impl Tap {
+    fn event(&mut self, key: u16, down: bool, modified: bool) -> bool {
+        let win = key == VK_LWIN.0 || key == VK_RWIN.0;
+        if !win {
+            if self.held != 0 && down {
+                self.chord = true;
+            }
+            return false;
+        }
+        if down {
+            if self.held == 0 {
+                self.held = key;
+                self.chord = modified;
+            } else if self.held != key {
+                self.chord = true;
+            }
+            return false;
+        }
+        if key != self.held {
+            return false;
+        }
+        let solo = !self.chord && !modified;
+        *self = Self::default();
+        solo
+    }
+}
+fn input(vk: VIRTUAL_KEY, flags: KEYBD_EVENT_FLAGS) -> INPUT {
+    INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: vk,
+                dwFlags: flags,
+                dwExtraInfo: MARK,
+                ..Default::default()
+            },
+        },
+    }
+}
+unsafe extern "system" fn tap(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
+    if code == HC_ACTION as i32 {
+        let data = &*(l.0 as *const KBDLLHOOKSTRUCT);
+        if data.dwExtraInfo != MARK {
+            let vk = data.vkCode as u16;
+            let down = matches!(w.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
+            let mut tap = STATE.get();
+            if tap.held != 0 || vk == VK_LWIN.0 || vk == VK_RWIN.0 {
+                let active = ENABLED.load(Ordering::Relaxed)
+                    && !crate::shell::HIDDEN.load(Ordering::Relaxed);
+                let modifier = !active
+                    || ((vk == VK_LWIN.0 || vk == VK_RWIN.0)
+                        && [VK_CONTROL, VK_MENU, VK_SHIFT]
+                            .iter()
+                            .any(|k| GetAsyncKeyState(k.0 as i32) < 0));
+                let solo = tap.event(vk, down, modifier);
+                STATE.set(tap);
+                if solo {
+                    // Mask the lone modifier before releasing it. The reserved
+                    // no-op key generates no text. Fall through to Windows if
+                    // input is restricted (for example over an elevated app).
+                    let seq = [
+                        input(MASK, KEYBD_EVENT_FLAGS(0)),
+                        input(MASK, KEYEVENTF_KEYUP),
+                        input(VIRTUAL_KEY(vk), KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP),
+                    ];
+                    if SendInput(&seq, size_of::<INPUT>() as i32) == seq.len() as u32 {
+                        let _ = PostMessageW(Some(TARGET.get()), TOGGLE, WPARAM(0), LPARAM(0));
+                        return LRESULT(1);
+                    }
+                }
+            }
+        }
+    }
+    CallNextHookEx(None, code, w, l)
+}
+
+pub struct Router(u32);
+impl Router {
+    pub fn install(hwnd: HWND) -> Option<Self> {
+        let target = hwnd.0 as usize;
+        let (tx, rx) = mpsc::sync_channel(1);
+        std::thread::Builder::new()
+            .name("Glint shortcuts".into())
+            .spawn(move || unsafe {
+                TARGET.set(HWND(target as _));
+                let module = GetModuleHandleW(None).ok().map(Into::into);
+                let Ok(hook) = SetWindowsHookExW(WH_KEYBOARD_LL, Some(tap), module, 0) else {
+                    return;
+                };
+                let mut msg = MSG::default();
+                let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
+                if tx.send(GetCurrentThreadId()).is_ok() {
+                    while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
+                        DispatchMessageW(&msg);
+                    }
+                }
+                let _ = UnhookWindowsHookEx(hook);
+            })
+            .ok()?;
+        rx.recv().ok().map(Self)
+    }
+}
+impl Drop for Router {
+    fn drop(&mut self) {
+        unsafe {
+            ENABLED.store(false, Ordering::Relaxed);
+            let _ = PostThreadMessageW(self.0, WM_QUIT, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn both_windows_keys_and_repeat() {
+        for k in [VK_LWIN.0, VK_RWIN.0] {
+            let mut t = Tap::default();
+            assert!(!t.event(k, true, false));
+            assert!(!t.event(k, true, false));
+            assert!(t.event(k, false, false));
+            assert!(!t.event(k, false, false));
+        }
+    }
+    #[test]
+    fn shortcuts_are_not_taps() {
+        for other in [
+            VK_E, VK_D, VK_R, VK_L, VK_LEFT, VK_TAB, VK_SPACE, VK_SHIFT, VK_RWIN,
+        ] {
+            let mut t = Tap::default();
+            t.event(VK_LWIN.0, true, false);
+            assert!(!t.event(other.0, true, false));
+            assert!(!t.event(other.0, false, false));
+            assert!(!t.event(VK_LWIN.0, false, false));
+        }
+        let mut t = Tap::default();
+        t.event(VK_RWIN.0, true, true);
+        assert!(!t.event(VK_RWIN.0, false, false));
+    }
+}

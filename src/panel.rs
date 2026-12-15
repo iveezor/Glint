@@ -1,0 +1,1020 @@
+//! Quick settings artwork. Sliders are independent composition surfaces,
+//! so pointer movement only repaints the active meter.
+use crate::{
+    audio::Channel,
+    model::{Action, State},
+    paint::*,
+    quick::{Command, Controls, Page},
+    radios::{Kind, Switch},
+    ui::Hits,
+};
+use windows::core::Result;
+use Action::{Control, Open};
+use Page::*;
+pub const WIDTH: f32 = 422.;
+pub const HEIGHT: f32 = 478.;
+const W: f32 = WIDTH - 32.;
+const CYAN: u32 = 0xff93dcff;
+const MINT: u32 = 0xff95efce;
+const LILAC: u32 = 0xffc5b5ff;
+const WIFI: &str = "\u{e701}";
+const BT: &str = "\u{e702}";
+const SUN: &str = "\u{e706}";
+const SPEAKER: &str = "\u{e767}";
+const MIC: &str = "\u{e720}";
+const DISPLAY: &str = "\u{e7f8}";
+const ARROW: &str = "\u{e76c}";
+const OPEN: &str = "\u{e8a7}";
+const MIXER: &str = "\u{e9e9}";
+const BATTERY: &str = "\u{e83f}";
+const GEAR: &str = "\u{e713}";
+const MUTE: &str = "\u{e74f}";
+const WINDOW_WIFI: &str = "ms-availablenetworks:";
+const NOTIFY: &str = "ms-settings:notifications";
+const NIGHT: &str = "ms-settings:nightlight";
+const PAIR: &str = "ms-settings:bluetooth";
+fn go(page: Page) -> Action {
+    Control(Command::Page(page))
+}
+fn speaker(level: u8, muted: bool) -> &'static str {
+    if muted {
+        return MUTE;
+    }
+    match level {
+        0 => "\u{e992}",
+        1..=33 => "\u{e993}",
+        34..=66 => "\u{e994}",
+        _ => "\u{e995}",
+    }
+}
+fn wifi(q: &Controls) -> &'static str {
+    if q.wireless.connected.is_empty() {
+        return WIFI;
+    }
+    match q.wireless.bars {
+        Some(0 | 1) => "\u{e872}",
+        Some(2) => "\u{e873}",
+        Some(3) => "\u{e874}",
+        _ => WIFI,
+    }
+}
+pub fn sound_icon(q: &Controls) -> &'static str {
+    q.sound
+        .output
+        .as_ref()
+        .map_or(SPEAKER, |l| speaker(l.level, l.muted))
+}
+pub fn tray(c: &Canvas, q: &Controls) {
+    c.glass(17.5);
+    let radio = |v| if v == Switch::On { WHITE } else { FAINT };
+    c.sym(wifi(q), b(6., 0., 26., 35.), 16, radio(q.wireless.wifi));
+    c.sym(BT, b(36., 0., 26., 35.), 16, radio(q.wireless.bluetooth));
+    c.sym(
+        sound_icon(q),
+        b(66., 0., 26., 35.),
+        16,
+        q.sound
+            .output
+            .as_ref()
+            .map_or(FAINT, |l| if l.muted { GOLD } else { WHITE }),
+    );
+    for x in [34., 64.] {
+        c.line(x, 11., x, 24., 0x2effffff, 0.8);
+    }
+}
+const SOFT: u32 = 0xffd3e3f4;
+const RULE: u32 = 0x37cfecff;
+fn orb(c: &Canvas, a: Box2, g: &str, color: u32, lit: bool) {
+    let r = a.w * 0.5;
+    let rgb = color & 0xffffff;
+    let (top, mid, base) = if lit && color == CYAN {
+        (0xff69d9ff, 0xff1696ff, 0xff076ffc)
+    } else if lit && color == LILAC {
+        (0xff96afff, 0xff5978ff, 0xff424cef)
+    } else {
+        (0x61000000 | rgb, 0x31000000 | rgb, 0x43000000 | rgb)
+    };
+    c.reflection(
+        inset(a, -10.),
+        r + 10.,
+        (a.x + r, a.y + r + 4.),
+        (r + 10., r + 10.),
+        0xa1001129,
+    );
+    c.gradient(a, r, &[(0., top), (0.51, mid), (1., base)]);
+    c.border(
+        inset(a, 0.5),
+        r - 0.5,
+        if lit { 0x40f1faff } else { RULE },
+        0.85,
+    );
+    c.reflection(a, r, (a.x + r - 4., a.y + 0.5), (r, 6.), 0x87f6fbff);
+    c.sym(
+        g,
+        a,
+        if a.w >= 40. { 21 } else { 17 },
+        if lit || color != DIM { WHITE } else { SOFT },
+    );
+}
+fn dot(c: &Canvas, g: &str, x: f32, y: f32, size: f32, color: u32) {
+    orb(c, b(x, y, size, size), g, color, false);
+}
+fn muted(q: &Controls, channel: Channel) -> bool {
+    q.sound.line(channel).is_some_and(|l| l.muted)
+}
+fn accent(ch: Channel) -> u32 {
+    match ch {
+        Channel::Mic => MINT,
+        Channel::Brightness => GOLD,
+        _ => CYAN,
+    }
+}
+fn glyph(q: &Controls, ch: Channel) -> &'static str {
+    match ch {
+        Channel::Brightness => SUN,
+        Channel::Mic => {
+            if muted(q, ch) {
+                "\u{ec54}"
+            } else {
+                MIC
+            }
+        }
+        _ => speaker(q.level(ch).unwrap_or(100), muted(q, ch)),
+    }
+}
+#[derive(PartialEq, Clone, Copy)]
+pub struct Meter {
+    area: Box2,
+    pub channel: Channel,
+    next: Option<Page>,
+}
+pub struct Strip {
+    spec: Meter,
+    layer: Layer,
+}
+impl Strip {
+    pub fn sync(
+        strips: &mut Vec<Self>,
+        specs: Vec<Meter>,
+        scene: &Scene,
+        parent: &Layer,
+        q: &Controls,
+    ) -> Result<()> {
+        if !strips.iter().map(|x| x.spec).eq(specs.iter().copied()) {
+            for old in strips.drain(..) {
+                parent.content.Children()?.Remove(&old.layer.node)?;
+            }
+            for spec in specs {
+                let layer = scene.texture(spec.area, 0., 1., Some(parent))?;
+                strips.push(Self { spec, layer });
+            }
+        }
+        for item in strips {
+            item.draw(scene, q)?;
+        }
+        Ok(())
+    }
+    pub fn draw(&self, scene: &Scene, q: &Controls) -> Result<()> {
+        scene.paint(&self.layer, |c| self.spec.paint(c, q))
+    }
+    pub fn channel(&self) -> Channel {
+        self.spec.channel
+    }
+}
+impl Meter {
+    fn rail(self) -> (f32, f32, f32) {
+        let large = self.next.is_some();
+        let start = if large { 24. } else { 77. };
+        (
+            start,
+            self.area.w - 23.,
+            (self.area.h * if large { 0.698 } else { 0.674 }).round(),
+        )
+    }
+    fn register(self, q: &Controls, h: &mut Hits) {
+        let a = self.area;
+        if q.level(self.channel).is_none() {
+            h.push((a, self.next.map_or(Open(q.page.windows()), go)));
+            return;
+        }
+        let (x, end, cy) = self.rail();
+        // The outer seven DIPs on each side are the thumb's draggable overhang.
+        h.push((
+            b(a.x + x - 7., a.y + cy - 15., end - x + 14., 30.),
+            Control(Command::Slide(self.channel)),
+        ));
+        if let Some(page) = self.next {
+            let left = if self.channel == Channel::Brightness {
+                0.
+            } else {
+                49.
+            };
+            if left > 0. {
+                h.push((
+                    b(a.x + 3., a.y + 2., left - 4., cy - 18.),
+                    Control(Command::Mute(self.channel)),
+                ));
+            }
+            h.push((b(a.x + left, a.y + 2., a.w - left - 3., cy - 18.), go(page)));
+        } else if self.channel != Channel::Brightness {
+            h.push((
+                b(a.x + 6., a.y + (a.h - 53.) * 0.5, 56., 53.),
+                Control(Command::Mute(self.channel)),
+            ));
+        }
+    }
+    fn paint(self, c: &Canvas, q: &Controls) {
+        let ch = self.channel;
+        let mute = muted(q, ch);
+        let color = if mute { 0xffffb094 } else { accent(ch) };
+        let large = self.next.is_some();
+        let line = q.sound.line(ch);
+        let label = match ch {
+            Channel::Brightness => "Brightness",
+            Channel::Output if mute => "Muted",
+            Channel::Output if large => "Volume",
+            Channel::Mic if mute => "Microphone muted",
+            Channel::Mic => "Microphone",
+            Channel::Output | Channel::App(_) => line.map_or("Volume", |l| l.name.as_str()),
+        };
+        let Some(n) = q.level(ch) else {
+            dot(c, glyph(q, ch), 13., (c.h - 42.) * 0.5, 42., SOFT);
+            c.bold(label, b(68., 9., c.w - 115., 27.), 16, WHITE);
+            let info = if ch == Channel::Brightness {
+                if q.light_ready {
+                    "Open display settings"
+                } else {
+                    "Checking display…"
+                }
+            } else if q.sound_ready {
+                "No default device · Open sound settings"
+            } else {
+                "Checking audio…"
+            };
+            c.text(info, b(68., 36., c.w - 115., 23.), 13, SOFT);
+            c.sym(ARROW, b(c.w - 42., 0., 36., c.h), 12, WHITE);
+            return;
+        };
+        let title_y = (c.h * if large { 0.29 } else { 0.321 }).round();
+        let (x, percent_x) = if large {
+            c.sym(
+                glyph(q, ch),
+                b(10., title_y - 16., 46., 32.),
+                21,
+                if mute { color } else { WHITE },
+            );
+            c.sym(ARROW, b(c.w - 34., title_y - 12., 26., 24.), 11, SOFT);
+            (62., c.w - 78.)
+        } else {
+            dot(c, glyph(q, ch), 15., (c.h - 44.) * 0.5, 44., color);
+            (76., c.w - 62.)
+        };
+        c.bold(
+            label,
+            b(x, title_y - 14., percent_x - x - 4., 28.),
+            16,
+            WHITE,
+        );
+        c.mid(
+            &format!("{n}%"),
+            b(percent_x, title_y - 14., 48., 28.),
+            16,
+            if mute { SOFT } else { WHITE },
+        );
+        let (start, end, cy) = self.rail();
+        let cx = start + (end - start) * n.min(100) as f32 / 100.;
+        let (high, mid, low) = if mute {
+            (0xffbbbfcc, 0xff9da4b7, 0xff8d98a7)
+        } else {
+            match ch {
+                Channel::Brightness => (0xffffebcc, 0xffffc285, 0xffffac75),
+                Channel::Mic => (0xffa3fff5, 0xff42e5cc, 0xff29c5bf),
+                _ => (0xffbcf1ff, 0xff65c4ff, 0xff409eff),
+            }
+        };
+        let depth = if large { 12. } else { 7. };
+        let r = depth * 0.5;
+        let rail = b(start - r, cy - r, end - start + depth, depth);
+        c.gradient(
+            rail,
+            r,
+            &[(0., 0x4e071322), (0.19, 0x48aacfff), (1., 0x56bedcf2)],
+        );
+        c.border(inset(rail, 0.45), r - 0.45, 0x54e0f3ff, 0.9);
+        if n > 0 {
+            let filled = b(rail.x, rail.y, cx - start + depth, depth);
+            c.fill(inset(filled, -2.), r + 2., (mid & 0xffffff) | 0x1d000000);
+            c.gradient(filled, r, &[(0., high), (0.37, mid), (1., low)]);
+            c.border(inset(filled, 0.4), r - 0.4, 0x68ffffff, 0.8);
+        }
+        let thumb = if large { 10. } else { 8.5 };
+        let a = b(cx - thumb, cy - thumb, 2. * thumb, 2. * thumb);
+        c.reflection(
+            inset(a, -5.),
+            thumb + 5.,
+            (cx, cy + 2.),
+            (thumb + 5., thumb + 5.),
+            0xe5000a24,
+        );
+        c.gradient(
+            a,
+            thumb,
+            &[(0., 0xffffffff), (0.54, 0xfff0f7ff), (1., 0xffc9dafa)],
+        );
+        c.border(
+            inset(a, 0.72),
+            thumb - 0.72,
+            if large { 0xd5ffffff } else { mid },
+            if large { 0.9 } else { 1.45 },
+        );
+    }
+}
+
+struct Painter<'a, 'b> {
+    c: &'a Canvas<'b>,
+    q: &'a Controls,
+    hits: &'a mut Hits,
+    meters: &'a mut Vec<Meter>,
+}
+impl Painter<'_, '_> {
+    fn icon(&mut self, g: &str, x: f32, act: Action) {
+        let a = b(x, 13., 36., 36.);
+        self.c.sym(g, a, 17, WHITE);
+        self.hits.push((a, act));
+    }
+    fn meter(&mut self, ch: Channel, y: f32, h: f32, next: Option<Page>) {
+        let area = b(16., y, W, h);
+        tile_glass(self.c, area, if next.is_some() { 20. } else { 16. });
+        let m = Meter {
+            area,
+            channel: ch,
+            next,
+        };
+        m.register(self.q, self.hits);
+        self.meters.push(m);
+    }
+    fn header(&mut self) {
+        let q = self.q;
+        let start = if let Some(page) = q.back() {
+            self.icon("\u{e72b}", 12., go(page));
+            54.
+        } else {
+            23.
+        };
+        self.c.bold(
+            q.page.title(),
+            b(start, 10., 323. - start, 42.),
+            if q.page == Main { 23 } else { 21 },
+            WHITE,
+        );
+        if !q.reading && q.changing.is_none() {
+            self.icon(
+                "\u{e72c}",
+                336.,
+                Control(if q.page == Networks {
+                    Command::Networks
+                } else {
+                    Command::Refresh
+                }),
+            );
+        }
+        self.icon("\u{e711}", 374., Action::Dismiss);
+    }
+    fn rows(&mut self, y: f32, links: &[(&str, &str, &str, Action)]) {
+        let c = self.c;
+        let h = if links.len() == 1 { 55. } else { 59. };
+        tile_glass(c, b(16., y, W, h * links.len() as f32), 16.);
+        for (i, &(g, title, sub, action)) in links.iter().enumerate() {
+            let top = y + i as f32 * h;
+            if i > 0 {
+                c.line(28., top, WIDTH - 28., top, RULE, 0.75);
+            }
+            let a = b(16., top, W, h);
+            c.sym(g, b(25., top, 46., h), 20, WHITE);
+            let dy = if sub.is_empty() { 0. } else { -10. };
+            c.bold(title, b(80., top + dy, 285., h), 15, WHITE);
+            if !sub.is_empty() {
+                c.text(sub, b(80., top + h * 0.5, 286., 23.), 13, SOFT);
+            }
+            c.sym(
+                if matches!(action, Open(_)) {
+                    OPEN
+                } else {
+                    ARROW
+                },
+                b(363., top, 35., h),
+                13,
+                WHITE,
+            );
+            self.hits.push((a, action));
+        }
+    }
+    fn row(&mut self, y: f32, g: &str, title: &str, sub: &str, action: Action) {
+        self.rows(y, &[(g, title, sub, action)]);
+    }
+    fn chips(&mut self, y: f32, items: &[(&str, &str, Action)]) {
+        let n = items.len() as f32;
+        let w = (W + 9.) / n - 9.;
+        for (i, &(g, title, action)) in items.iter().enumerate() {
+            let r = b(16. + i as f32 * (w + 9.), y, w, 72.);
+            tile_glass(self.c, r, 15.);
+            self.c.sym(g, b(r.x, r.y + 8., w, 30.), 22, WHITE);
+            self.c
+                .mid(title, b(r.x + 3., r.y + 38., w - 6., 25.), 14, WHITE);
+            self.hits.push((r, action));
+        }
+    }
+    fn wireless_card(&mut self, kind: Kind, compact: bool) {
+        let q = self.q;
+        let c = self.c;
+        let w = &q.wireless;
+        let wifi_kind = kind == Kind::Wifi;
+        let (name, page, g, col) = if wifi_kind {
+            ("Wi-Fi", Wifi, wifi(q), CYAN)
+        } else {
+            ("Bluetooth", Bluetooth, BT, LILAC)
+        };
+        let r = if compact {
+            b(if wifi_kind { 16. } else { 216. }, 62., 190., 85.)
+        } else {
+            b(16., 62., W, 85.)
+        };
+        let state = w.state(kind);
+        let active = state == Switch::On;
+        let pending = q.changing == Some(kind);
+        let color = if active { col } else { DIM };
+        let status = if pending {
+            "Updating…".into()
+        } else if active && wifi_kind && !w.connected.is_empty() {
+            w.connected.clone()
+        } else if active && wifi_kind {
+            "Not connected".into()
+        } else if active && q.devices_ready {
+            if let Some(list) = &w.devices {
+                if list.is_empty() {
+                    if compact {
+                        "On".into()
+                    } else {
+                        "No connected devices".into()
+                    }
+                } else {
+                    format!("{} connected", list.len())
+                }
+            } else {
+                "On".into()
+            }
+        } else {
+            state.text().into()
+        };
+        tile_glass(c, r, 17.);
+        if active {
+            let tint = if wifi_kind { 0x1685fa } else { 0x7169fc };
+            c.reflection(
+                r,
+                17.,
+                (r.x + 37., r.y + 20.),
+                (r.w * 0.9, r.h * 1.7),
+                tint | if compact { 0x31000000 } else { 0x63000000 },
+            );
+            c.border(inset(r, 0.46), 16.54, (col & 0xffffff) | 0x70_000000, 0.92);
+        }
+        if compact {
+            orb(c, b(r.x + 12., r.y + 20.5, 44., 44.), g, color, active);
+            c.bold(name, b(r.x + 67., r.y + 16., 100., 30.), 16, WHITE);
+            c.text(&status, b(r.x + 67., r.y + 40., 97., 27.), 14, SOFT);
+            c.sym(ARROW, b(r.x + 164., r.y, 21., r.h), 12, WHITE);
+            self.hits.push((r, go(page)));
+        } else {
+            dot(c, g, 31., 81.5, 46., color);
+            c.bold(&status, b(91., 77., 218., 29.), 17, WHITE);
+            let info = if !active && state.available() {
+                format!("Turn on {name}")
+            } else if !state.available() {
+                "Check Windows settings".into()
+            } else if wifi_kind && !w.connected.is_empty() {
+                let label = if w.internet {
+                    "Internet access"
+                } else {
+                    "Local or limited access"
+                };
+                if let Some(n) = w.bars {
+                    format!("{label}   ·   {n}/5 signal")
+                } else {
+                    label.into()
+                }
+            } else if wifi_kind {
+                "Wi-Fi is on".into()
+            } else {
+                "Bluetooth is on".into()
+            };
+            c.text(&info, b(91., 103., 222., 24.), 13, SOFT);
+            if state.available() {
+                let a = b(319., 90., 71., 29.);
+                if active {
+                    let tint = if wifi_kind { 0xff008df8 } else { 0xff525ded };
+                    c.gradient(a, 14.5, &[(0., col), (0.2, tint), (1., tint)]);
+                } else {
+                    c.fill(a, 14.5, 0x4cdef1ff);
+                }
+                c.border(inset(a, 0.45), 14., 0x56edfcff, 0.9);
+                let cx = if active { 375. } else { 334. };
+                c.gradient(
+                    b(cx - 10., 94.5, 20., 20.),
+                    10.,
+                    &[(0., 0xffffffff), (1., 0xffcee5ff)],
+                );
+                c.mid(
+                    if active { "On" } else { "Off" },
+                    b(if active { 322. } else { 345. }, 90., 41., 29.),
+                    13,
+                    WHITE,
+                );
+                if !pending && q.changing.is_none() {
+                    self.hits
+                        .push((b(314., 75., 86., 59.), Control(Command::Radio(kind))));
+                }
+            } else {
+                c.sym(OPEN, b(340., 76., 48., 56.), 17, WHITE);
+                self.hits.push((r, Open(page.windows())));
+            }
+        }
+    }
+    fn home(&mut self) {
+        self.wireless_card(Kind::Wifi, true);
+        self.wireless_card(Kind::Bluetooth, true);
+        self.meter(Channel::Output, 157., 76., Some(Sound));
+        self.meter(Channel::Brightness, 243., 76., Some(Display));
+        self.chips(
+            329.,
+            &[
+                (MIXER, "Mixer", go(Mixer)),
+                (DISPLAY, "Displays", go(Display)),
+                ("\u{ea8f}", "Notifications", Open(NOTIFY)),
+            ],
+        );
+    }
+    fn wifi_page(&mut self) {
+        self.wireless_card(Kind::Wifi, false);
+        let networks = if self.q.wireless.wifi == Switch::Off {
+            (
+                WIFI,
+                "Wi-Fi is off",
+                "Turn it on above or open Windows Wi-Fi",
+                Open(Wifi.windows()),
+            )
+        } else {
+            (
+                WIFI,
+                "Available networks",
+                "Find and connect to a network",
+                Control(Command::Networks),
+            )
+        };
+        self.rows(
+            158.,
+            &[
+                networks,
+                (
+                    "\u{e8fd}",
+                    "Known networks",
+                    "Manage saved connections",
+                    Open("ms-settings:network-wifisettings"),
+                ),
+            ],
+        );
+        self.chips(
+            286.,
+            &[
+                (
+                    "\u{e88a}",
+                    "Hotspot",
+                    Open("ms-settings:network-mobilehotspot"),
+                ),
+                ("\u{e705}", "VPN", Open("ms-settings:network-vpn")),
+                (
+                    "\u{e709}",
+                    "Airplane mode",
+                    Open("ms-settings:network-airplanemode"),
+                ),
+            ],
+        );
+        self.c.text(
+            "Windows may ask for location access to list networks.",
+            b(23., 369., 383., 34.),
+            13,
+            SOFT,
+        );
+    }
+    fn nearby(&mut self) {
+        let q = self.q;
+        let c = self.c;
+        if q.networks.is_empty() {
+            c.sym(WIFI, b(16., 105., W, 72.), 39, CYAN);
+            let title = if q.reading {
+                "Checking networks…"
+            } else if q.denied {
+                "Windows couldn’t list networks"
+            } else {
+                "No networks found"
+            };
+            c.mid(title, b(16., 184., W, 34.), 17, WHITE);
+            c.mid(
+                if q.denied {
+                    "Check location access in Windows."
+                } else {
+                    "Make sure Wi-Fi is on and try again."
+                },
+                b(16., 221., W, 26.),
+                13,
+                SOFT,
+            );
+            if q.denied {
+                self.row(
+                    274.,
+                    "\u{e81d}",
+                    "Location privacy",
+                    "Review Windows permissions",
+                    Open("ms-settings:privacy-location"),
+                );
+            }
+        }
+        let count = q.networks.len().saturating_sub(q.index * 5).min(5);
+        if count > 0 {
+            tile_glass(c, b(16., 62., W, count as f32 * 55.), 16.);
+        }
+        for (i, n) in q.networks.iter().enumerate().skip(q.index * 5).take(5) {
+            let y = 65. + (i % 5) as f32 * 55.;
+            let r = b(16., y, W, 49.);
+            if i % 5 != 0 {
+                c.line(28., y - 3., WIDTH - 28., y - 3., RULE, 0.75);
+            }
+            let selected = n.connected;
+            c.sym(
+                WIFI,
+                b(26., y, 32., 49.),
+                16,
+                if selected { CYAN } else { DIM },
+            );
+            c.bold(&n.name, b(65., y + 3., 225., 23.), 14, WHITE);
+            let status = if selected {
+                "Connected"
+            } else if n.saved() {
+                "Saved"
+            } else if n.secure {
+                "Secured"
+            } else {
+                "Open"
+            };
+            c.text(
+                &format!("{status}   ·   {}%", n.quality),
+                b(65., y + 24., 230., 20.),
+                12,
+                if selected { CYAN } else { DIM },
+            );
+            let connecting = q.joining.as_ref().is_some_and(|(s, _)| s.name == n.name);
+            if selected {
+                c.sym("\u{e73e}", b(333., y, 65., 49.), 16, MINT);
+            } else {
+                c.mid(
+                    if connecting {
+                        "Connecting…"
+                    } else if n.saved() {
+                        "Connect"
+                    } else {
+                        "Windows ↗"
+                    },
+                    b(295., y, 106., 49.),
+                    12,
+                    CYAN,
+                );
+                if !q.reading && q.joining.is_none() {
+                    self.hits.push((
+                        r,
+                        if n.saved() {
+                            Control(Command::Connect(i))
+                        } else {
+                            Open(WINDOW_WIFI)
+                        },
+                    ));
+                }
+            }
+        }
+        self.row(
+            347.,
+            WIFI,
+            "Open Windows Wi-Fi",
+            "Join other networks or enter a password",
+            Open(WINDOW_WIFI),
+        );
+    }
+    fn bluetooth(&mut self) {
+        self.wireless_card(Kind::Bluetooth, false);
+        self.row(
+            157.,
+            "\u{e710}",
+            "Pair or manage devices",
+            "Open Bluetooth devices in Windows",
+            Open(PAIR),
+        );
+        let q = self.q;
+        let c = self.c;
+        c.bold("Connected devices", b(22., 222., 370., 26.), 14, WHITE);
+        let list = q.wireless.devices.as_deref().unwrap_or_default();
+        if list.is_empty() {
+            c.sym(BT, b(16., 265., W, 53.), 30, LILAC);
+            c.mid(
+                if q.wireless.bluetooth != Switch::On {
+                    "Turn on Bluetooth to see devices"
+                } else if !q.devices_ready {
+                    "Checking devices…"
+                } else if q.wireless.devices.is_none() {
+                    "See connected devices in Windows"
+                } else {
+                    "No devices connected"
+                },
+                b(16., 321., W, 31.),
+                14,
+                SOFT,
+            );
+        }
+        let count = list.len().saturating_sub(q.index * 4).min(4);
+        if count > 0 {
+            tile_glass(c, b(16., 253., W, count as f32 * 39.), 14.);
+        }
+        for (i, name) in list.iter().enumerate().skip(q.index * 4).take(4) {
+            let a = b(16., 253. + (i % 4) as f32 * 39., W, 36.);
+            if i % 4 != 0 {
+                c.line(28., a.y - 1.5, WIDTH - 28., a.y - 1.5, RULE, 0.75);
+            }
+            c.fill(b(32., a.y + 15., 6., 6.), 3., MINT);
+            c.text(name, b(51., a.y, 311., 36.), 14, WHITE);
+            c.sym(OPEN, b(366., a.y, 33., 36.), 12, SOFT);
+            self.hits.push((a, Open(PAIR)));
+        }
+    }
+
+    fn sound(&mut self) {
+        self.meter(Channel::Output, 62., 83., None);
+        self.meter(Channel::Mic, 154., 83., None);
+        self.rows(
+            250.,
+            &[
+                (
+                    MIXER,
+                    "Volume mixer",
+                    "Adjust volume for individual apps",
+                    go(Mixer),
+                ),
+                (
+                    DISPLAY,
+                    "Choose devices",
+                    "Select your input and output in Windows",
+                    Open("ms-settings:sound"),
+                ),
+            ],
+        );
+        let prompt = if muted(self.q, Channel::Mic) {
+            "Microphone muted   ·   Select its icon to unmute"
+        } else {
+            "Select the speaker or microphone icon to mute."
+        };
+        self.c.text(prompt, b(23., 374., 380., 35.), 13, SOFT);
+    }
+    fn mixer(&mut self) {
+        if self.q.sound.apps.is_empty() {
+            self.c.sym(MIXER, b(16., 136., W, 57.), 35, LILAC);
+            self.c.mid(
+                if self.q.mixer_ready {
+                    "No audio sessions on this output"
+                } else {
+                    "Checking apps…"
+                },
+                b(16., 204., W, 32.),
+                16,
+                WHITE,
+            );
+            self.row(
+                315.,
+                SPEAKER,
+                "Windows volume mixer",
+                "Manage all playback devices",
+                Open("ms-settings:apps-volume"),
+            );
+        }
+        for i in (self.q.index * 4..self.q.sound.apps.len()).take(4) {
+            self.meter(Channel::App(i), 62. + (i % 4) as f32 * 87., 77., None);
+        }
+    }
+    fn display(&mut self) {
+        let q = self.q;
+        let c = self.c;
+        let active = q.pin.is_empty();
+        let follow = b(16., 62., W, 56.);
+        tile_glass(c, follow, 15.);
+        dot(
+            c,
+            "\u{e962}",
+            27.,
+            73.,
+            34.,
+            if active { CYAN } else { DIM },
+        );
+        c.bold("Follow the pointer", b(71., 68., 280., 23.), 14, WHITE);
+        c.text(
+            "Go to a screen’s lower edge or press Win",
+            b(71., 90., 286., 21.),
+            12,
+            SOFT,
+        );
+        c.sym(
+            if active { "\u{e73e}" } else { "\u{e739}" },
+            b(358., 62., 40., 56.),
+            16,
+            if active { CYAN } else { DIM },
+        );
+        self.hits.push((follow, Control(Command::Follow)));
+        c.bold("Pin Glint to a display", b(23., 126., 310., 26.), 14, WHITE);
+        for (i, m) in q.monitors.iter().enumerate().skip(q.index * 2).take(2) {
+            let y = 158. + (i % 2) as f32 * 58.;
+            let a = b(16., y, W, 52.);
+            let selected = m.id == q.pin;
+            tile_glass(c, a, 14.);
+            if selected {
+                c.fill(a, 14., 0x365caeff);
+            }
+            c.border(b(29., y + 14., 28., 19.), 4., CYAN, 1.2);
+            c.line(37., y + 36., 49., y + 36., CYAN, 1.2);
+            c.mid(&(i + 1).to_string(), b(29., y + 13., 28., 20.), 11, CYAN);
+            let mut label = if m.name.is_empty() || m.name.starts_with("Generic") {
+                format!("Display {}", i + 1)
+            } else {
+                m.name.clone()
+            };
+            if m.primary {
+                label.push_str("   ·   Main");
+            }
+            c.bold(&label, b(70., y + 4., 277., 23.), 14, WHITE);
+            c.text(&m.detail(), b(70., y + 25., 279., 21.), 12, SOFT);
+            if selected {
+                c.sym("\u{e73e}", b(352., y, 50., 52.), 15, CYAN);
+            } else if i == q.current {
+                c.mid("Here", b(349., y, 53., 52.), 12, CYAN);
+            }
+            self.hits.push((a, Control(Command::Pin(i))));
+        }
+        if q.monitors.len() < 2 {
+            let caption = if q.monitors.is_empty() {
+                "No displays found"
+            } else if !active && !q.monitors.iter().any(|m| m.id == q.pin) {
+                "Pinned display disconnected. Using the main screen."
+            } else {
+                "Connect another display to move Glint between screens."
+            };
+            c.text(caption, b(23., 216., 378., 47.), 13, SOFT);
+        }
+        self.row(
+            270.,
+            DISPLAY,
+            "Display settings",
+            "Scale, resolution and multiple displays",
+            Open("ms-settings:display"),
+        );
+        self.chips(
+            334.,
+            &[
+                ("\u{ebc6}", "Project", Open("DisplaySwitch.exe")),
+                (
+                    "\u{e916}",
+                    "Refresh rate",
+                    Open("ms-settings:display-advanced"),
+                ),
+                ("\u{e708}", "Night light", Open(NIGHT)),
+            ],
+        );
+    }
+    fn power(&mut self, level: u8, ac: bool) {
+        let c = self.c;
+        tile_glass(c, b(16., 62., W, 96.), 16.);
+        let color = if ac { MINT } else { GOLD };
+        dot(c, BATTERY, 29., 83., 40., color);
+        let text = if level <= 100 {
+            format!("{level}%")
+        } else {
+            "Power".into()
+        };
+        c.bold(&text, b(82., 74., 91., 40.), 24, WHITE);
+        c.text(
+            if ac { "Plugged in" } else { "On battery" },
+            b(171., 77., 200., 36.),
+            14,
+            color,
+        );
+        c.fill(b(82., 124., 296., 6.), 3., 0x2affffff);
+        if level <= 100 {
+            c.fill(b(82., 124., 296. * level as f32 / 100., 6.), 3., color);
+        }
+        self.rows(
+            169.,
+            &[
+                (
+                    BATTERY,
+                    "Battery usage",
+                    "See power use by app",
+                    Open("ms-settings:batterysaver-usagedetails"),
+                ),
+                (
+                    DISPLAY,
+                    "Screen and sleep",
+                    "Set display timeouts in Windows",
+                    Open("ms-settings:powersleep"),
+                ),
+                (
+                    "\u{e708}",
+                    "Night light",
+                    "Schedule warmer colors after sunset",
+                    Open(NIGHT),
+                ),
+            ],
+        );
+        self.c.text(
+            "Power preferences are managed by Windows.",
+            b(23., 361., 376., 41.),
+            13,
+            SOFT,
+        );
+    }
+    fn footer(&mut self, level: u8, ac: bool) {
+        let c = self.c;
+        let q = self.q;
+        c.line(20., 416., WIDTH - 20., 416., RULE, 0.8);
+        if !q.message.is_empty() {
+            c.text(q.message, b(24., 421., 377., 46.), 13, GOLD);
+            return;
+        }
+        if q.page == Main {
+            let a = b(16., 423., 184., 43.);
+            if level <= 100 {
+                crate::ui::battery_cell(c, 39., 444., level, ac);
+                c.bold(&format!("{level}%"), b(62., 423., 58., 43.), 15, WHITE);
+            } else {
+                c.sym(BATTERY, b(19., 423., 38., 43.), 20, WHITE);
+                c.bold("Power", b(62., 423., 73., 43.), 15, WHITE);
+            }
+            self.hits.push((a, go(Power)));
+            let r = b(267., 423., 139., 43.);
+            c.sym(GEAR, b(268., 423., 32., 43.), 19, WHITE);
+            c.bold("All settings", b(308., 423., 95., 43.), 15, WHITE);
+            self.hits.push((r, Open("ms-settings:")));
+        } else {
+            c.line(211., 435., 211., 455., RULE, 0.85);
+            let a = b(16., 425., 190., 39.);
+            c.sym(GEAR, b(27., 425., 36., 39.), 17, WHITE);
+            c.bold("Windows settings", b(70., 425., 134., 39.), 14, WHITE);
+            self.hits.push((a, Open(q.page.windows())));
+            if q.pages() > 1 {
+                let x = 262.;
+                for (delta, g) in [(-1, "\u{e76b}"), (1, ARROW)] {
+                    let r = b(if delta < 0 { x } else { 368. }, 425., 36., 39.);
+                    c.sym(g, r, 13, WHITE);
+                    self.hits.push((r, Control(Command::Move(delta))));
+                }
+                c.mid(
+                    &format!("{} / {}", q.index + 1, q.pages()),
+                    b(298., 425., 70., 39.),
+                    13,
+                    SOFT,
+                );
+            } else {
+                let a = b(220., 425., 186., 39.);
+                c.sym(MIXER, b(238., 425., 32., 39.), 17, WHITE);
+                c.mid("Quick settings", b(268., 425., 119., 39.), 14, WHITE);
+                self.hits.push((a, go(Main)));
+            }
+        }
+    }
+}
+pub fn draw(c: &Canvas, s: &State, hits: &mut Hits, meters: &mut Vec<Meter>) {
+    let mut p = Painter {
+        c,
+        q: &s.quick,
+        hits,
+        meters,
+    };
+    let (level, ac) = if s.demo {
+        (82, true)
+    } else {
+        (s.stats.battery, s.stats.ac)
+    };
+    p.header();
+    match s.quick.page {
+        Main => p.home(),
+        Wifi => p.wifi_page(),
+        Networks => p.nearby(),
+        Bluetooth => p.bluetooth(),
+        Sound => p.sound(),
+        Mixer => p.mixer(),
+        Display => p.display(),
+        Power => p.power(level, ac),
+    }
+    p.footer(level, ac);
+}

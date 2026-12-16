@@ -911,6 +911,9 @@ impl Canvas<'_> {
         unsafe { self.brush.SetColor(&c(color)) };
         &self.brush
     }
+    pub fn pixel_scale(&self) -> f32 {
+        self.scene.scale
+    }
     pub fn fill(&self, a: Box2, r: f32, col: u32) {
         unsafe { self.rt.FillRoundedRectangle(&a.rounded(r), self.brush(col)) }
     }

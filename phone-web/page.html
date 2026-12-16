@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#0a101c">
+  <meta name="referrer" content="no-referrer">
+  <title>Glint · Phone transfer</title>
+  <link rel="icon" href="/glint.png">
+  <link rel="stylesheet" href="/style.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <svg aria-hidden="true" class="symbols" xmlns="http://www.w3.org/2000/svg">
+    <symbol id="computer" viewBox="0 0 24 24"><rect x="2" y="3" width="20" height="14" rx="3"/><path d="M12 17v4m-5 0h10"/></symbol>
+    <symbol id="mobile" viewBox="0 0 24 24"><rect x="5" y="1.5" width="14" height="21" rx="3"/><path d="M10 19h4"/></symbol>
+    <symbol id="up" viewBox="0 0 24 24"><path d="M12 16V3m-5 5 5-5 5 5M3 15v3a3 3 0 0 0 3 3h12a3 3 0 0 0 3-3v-3"/></symbol>
+    <symbol id="down" viewBox="0 0 24 24"><path d="M12 3v13m-5-5 5 5 5-5M3 15v3a3 3 0 0 0 3 3h12a3 3 0 0 0 3-3v-3"/></symbol>
+    <symbol id="folder" viewBox="0 0 24 24"><path d="M3 6a2 2 0 0 1 2-2h4l3 3h7a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2zM3 11h18"/></symbol>
+    <symbol id="file" viewBox="0 0 24 24"><path d="M13 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9zM13 2v7h7M8 13h8m-8 4h5"/></symbol>
+    <symbol id="image" viewBox="0 0 24 24"><rect x="2" y="3" width="20" height="18" rx="3"/><circle cx="8" cy="9" r="2"/><path d="m21 16-5-5L6 21"/></symbol>
+    <symbol id="check" viewBox="0 0 24 24"><path d="m4 13 5 5L20 6"/></symbol>
+    <symbol id="plus" viewBox="0 0 24 24"><path d="M12 4v16M4 12h16"/></symbol>
+    <symbol id="close" viewBox="0 0 24 24"><path d="m6 6 12 12M6 18 18 6"/></symbol>
+    <symbol id="local" viewBox="0 0 24 24"><path d="M3 8a14 14 0 0 1 18 0M6 12a9 9 0 0 1 12 0m-9 4a5 5 0 0 1 6 0M12 20h.01"/></symbol>
+  </svg>
+  <main>
+    <header>
+      <div class="brand"><img src="/glint.png" alt="" width="35" height="35">Glint</div>
+      <button id="disconnect" class="quiet" hidden>Disconnect</button>
+    </header>
+    <section id="gate" aria-live="polite">
+      <div class="devices">
+        <span><svg><use href="#mobile"/></svg></span>
+        <i></i><i></i><i></i>
+        <span><svg><use href="#computer"/></svg></span>
+      </div>
+      <h1 id="gate-title">Connecting to Glint</h1>
+      <p id="gate-text">Keep this page open and stay on the same Wi-Fi as your PC.</p>
+      <div id="code-box" hidden><strong id="code"></strong><p>Choose <b>Allow</b> in Glint if the numbers match.</p></div>
+      <button id="leave" class="quiet" hidden>Cancel</button>
+      <noscript>Enable JavaScript to transfer files.</noscript>
+    </section>
+    <section id="transfer" hidden>
+      <div class="intro">
+        <h1>Phone transfer</h1>
+        <div id="status" role="status">Connected to your PC</div>
+      </div>
+      <input id="files" type="file" multiple hidden>
+      <button id="send">
+        <span class="uplink"><svg><use href="#up"/></svg></span>
+        <span><strong>Send files to PC</strong><small>Save to Downloads</small></span>
+        <svg class="plus"><use href="#plus"/></svg>
+      </button>
+      <section id="activity" hidden>
+        <h2>In progress <span id="queued"></span></h2><div class="stack" id="active"></div>
+      </section>
+      <section>
+        <h2>From your PC <span id="count"></span></h2>
+        <div id="offers" class="stack"></div>
+        <div id="empty">
+          <svg><use href="#folder"/></svg>
+          <div><strong>No files shared yet</strong>
+          <p>On your PC, open Glint’s Phone transfer and select <b>Choose files</b>.</p></div>
+        </div>
+      </section>
+      <section id="past" hidden>
+        <h2>Recent transfers <button class="plain" id="clear">Clear</button></h2>
+        <div class="stack" id="history"></div>
+      </section>
+    </section>
+    <p id="message" class="warning" role="alert" hidden></p>
+    <footer><svg><use href="#local"/></svg> Local Wi-Fi <span>·</span> No cloud storage</footer>
+  </main>
+</body>
+</html>

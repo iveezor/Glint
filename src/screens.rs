@@ -138,6 +138,88 @@ mod tests {
     }
 
     #[test]
+    fn dock_anchor_is_independent_of_stale_explorer_reservations() {
+        use crate::Screen;
+        for (x, y, dpi) in [
+            (0, 0, 96),
+            (-1122, -618, 120),
+            (1920, -40, 144),
+            (0, 1080, 192),
+        ] {
+            let mut m = monitor("test", x, y, dpi);
+            m.bounds.right = x + 1122;
+            m.bounds.bottom = y + 618;
+            m.work = m.bounds;
+            for gap in [26, 0, 2, 48, 72, 96] {
+                m.work.bottom = m.bounds.bottom - gap;
+                let flat = Screen::on_display(&m, false, true).window_rect();
+                assert_eq!(flat.bottom, y + 618);
+                let manual = Screen::on_display(&m, true, true).window_rect();
+                assert_eq!(
+                    flat.bottom - manual.bottom,
+                    (dpi as f32 * 78. / 96.).round() as i32
+                );
+                assert_eq!(
+                    Screen::on_display(&m, false, false).window_rect().bottom,
+                    y + 618 - gap
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn repair_corrects_an_external_shift_without_changing_lift() {
+        use crate::Screen;
+        use windows::{core::w, Win32::UI::WindowsAndMessaging::*};
+        let mut m = monitor("test", 0, 0, 96);
+        m.bounds.right = 1122;
+        m.bounds.bottom = 618;
+        m.work = m.bounds;
+        m.work.bottom = 592;
+        unsafe {
+            // This hidden test window exercises Win32 positioning without
+            // moving the live dock, changing the desktop or stealing focus.
+            let h = CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                w!("STATIC"),
+                w!("Glint position test"),
+                WS_POPUP,
+                0,
+                0,
+                1,
+                1,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            for raised in [false, true, false] {
+                let s = Screen::on_display(&m, raised, true);
+                let expected = s.window_rect();
+                s.position(h).unwrap();
+                assert!(!s.ensure_position(h).unwrap());
+                SetWindowPos(
+                    h,
+                    None,
+                    expected.left,
+                    expected.top - 26,
+                    0,
+                    0,
+                    SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER,
+                )
+                .unwrap();
+                assert!(s.ensure_position(h).unwrap());
+                let mut actual = RECT::default();
+                GetWindowRect(h, &mut actual).unwrap();
+                assert_eq!(actual, expected);
+                assert_eq!(actual.bottom, if raised { 540 } else { 618 });
+            }
+            DestroyWindow(h).unwrap();
+        }
+    }
+
+    #[test]
     fn mixed_dpi_and_portrait_layouts_fit_each_work_area() {
         use crate::{model::Mode, Screen};
         for (w, h, dx, dy, dpi, reserved) in [
@@ -156,6 +238,13 @@ mod tests {
             for lifted in [false, true] {
                 let scr = Screen::on_display(&m, lifted, true);
                 assert_eq!(scr.edge_bottom, dy + h);
+                if !lifted {
+                    assert_eq!(scr.r.bottom, dy + h, "no native taskbar-sized gap");
+                    assert_eq!(
+                        Screen::on_display(&m, false, false).r.bottom,
+                        dy + h - reserved,
+                    );
+                }
                 assert_eq!(
                     Screen::on_display(&m, lifted, false).edge_bottom,
                     dy + h - reserved

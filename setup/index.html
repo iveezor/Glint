@@ -1,0 +1,260 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; connect-src 'none'">
+<title>Glint setup</title>
+<style>
+* { box-sizing:border-box }
+body { overflow:hidden; background:#080b13; font-family:"Segoe UI Variable","Segoe UI",system-ui,sans-serif; margin:0; color:#f9fbff; }
+canvas { position:fixed; width:100vw; height:100dvh; inset:0; pointer-events:none; }
+#stage { position:absolute; inset:0; margin:auto; width:min(100vw,177.777778dvh); aspect-ratio:16/9; container-type:inline-size; }
+button,input { position:absolute; border:0; margin:0; border-radius:100vw; padding:0; background:none; color:transparent; appearance:none; touch-action:manipulation }
+button { cursor:pointer; }
+button:focus-visible { outline:.13cqw solid #fff; outline-offset:.23cqw }
+input { border:0; outline:none; color:#f9fbff; font:400 1.75cqw "Segoe UI Variable","Segoe UI",system-ui,sans-serif; padding:0 2cqw .15cqw; letter-spacing:-.018cqw; caret-color:#d9f0ff; }
+input::placeholder { color:#cad6e7; opacity:1 }
+input::selection { background:#afd8fb; color:#132434 }
+button[hidden],input[hidden] { display:none }
+.sr-only { position:absolute; overflow:hidden; white-space:nowrap; width:1px; height:1px; clip-path:inset(50%); }
+</style>
+</head>
+<body>
+<canvas aria-hidden="true"></canvas>
+<main id="stage" aria-label="Glint setup" aria-describedby="description">
+  <div class="sr-only" id="description">Enter proceeds. Escape skips setup and keeps your current settings.</div>
+  <h1 class="sr-only" aria-live="polite" id="title">Thanks for downloading Glint</h1>
+  <input hidden id="name" aria-label="Display name" placeholder="Display name" maxlength="32" autocomplete="off" autocapitalize="words" spellcheck="false" dir="auto" enterkeyhint="next">
+  <button hidden id="start" role="switch" aria-label="Start at sign-in"></button>
+  <button hidden id="win" role="switch" aria-label="Open with Win"></button>
+  <button hidden id="auto" role="switch" aria-label="Auto-hide dock"></button>
+  <button hidden id="notify" role="switch" aria-label="Show notifications"></button>
+  <p class="sr-only" id="status" role="status"></p>
+  <button hidden id="back" aria-label="Back"></button>
+  <button hidden id="go" aria-label="Continue"></button>
+  <button hidden id="skip" aria-label="Skip setup"></button>
+  <button hidden id="finish" aria-label="Show my dock"></button>
+  <p id="error" role="alert" style="position:absolute;top:86%;width:100%;text-align:center;font-size:1.4cqw"></p>
+</main>
+
+<script>
+/* MOTION */
+</script>
+<script>
+(async()=>{
+'use strict';
+const img=async src=>{const im=new Image();im.src=src;await im.decode();return im;};
+const [bg,lake,dock]=await Promise.all([img('DATA_BG'),img('DATA_LAKE'),img('DATA_DOCK')]);
+const make=(w,h)=>Object.assign(document.createElement('canvas'),{width:w,height:h});
+const canvas=document.querySelector('canvas'),get=id=>document.getElementById(id);
+const {paint,base,intro,rects,clamp,smooth,between,delay}=setupMotion(canvas,make,bg,lake,dock);
+const keys=['start','win','auto','notify'],buttons=[...keys,'go','skip','back','finish'];
+const controls=[get('name'),...buttons.map(get)],reduced=matchMedia('(prefers-reduced-motion: reduce)');
+const screens=[[],[],['name','back','go','skip'],['start','win','auto','back','go','skip'],['notify','back','go','skip'],['finish'],[]];
+const headings=['Thanks for downloading Glint','Let’s set this up real quick.','What should we call you?','Make the dock yours','See alerts in the dock?','You’re all set.','Opening your dock'];
+const now=()=>performance.now()/1000;
+const host=window.chrome.webview;
+const initial=JSON.parse(new TextDecoder().decode(Uint8Array.from(atob('DATA_INITIAL'),c=>c.charCodeAt(0))));
+const ui={...base,reduced:reduced.matches,granted:initial.granted,denied:initial.denied};
+let saving=false;
+let buttonsFor=-1,busy=true,seqStart=now(),lastTime=seqStart,introStart=seqStart,move=null;
+let hover='',pressAt=-10,typeAt=-10,hideAt=-10,effectAt=-10,forcedFrame=true;
+let setting={},tweens={},composing=false,pending=false,gate=null,retreat=null;
+function fadeName(to,t){
+  gate={from:ui.reveal,to,t,sec:ui.reduced?.001:(to?.44:.145)};
+}
+function previewName(t){
+  if(pending&&!composing&&ui.name.trim()&&t-typeAt>=delay){
+    pending=false;ui.settled=ui.name;fadeName(1,t);
+    get('status').textContent='Good morning, '+ui.name.trim();
+  }
+  if(gate){
+    const k=clamp((t-gate.t)/gate.sec);
+    ui.reveal=gate.from+(gate.to-gate.from)*smooth(k);
+    if(k>=1)gate=null;
+  }
+}
+function retract(t){
+  retreat={from:ui.hide,t};hideAt=-10;
+}
+function hideAmount(t){
+  if(ui.reduced)return 0;
+  if(retreat){
+    const d=clamp((t-retreat.t)/.39);
+    const amount=retreat.from*(1-smooth(d));
+    if(d>=1)retreat=null;
+    return amount;
+  }
+  return between(t-hideAt,0,.49)-between(t-hideAt,.87,1.41);
+}
+const readName=()=>get('name').value.replace(/[\u0000-\u001f\u007f-\u009f\u2028-\u2029\u202a-\u202e\u2066-\u2069]/g,'');
+function size(){
+  const quality=Math.min(Math.sqrt(5000000/(innerWidth*innerHeight)),devicePixelRatio||1);
+  canvas.width=Math.round(innerWidth*quality);canvas.height=Math.round(innerHeight*quality);
+  forcedFrame=true;
+}
+size();
+addEventListener('resize',size);
+reduced.addEventListener('change',e=>{ui.reduced=e.matches;forcedFrame=true;});
+function changedName(){
+  ui.name=readName();
+  typeAt=now();pending=!!ui.name.trim();forcedFrame=true;
+  get('status').textContent='';
+  if(gate?.to!==0)fadeName(0,typeAt);
+}
+function reset(clear){
+  if(clear){
+    get('name').value=ui.name=ui.settled=initial.name;ui.reveal=Number(!!ui.name);
+    gate=null;pending=composing=false;typeAt=-10;retreat=null;
+    get('status').textContent='';
+    for(const k of keys){setting[k]=initial[k];ui[k]=Number(initial[k]);get(k).setAttribute('aria-checked',String(setting[k]));}
+    tweens={};
+  }
+  move=null;introStart=now();busy=true;hideAt=effectAt=pressAt=-10;retreat=null;ui.hide=0;
+  showControls(-1);
+  get('title').textContent=headings[0];
+  forcedFrame=true;
+}
+function showControls(i){
+  buttonsFor=i;hover='';ui.focus=false;ui.liveInput=i===2;
+  const enabled=screens[i]||[];
+  for(const el of controls)el.hidden=!enabled.includes(el.id);
+  if(i<0)return;
+  get('go').setAttribute('aria-label',i===4?'Finish':'Continue');
+  get('title').textContent=i===5&&ui.name.trim()?'You’re all set, '+ui.name.trim()+'.':headings[i];
+  if(i===2)get('name').focus({preventScroll:true});
+  if(i===3)get('status').textContent='Choose what the dock does. The preview responds to each switch.';
+  if(i===4)get('status').textContent=setting.notify?'Maya. See you at 7?':'Notifications are off.';
+  if(i===5)get('status').textContent=setting.win?'Press the Windows key to open Glint.':'Click the center of the dock to open Glint.';
+  if(i===6)requestAnimationFrame(()=>host.postMessage({kind:'done'}));
+  forcedFrame=true;
+}
+function goto(target){
+  if(busy)return;
+  if(target===1){reset(false);return;}
+  const from=buttonsFor;
+  busy=true;
+  move={from,target,t:now(),duration:ui.reduced?.03:target===6?1.41:.76};
+  retract(now());effectAt=-10;ui.press=0;
+  if(pending&&target>2){ui.settled=ui.name;pending=false;fadeName(1,now());}
+  showControls(-1);
+}
+function flip(k){
+  const value=setting[k]=!setting[k];
+  get(k).setAttribute('aria-checked',String(value));
+  tweens[k]={from:ui[k],to:Number(value),t:now(),dur:ui.reduced?0.01:k==='notify'?.46:.30};
+  retract(now());effectAt=-10;
+  if(k==='auto'&&value){
+    hideAt=now()-.49*Math.acos(1-2*clamp(ui.hide))/Math.PI;
+    retreat=null;get('status').textContent='The dock slides away when you leave it.';
+  }
+  else if(k==='notify'){get('status').textContent=value?'Maya. See you at 7?':'Notifications are off.';}
+  else {
+    ui.action=k==='start'?(value?'Glint will start at sign-in':'Open Glint manually'):
+      k==='win'?(value?'Win opens Glint':'Win opens Windows Start'):'The dock stays visible';
+    effectAt=now();get('status').textContent=ui.action;
+  }
+  forcedFrame=true;
+}
+function save(skip){
+  if(saving)return;
+  saving=true;
+  get('error').textContent='';
+  host.postMessage(skip?{kind:'skip'}:{kind:'save',name:ui.name.trim(),...setting});
+}
+host.addEventListener('message',ev=>{
+  if(!saving)return;
+  const reply=ev.data;
+  saving=false;
+  if(reply.kind==='saved'){
+    tweens={};gate=null;pending=false;
+    for(const k of keys)ui[k]=Number(setting[k]=reply[k]);
+    ui.settled=ui.name=reply.name;
+    goto(5);
+  }else{
+    get('error').textContent=reply.message||'Couldn’t save your settings. Try again.';
+    forcedFrame=true;
+  }
+});
+function act(id){
+  if(busy||saving||buttonsFor===6)return;
+  get('error').textContent='';
+  if(id==='go'&&buttonsFor===4)return save(false);
+  if(keys.includes(id))return flip(id);
+  if(id==='go')goto(buttonsFor+1);
+  else if(id==='back')goto(buttonsFor-1);
+  else if(id==='skip')save(true);
+  else if(id==='finish')goto(6);
+}
+for(const el of controls){
+   const [x,y,w,h]=rects[el.id];
+   Object.assign(el.style,{left:x/16+'%',top:y/9+'%',width:w/16+'%',height:h/9+'%'});
+   el.addEventListener('pointerenter',()=>{hover=el.id;forcedFrame=true;});
+   el.addEventListener('pointerleave',()=>{if(hover===el.id)hover='';forcedFrame=true;});
+   if(el.id!=='name'){
+     el.addEventListener('pointerdown',()=>{if(el.id==='go'||el.id==='finish')pressAt=now();});
+     el.addEventListener('click',()=>act(el.id));
+   }
+}
+get('name').addEventListener('input',changedName);
+get('name').addEventListener('compositionstart',()=>{composing=true;changedName();});
+get('name').addEventListener('compositionend',()=>{composing=false;changedName();});
+get('name').addEventListener('focus',()=>{ui.focus=true;forcedFrame=true;});
+get('name').addEventListener('blur',()=>{ui.focus=false;forcedFrame=true;});
+addEventListener('keydown',ev=>{
+  if(ev.metaKey||ev.ctrlKey||ev.altKey||ev.repeat||ev.isComposing)return;
+  if(busy){
+    if(!move&&['Enter',' '].includes(ev.key)){introStart=now()-4.07;ev.preventDefault();}
+    return;
+  }
+  if(ev.key==='Escape'){ev.preventDefault();act(buttonsFor===5?'finish':'skip');return;}
+  if(ev.key==='Enter'&&ev.target.tagName!=='BUTTON'){
+    ev.preventDefault();act(buttonsFor===5?'finish':'go');
+  }
+});
+get('stage').addEventListener('click',ev=>{
+  if(ev.target.id!=='stage')return;
+  if(busy&&!move)introStart=now()-4.07;
+});
+function draw(ms){
+  const t=ms/1000,age=t-seqStart;
+  requestAnimationFrame(draw);
+  if(document.hidden||t<lastTime)return;
+  if(!forcedFrame&&!busy&&!gate&&!pending&&!retreat&&!Object.keys(tweens).length&&t-effectAt>1.7&&t-hideAt>1.45&&t-pressAt>.18){
+    if(ui.reduced||t-lastTime<1/32)return;
+  }
+  lastTime=t;forcedFrame=false;
+  if(busy){
+    if(move){
+      const k=clamp((t-move.t)/move.duration);
+      if(move.target-move.from>1){
+        if(k<.5){ui.step=move.from;ui.skipAlpha=1-smooth(k*2);}
+        else{ui.step=move.target;ui.skipAlpha=smooth(k*2-1);}
+      } else ui.step=move.from+(move.target-move.from)*smooth(k);
+      if(k>=1){busy=false;showControls(move.target);move=null;ui.skipAlpha=1;}
+    } else {
+      const dt=t-introStart;
+      ui.step=ui.reduced?(dt>=4.15?2:dt>=1.88?1:0):intro(Math.max(0,dt));
+      if(ui.step>=1&&ui.step<2&&get('title').textContent!==headings[1])get('title').textContent=headings[1];
+      if(ui.step>=2){busy=false;showControls(2);}
+    }
+  }
+  for(const k of keys)if(tweens[k]){
+    const a=tweens[k],q=clamp((t-a.t)/a.dur);ui[k]=a.from+(a.to-a.from)*smooth(q);
+    if(q>=1)delete tweens[k];
+  }
+  previewName(t);
+  ui.hover=hover||(document.activeElement?.matches('button:focus-visible')?document.activeElement.id:'');
+
+  ui.press=ui.reduced?0:Math.sin(Math.PI*clamp((t-pressAt)/.17));
+  ui.hide=hideAmount(t);
+  ui.effect=between(t-effectAt,0,.36)-between(t-effectAt,1.22,1.67);
+  ui.intro=Math.max(0,t-introStart);
+  paint(age,ui);
+}
+reset(true);requestAnimationFrame(draw);host.postMessage({kind:'ready'});
+})().catch(()=>{window.chrome.webview.postMessage({kind:'failed'});});
+</script>
+</body>
+</html>

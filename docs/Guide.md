@@ -1,4 +1,4 @@
-# Glint 0.11.1 for Windows 11
+# Glint 0.13 for Windows 11
 
 Glint is a native Rust dock and launcher for Windows 11. Use the [Windows 11 installer](../README.md#install-glint) or [build the project](../README.md#build-on-windows). If Glint is already running, launching it again toggles the current launcher.
 
@@ -60,6 +60,20 @@ Use Tab or Up and Down to select controls. Left and Right adjust the selected sl
 
 Windows can ask for radio permission when you first use a switch and for location access when you request nearby Wi-Fi networks. Glint only reads nearby networks when you open or refresh that page. It leaves passwords and pairing codes to Windows and does not record microphone audio. If access is restricted, use **Windows settings** at the bottom of the page. Changing a radio can disconnect devices or interrupt network access.
 
+## Phone transfer
+
+Use the same trusted home or office network on both devices. The PC can also use Ethernet on that network. The phone only needs its camera and a modern browser.
+
+1. Open **Quick Settings → Phone** or tap Win and type **send files**. Select **Show QR code**. Opening the panel alone leaves the connection off.
+2. Scan the code with your phone. Open the page in the phone’s browser. Check that the six digits on both screens match. Choose **Allow** on your PC only when you recognize the device and the digits match. If Glint closed while you were checking a Windows prompt, reopen **Phone**.
+3. To send to the PC, tap **Send files to PC** on your phone. Completed files appear in your Windows Downloads folder. Glint adds a number to a duplicate name so the original stays intact. **Downloads** on the PC opens that folder.
+4. To send to the phone, select **Choose files** in Glint. You can offer up to 32 files at once. Tap the download button next to a file under **From your PC**. If the browser needs an extra tap, choose **Save** in **Recent transfers**. Remove a file from the PC’s list to stop sharing it. The original stays on your PC.
+5. Keep the browser tab open while sending. Use **Disconnect** when finished. A code lasts three minutes. An approved session ends after 15 minutes without transfer activity. A brief connection loss can resume in the same tab for up to 90 seconds. Hiding Glint with Ctrl + Alt + G or quitting ends the session.
+
+**Network and privacy.** The PC serves the page directly over local HTTP. File records are encrypted with a key in the QR code, but someone controlling the network could modify the initial page. Keep the code private and use this only on a network you trust. Glint provides access to the files you choose and can receive uploads into Downloads. It has no cloud relay or directory browser. Browser history and the phone’s downloads are managed by the browser.
+
+**If the page does not open**, check that both devices are on the same private IPv4 subnet. Guest networks can isolate devices. If the PC has several connections, choose **Switch network** and scan the new code. Check Windows Firewall permissions for Glint on the trusted private network. Glint leaves firewall rules alone. Some browsers limit large downloads, especially on phones low on storage. Keep the page open and save files individually. The PC’s Downloads location must support Windows download markers.
+
 ## Multiple displays
 
 Glint uses one dock. With **Follow the pointer** selected, pause near the bottom center of a screen to move the dock there, or press Win there to open the launcher. Close any open panel before switching screens. Under **Displays**, select a screen to pin Glint to it. When a pinned screen disconnects, the dock uses the main screen until the pinned one returns. Select **Follow the pointer** to clear the pin.
@@ -84,7 +98,7 @@ While hiding the taskbar, Glint starts a second windowless Glint process. This h
 
 The dock slides away about half a second after you move away. **Pause just above the bottom center of the screen** to bring it back. You can also pause anywhere along the lower edge under the dock. The very bottom pixel works with the Windows taskbar hidden. The dock stays open while you use a menu, preview, launcher or Today. Tap Win to go straight to the launcher even while the dock is tucked away.
 
-Right-click Glint’s Windows logo and choose **Keep dock visible** to pin the bar. Choose **Auto-hide dock** to restore the default. Glint remembers the choice between sessions. **Lift dock** moves the dock higher and leaves the reveal area at the lower edge of the work area.
+Right-click Glint’s Windows logo and choose **Keep dock visible** to pin the bar or **Auto-hide dock** to have it slide away. Glint remembers the choice. **Lift dock** raises it by 78 logical pixels. **Return dock to bottom** restores the normal position. While Glint replaces the Windows taskbar, the dock follows the physical edge of each display, even if Windows keeps space reserved for its own taskbar.
 
 The dock and panels have a matte graphite finish. Moving between controls highlights the section you can click. Choose **Reduce motion** in the Windows-logo menu to skip transitions, including the clock wipe. **Enable motion** restores the animations.
 
@@ -122,7 +136,21 @@ You can save up to nine pins. Running apps can extend the dock beyond the pins a
 
 Glint leaves Explorer running and preserves your wallpaper and Windows taskbar settings. Win combinations such as Win + E pass through to Windows. Some games, elevated applications, managed devices and other shortcut tools can limit interception or focus changes.
 
-The MSI installs to `%LOCALAPPDATA%\Programs\Glint` and creates a Start menu shortcut. It leaves automatic startup off. Quit Glint before you upgrade or uninstall it. To remove it, open **Settings → Apps → Installed apps**. The installer and executable are unsigned.
+The MSI installs to `%LOCALAPPDATA%\Programs\Glint` and creates a Start menu shortcut. An interactive install launches Glint when it succeeds. A silent deployment, repair or removal skips that launch. Quit Glint before a manual upgrade or uninstall. To remove it, open **Settings → Apps → Installed apps**. The initial installer has no Windows publisher certificate.
+
+### First launch
+
+Setup appears full screen once. Type the display name you want in Today. Pause briefly to see a preview. Leaving the field blank keeps your Windows account name private. Choose whether to start at sign-in, use the Windows key for Glint, auto-hide the dock and mirror notifications. The example alert belongs to the preview. Windows controls access to real notifications.
+
+Choose **Finish** to save, then **Show my dock**. **Skip setup** keeps the original choices. Closing with Alt + F4 before saving leaves setup available at next launch. Right-click Glint’s Windows button and choose **Run setup again** to revisit any choice. You can also start `Glint.exe --setup`. The WebView2 Runtime is only used for setup.
+
+### Automatic updates
+
+A per-user MSI installation checks the signed GitHub feed shortly after starting and every 15 minutes. On an idle dock it verifies and installs a newer MSI, then starts Glint again. An open menu, timer or active phone transfer delays the restart. Right-click Glint’s Windows button and choose **Pause automatic updates** or **Enable automatic updates**. Older releases and portable copies need a one-time MSI installation to join the channel.
+
+### Local data
+
+Your display name and setup completion are stored in `setup-v3.json`. The update toggle uses `updates.txt`. Start at sign-in uses your Windows Startup folder. Setup never sends your name or choices to the update service.
 
 Preferences and tasks are local to `%LOCALAPPDATA%\Glint`. Dock order, tasks, raised position, auto-hide, Windows taskbar visibility and the Win key preference use `dock.txt`, `today.txt`, `position.txt`, `autohide.txt`, `taskbar.txt` and `native-start.txt`. The notification switch uses `notifications.txt`. The optional screen pin is stored in `display.txt`. Device names, network lists and audio session details stay in memory. These preferences are separate from the program. A running timer, an unfinished task entry, the undo history and the motion toggle are session-only.
 

@@ -8,6 +8,7 @@ mod typing;
 use desktop::Tool;
 mod control;
 mod panel;
+mod phone;
 use quick::{Command as Quick, Page as QuickPage};
 mod backlight;
 mod devices;
@@ -17,6 +18,7 @@ mod grid;
 mod quick;
 mod radios;
 mod screens;
+mod setup;
 use flyout::{Flyout, Owner};
 use grid::Grid;
 mod model;
@@ -27,6 +29,7 @@ use preview::Peek;
 mod shell;
 mod taskbar;
 mod ui;
+mod update;
 mod winkey;
 use model::*;
 use paint::*;
@@ -43,6 +46,10 @@ use windows::{
 const LOST: u32 = WM_APP + 2;
 const REPOSITION: u32 = WM_APP + 3;
 const OPEN: u32 = WM_APP + 4;
+const INTRODUCE: u32 = WM_APP + 10;
+const WELCOME: usize = 21;
+const WELCOME_MS: u32 = 5_000;
+const SETUP: u32 = WM_APP + 12;
 const LEAVE: u32 = 0x02a3;
 const POLL: usize = 1;
 const HOVERING: usize = 2;
@@ -135,9 +142,13 @@ struct Screen {
 impl Screen {
     fn fit(mut r: RECT, edge_bottom: i32, dpi: u32, lifted: bool) -> Self {
         let factor = dpi.max(48) as f32 / 96.;
-        if lifted {
-            r.bottom -= (factor * 78.).round() as i32;
-        }
+        // Only the explicit Lift setting moves the dock off its chosen edge.
+        r.bottom = edge_bottom
+            - if lifted {
+                (factor * 78.).round() as i32
+            } else {
+                0
+            };
         let scale = factor
             .min((r.right - r.left) as f32 / 1420.)
             .min((r.bottom - r.top) as f32 / 818.);
@@ -153,6 +164,8 @@ impl Screen {
         } else {
             m.work.bottom
         };
+        // Hiding Shell_TrayWnd does not release Explorer's appbar reservation.
+        // Use the monitor's actual bottom while Glint owns that edge.
         Self::fit(m.work, edge, m.dpi, lifted)
     }
     unsafe fn current(s: &State) -> Result<Self> {
@@ -176,6 +189,9 @@ impl Screen {
                 bottom: GetSystemMetrics(SM_CYSCREEN),
             };
         }
+        if s.hide_taskbar {
+            r.bottom = GetSystemMetrics(SM_CYSCREEN);
+        }
         Ok(Self::fit(r, r.bottom, GetDpiForSystem(), s.lifted))
     }
     fn width(self) -> f32 {
@@ -184,15 +200,32 @@ impl Screen {
     fn layout(self, mode: Mode) -> Layout {
         Layout::new(self.width(), 807., mode)
     }
+    fn window_rect(self) -> RECT {
+        RECT {
+            top: self.r.bottom - (818. * self.scale).floor() as i32,
+            ..self.r
+        }
+    }
+    unsafe fn ensure_position(self, h: HWND) -> Result<bool> {
+        // After sleep, DPI changes or a shell restart Windows can constrain
+        // the existing window even when monitor metrics have not changed.
+        let mut actual = RECT::default();
+        GetWindowRect(h, &mut actual)?;
+        if actual == self.window_rect() || IsIconic(h).as_bool() {
+            return Ok(false);
+        }
+        self.position(h)?;
+        Ok(true)
+    }
     unsafe fn position(self, h: HWND) -> Result<()> {
-        let height = (818. * self.scale).floor() as i32;
+        let r = self.window_rect();
         SetWindowPos(
             h,
             Some(HWND_TOPMOST),
-            self.r.left,
-            self.r.bottom - height,
-            self.r.right - self.r.left,
-            height,
+            r.left,
+            r.top,
+            r.right - r.left,
+            r.bottom - r.top,
             SWP_NOACTIVATE,
         )
     }
@@ -1057,6 +1090,7 @@ struct App {
     rx: Receiver<shell::Update>,
     router: Option<winkey::Router>,
     taskbar: taskbar::Controller,
+    updater: update::Manager,
     edge: edge::Edge,
     hidden: bool,
     tracking: bool,
@@ -1388,9 +1422,102 @@ impl App {
         self.v.reset_grids(&self.s)?;
         self.v.draw(&self.s)
     }
+    fn finish_welcome(&mut self) -> Result<()> {
+        if self.s.welcome {
+            self.v.cancel(WELCOME);
+            self.s.welcome = false;
+            self.edge.reset();
+            self.v
+                .scene
+                .paint(&self.v.media, |c| ui::media(c, &self.s))?;
+        }
+        Ok(())
+    }
+
+    fn rerun_setup(&mut self) -> Result<()> {
+        if self.s.demo {
+            return Ok(());
+        }
+        self.return_tray();
+        self.mode(Mode::Bar)?;
+        self.v.pop_down(false)?;
+        self.v.drop_peek();
+        self.dismiss_notice()?;
+        self.pending = None;
+        self.v.cancel(EDGE);
+        self.v.cancel(POLL);
+        self.router.take();
+        winkey::ENABLED.store(false, std::sync::atomic::Ordering::Relaxed);
+        if let Some(c) = &self.listener {
+            c.switch(false);
+        }
+        let hwnd = self.v.hwnd;
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_HIDE);
+        }
+        let outcome = setup::show();
+        self.hidden = false;
+        shell::HIDDEN.store(false, std::sync::atomic::Ordering::Relaxed);
+        self.s.name = setup::display_name();
+        self.s.auto_hide = !shell::load("autohide.txt").iter().any(|s| s == "pinned");
+        self.s.alerts = shell::load("notifications.txt").iter().any(|s| s == "on");
+        if !shell::load("native-start.txt")
+            .iter()
+            .any(|s| s == "native")
+        {
+            self.router = winkey::Router::install(hwnd);
+        }
+        winkey::ENABLED.store(self.router.is_some(), std::sync::atomic::Ordering::Relaxed);
+        if let Some(c) = &self.listener {
+            c.switch(self.s.alerts);
+        }
+        self.s.welcome = outcome.saved;
+        self.refresh_displays()?;
+        self.wake(true)?;
+        self.v.reset_grids(&self.s)?;
+        self.v.draw(&self.s)?;
+        self.v
+            .scene
+            .paint(&self.v.media, |c| ui::media(c, &self.s))?;
+        self.v.timer(POLL, 2000);
+        self.track_edges();
+        self.updates()?;
+        self.device_updates()?;
+        self.phone_update()?;
+        self.taskbar.sync(hwnd, self.s.hide_taskbar);
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        }
+        self.v.scene.backdrop(true, true);
+        self.complete_setup(outcome);
+        Ok(())
+    }
+    fn complete_setup(&mut self, outcome: setup::Outcome) {
+        if self.s.welcome {
+            self.v.timer(WELCOME, WELCOME_MS);
+        }
+        if outcome.prompt {
+            if let Some(listener) = &self.listener {
+                if listener.request().is_err() {
+                    self.s.access = notifications::Access::Blocked;
+                }
+            }
+        }
+    }
     fn act(&mut self, a: Action) -> Result<()> {
         match a {
             Action::None => (),
+            Action::Setup => return self.rerun_setup(),
+            Action::AutoUpdate => {
+                if let Some(enabled) = self.s.auto_update {
+                    if shell::save("updates.txt", &[if enabled { "off" } else { "on" }.into()]) {
+                        self.s.auto_update = Some(!enabled);
+                        self.updater.reset();
+                    } else {
+                        return self.note("Couldn’t save your update preference.");
+                    }
+                }
+            }
             Action::ToggleNotices => return self.toggle_notices(),
             Action::HideNotice => {
                 self.dismiss_notice()?;
@@ -1668,12 +1795,14 @@ impl App {
                 }
             }
             Action::Hide => {
+                self.s.quick.phone.stop();
                 self.pending = None;
                 self.dismiss_notice()?;
                 self.v.clear_banner()?;
                 self.mode(Mode::Bar)?;
                 self.v.scene.backdrop(false, false);
                 self.hidden = true;
+                self.taskbar.sync(self.v.hwnd, false);
                 shell::HIDDEN.store(true, std::sync::atomic::Ordering::Relaxed);
                 if let Some(c) = &self.listener {
                     c.switch(false);
@@ -2201,9 +2330,17 @@ impl App {
             self.v.cancel(EDGE);
         }
     }
+    fn repair_position(&self) -> Result<()> {
+        if unsafe { self.v.screen.ensure_position(self.v.hwnd)? } && !self.hidden && !self.v.tucked
+        {
+            // The gradient lives in a separate, click-through window.
+            self.v.scene.backdrop(true, false);
+        }
+        Ok(())
+    }
     fn relocate(&mut self, screen: Screen) -> Result<()> {
         if screen == self.v.screen {
-            return Ok(());
+            return self.repair_position();
         }
         self.end_drag();
         self.edge.reset();
@@ -2337,6 +2474,7 @@ impl App {
         // The auto-hide grace interval exceeds the complete return motion.
         // Start it as soon as a panel releases input, even during its exit.
         if self.hidden
+            || self.s.welcome
             || self.visit.is_some()
             || self.s.toast.is_some()
             || self.s.mode != Mode::Bar
@@ -2381,6 +2519,7 @@ impl App {
             self.v.cancel(id);
         }
         match id {
+            WELCOME => self.finish_welcome()?,
             banner::EXPIRE => self.expire_notice()?,
             banner::PENDING => self.present()?,
             banner::CLEAR => self.v.finish_banner()?,
@@ -2395,6 +2534,29 @@ impl App {
                 }
                 if self.s.hide_taskbar && self.visit.is_none() {
                     self.taskbar.sync(self.v.hwnd, true);
+                    self.repair_position()?;
+                }
+                if self.s.auto_update == Some(true) {
+                    let idle = self.s.mode == Mode::Bar
+                        && self.v.fly.is_none()
+                        && self.v.peek.is_none()
+                        && self.v.hover.is_none()
+                        && self.press.is_none()
+                        && self.drag.is_none()
+                        && self.visit.is_none()
+                        && self.pending.is_none()
+                        && !self.s.welcome
+                        && self.s.toast.is_none()
+                        && self.s.timer.is_none()
+                        && !self.s.quick.phone.active()
+                        && !self.s.quick.phone.picking()
+                        && self.s.quick.changing.is_none();
+                    if self.updater.poll(idle) {
+                        unsafe {
+                            PostQuitMessage(0);
+                        }
+                        return Ok(());
+                    }
                 }
                 if self.s.toast.is_some() && !self.s.demo && !notifications::accepting() {
                     self.dismiss_notice()?;
@@ -2498,6 +2660,14 @@ impl App {
     fn event(&mut self, msg: &MSG) -> Result<()> {
         let (w, l) = (msg.wParam.0, msg.lParam);
         let h = self.v.hwnd;
+        if self.s.welcome
+            && matches!(
+                msg.message,
+                WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_HOTKEY | OPEN | winkey::TOGGLE
+            )
+        {
+            self.finish_welcome()?;
+        }
         if matches!(msg.message, WM_LBUTTONDOWN | WM_RBUTTONDOWN) {
             let (x, y) = point(l);
             let k = self.v.screen.scale;
@@ -2663,7 +2833,8 @@ impl App {
                     self.input(ch)?;
                 }
             }
-            WM_HOTKEY | OPEN | winkey::TOGGLE => {
+            SETUP => self.rerun_setup()?,
+            WM_HOTKEY | OPEN | winkey::TOGGLE | INTRODUCE => {
                 self.return_tray();
                 if w == 2 && !self.hidden {
                     self.act(Action::Hide)?;
@@ -2678,11 +2849,21 @@ impl App {
                         }
                         self.v.timer(POLL, 2000);
                         self.track_edges();
+                        self.taskbar.sync(h, self.s.hide_taskbar);
                         unsafe {
                             let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
                         }
                     }
-                    if w != 2 {
+                    if msg.message == INTRODUCE && !self.s.demo {
+                        self.mode(Mode::Bar)?;
+                        self.s.welcome = true;
+                        self.taskbar.sync(h, self.s.hide_taskbar);
+                        self.refresh_displays()?;
+                        self.v
+                            .scene
+                            .paint(&self.v.media, |c| ui::media(c, &self.s))?;
+                        self.v.timer(WELCOME, WELCOME_MS);
+                    } else if w != 2 {
                         self.act(Action::Dock(0))?;
                     }
                 }
@@ -2693,7 +2874,7 @@ impl App {
                 }
             }
             LOST => unsafe {
-                if GetForegroundWindow() != h {
+                if GetForegroundWindow() != h && !self.s.quick.phone.picking() {
                     self.end_drag();
                     self.v.pop_down(true)?;
                     self.v.drop_peek();
@@ -2705,6 +2886,7 @@ impl App {
             REPOSITION => self.v.timer(REFRESH, 200),
             shell::READY => self.updates()?,
             devices::READY => self.device_updates()?,
+            phone::READY => self.phone_update()?,
             PREVIEW_READY => self.timer(HOVERING)?,
             FRAME_READY if self.v.preview_due.is_some() => {
                 self.v.frames.waiting = false;
@@ -2738,13 +2920,26 @@ unsafe fn run() -> Result<()> {
         apartmentType: DQTAT_COM_STA,
     })?;
     let demo = std::env::args().any(|x| x == "--demo");
+    let installed = !demo && std::env::args().any(|x| x == "--after-install");
+    let rerun = !demo && std::env::args().any(|x| x == "--setup");
     let class = if demo {
         w!("Glint.Showcase")
     } else {
         w!("Glint.Dock")
     };
     if let Ok(existing) = FindWindowW(class, PCWSTR::null()) {
-        let _ = PostMessageW(Some(existing), OPEN, WPARAM(0), LPARAM(0));
+        let _ = PostMessageW(
+            Some(existing),
+            if rerun {
+                SETUP
+            } else if installed {
+                INTRODUCE
+            } else {
+                OPEN
+            },
+            WPARAM(0),
+            LPARAM(0),
+        );
         return Ok(());
     }
     let module = GetModuleHandleW(None)?;
@@ -2782,7 +2977,20 @@ unsafe fn run() -> Result<()> {
         Some((&mut motion as *mut BOOL).cast()),
         SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
     );
+    let mut taskbar = taskbar::Controller::default();
+    if !demo && !shell::load("taskbar.txt").iter().any(|s| s == "native") {
+        taskbar.prepare(hwnd);
+    }
+    let outcome = if !demo && (rerun || setup::needed()) {
+        setup::show()
+    } else {
+        setup::Outcome::default()
+    };
+    if !IsWindow(Some(hwnd)).as_bool() {
+        return Ok(());
+    }
     let mut s = State::new(demo, motion.as_bool());
+    s.welcome = outcome.saved || installed;
     if !demo {
         let mods = MOD_NOREPEAT | MOD_CONTROL | MOD_ALT;
         s.shortcut = RegisterHotKey(Some(hwnd), 1, mods, VK_SPACE.0 as u32).is_ok();
@@ -2808,7 +3016,8 @@ unsafe fn run() -> Result<()> {
         s,
         rx,
         router,
-        taskbar: taskbar::Controller::default(),
+        taskbar,
+        updater: update::Manager::default(),
         edge: edge::Edge::default(),
         hidden: false,
         tracking: false,
@@ -2831,13 +3040,14 @@ unsafe fn run() -> Result<()> {
     app.query_devices();
     app.v.timer(POLL, 2000);
     app.track_edges();
+    app.complete_setup(outcome);
     let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
     if !IsWindowVisible(hwnd).as_bool() {
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
     }
     app.v.scene.backdrop(true, true);
     if !demo {
-        app.taskbar.sync(hwnd, app.s.hide_taskbar);
+        app.taskbar.shown(hwnd, app.s.hide_taskbar);
     }
     let mut msg = MSG::default();
     while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
@@ -2865,7 +3075,7 @@ fn main() {
         }
         return;
     }
-    if taskbar::is_worker() {
+    if taskbar::is_worker() || update::command() {
         return;
     }
     unsafe {

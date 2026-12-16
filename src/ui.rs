@@ -166,6 +166,10 @@ fn art(c: &Canvas, s: &State, a: Box2) {
     }
 }
 pub fn media(c: &Canvas, s: &State) {
+    if s.welcome {
+        c.mid(&greeting(s), b(12., 0., c.w - 24., 41.), 15, WHITE);
+        return;
+    }
     art(c, s, b(5., 5., 32., 32.));
     let timer = s.remaining();
     let title = if s.finished {
@@ -380,13 +384,14 @@ pub fn home(c: &Canvas, s: &State, hit: &mut Hits, all: bool) {
         12.,
     );
     c.fill(b(32., y + 10., 31., 31.), 15.5, GOLD);
+    let account = if s.name.is_empty() { "Guest" } else { &s.name };
     c.mid(
-        &s.name.chars().take(1).collect::<String>().to_uppercase(),
+        &account.chars().take(1).collect::<String>().to_uppercase(),
         b(32., y + 9., 31., 31.),
         15,
         0xff38261b,
     );
-    c.bold(&s.name, b(74., y, 164., 51.), 14, WHITE);
+    c.bold(account, b(74., y, 164., 51.), 14, WHITE);
     let files = b(237., y + 7., 106., 37.);
     c.fill(files, 11., 0x12ffffff);
     button(
@@ -523,9 +528,8 @@ fn tile(
     c.bold(label, b(a.x + 36., a.y + 5., a.w - 44., 25.), 13, DIM);
     c.bold(value, b(a.x + 14., a.y + 29., a.w - 26., 30.), 15, WHITE);
 }
-fn day(c: &Canvas, s: &State, hit: &mut Hits) {
-    let t = s.now;
-    let hour = t.wHour;
+fn greeting(s: &State) -> String {
+    let hour = s.now.wHour;
     let part = if hour < 12 {
         "morning"
     } else if hour < 18 {
@@ -533,12 +537,15 @@ fn day(c: &Canvas, s: &State, hit: &mut Hits) {
     } else {
         "evening"
     };
-    c.bold(
-        &format!("Good {part}, {}", s.name),
-        b(21., 12., 270., 30.),
-        19,
-        WHITE,
-    );
+    if s.name.is_empty() {
+        format!("Good {part}")
+    } else {
+        format!("Good {part}, {}", s.name)
+    }
+}
+fn day(c: &Canvas, s: &State, hit: &mut Hits) {
+    let t = s.now;
+    c.bold(&greeting(s), b(21., 12., 270., 30.), 19, WHITE);
     c.text(&s.date(), b(21., 40., 249., 20.), 14, DIM);
     c.mid(&s.clock(), b(296., 13., 101., 46.), 25, WHITE);
     let info = b(17., 73., 382., 49.);

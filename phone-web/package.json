@@ -1,0 +1,15 @@
+{
+  "name": "glint-phone",
+  "version": "0.13.0",
+  "private": true,
+  "description": "Browser dependencies for the local Glint transfer page",
+  "scripts": {
+    "build": "esbuild vendor-entry.js --bundle --format=iife --global-name=GlintCipher --target=es2020 --minify --legal-comments=inline --outfile=vendor.js"
+  },
+  "dependencies": {
+    "@noble/ciphers": "2.5.0"
+  },
+  "devDependencies": {
+    "esbuild": "0.28.2"
+  }
+}

@@ -36,6 +36,10 @@ jobs:
           Write-Output "Using $($rc.FullName)"
       - name: Prepare Rust
         run: rustup toolchain install stable-x86_64-pc-windows-msvc --profile minimal --component rustfmt,clippy
+      - name: Stamp the MSI version for this push
+        if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'iveezor/Glint' && github.repository_id == '1498347150' }}
+        shell: pwsh
+        run: ./packaging/stamp.ps1 -Build ${{ github.run_number }}
       - name: Check formatting
         run: cargo +stable-msvc fmt --all --check
       - name: Run tests
@@ -47,3 +51,58 @@ jobs:
       - name: Verify the version and embedded icons
         shell: pwsh
         run: ./.github/check-resources.ps1
+      - name: Package Windows installer with pinned WiX 3.14.1
+        shell: pwsh
+        run: |
+          $zip = Join-Path $env:RUNNER_TEMP 'wix314.zip'
+          $bin = Join-Path $env:RUNNER_TEMP 'wix314'
+          Invoke-WebRequest -Uri 'https://github.com/wixtoolset/wix3/releases/download/wix3141rtm/wix314-binaries.zip' -OutFile $zip
+          if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -ne '6AC824E1642D6F7277D0ED7EA09411A508F6116BA6FAE0AA5F2C7DAA2FF43D31') {
+            throw 'WiX download integrity check failed'
+          }
+          Expand-Archive -LiteralPath $zip -DestinationPath $bin
+          ./packaging/build.ps1 -WixBin $bin
+      - name: Verify MSI upgrade and rollback on the disposable runner
+        shell: pwsh
+        run: ./.github/test-msi.ps1 -WixBin "$env:RUNNER_TEMP\wix314"
+      - name: Store the tested installer
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: glint-msi
+          path: dist/Glint-*-Windows11-x64.msi
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
+
+  publish:
+    name: Sign and publish the Windows update
+    needs: check
+    if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'iveezor/Glint' && github.repository_id == '1498347150' }}
+    permissions:
+      contents: write
+    runs-on: windows-2025
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            packaging
+            src/update
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: glint-msi
+          path: dist
+      - name: Validate package identity and sign the update
+        shell: pwsh
+        env:
+          GLINT_UPDATE_SIGNING_KEY: ${{ secrets.GLINT_UPDATE_SIGNING_KEY }}
+        run: |
+          $msi = @(Get-ChildItem -LiteralPath dist -Filter 'Glint-*-Windows11-x64.msi' -File)
+          if ($msi.Count -ne 1) { throw 'Expected exactly one installer' }
+          ./packaging/sign.ps1 -Installer $msi[0].FullName -Commit $env:GITHUB_SHA -OutDir "$env:RUNNER_TEMP\feed"
+      - name: Advance the separate update feed
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: ./packaging/publish.ps1 -Feed "$env:RUNNER_TEMP\feed"

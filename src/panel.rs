@@ -65,6 +65,9 @@ pub fn sound_icon(q: &Controls) -> &'static str {
 }
 pub fn tray(c: &Canvas, q: &Controls) {
     c.sym("\u{e70e}", b(5., 0., 26., 35.), 13, DIM);
+    if q.phone.active() {
+        c.fill(b(16., 24., 4., 4.), 2., MINT);
+    }
     let radio = |v| if v == Switch::On { WHITE } else { FAINT };
     c.sym(wifi(q), b(38., 0., 26., 35.), 16, radio(q.wireless.wifi));
     c.sym(BT, b(68., 0., 26., 35.), 16, radio(q.wireless.bluetooth));
@@ -317,7 +320,7 @@ impl Painter<'_, '_> {
             if q.page == Main { 23 } else { 21 },
             WHITE,
         );
-        if !q.reading && q.changing.is_none() {
+        if q.page != Phone && !q.reading && q.changing.is_none() {
             self.icon(
                 "\u{e72c}",
                 336.,
@@ -486,13 +489,17 @@ impl Painter<'_, '_> {
             &[
                 (MIXER, "Mixer", go(Mixer)),
                 (DISPLAY, "Displays", go(Display)),
+                ("\u{e8ea}", "Phone", go(Phone)),
                 (
                     "\u{ea8f}",
-                    "Notifications",
+                    "Alerts",
                     Action::Desktop(crate::desktop::Tool::Notifications),
                 ),
             ],
         );
+        if self.q.phone.active() {
+            self.c.fill(b(288., 340., 7., 7.), 3.5, MINT);
+        }
     }
     fn wifi_page(&mut self) {
         self.wireless_card(Kind::Wifi, false);
@@ -961,6 +968,7 @@ pub fn draw(c: &Canvas, s: &State, hits: &mut Hits, meters: &mut Vec<Meter>) {
         Mixer => p.mixer(),
         Display => p.display(),
         Power => p.power(level, ac),
+        Phone => return crate::phone::panel::draw(c, s, hits),
     }
     p.footer(level, ac);
 }

@@ -234,6 +234,7 @@ impl Menu {
                     ("\u{e9e9}", ScreenPage::Mixer),
                     ("\u{e7f8}", ScreenPage::Display),
                     ("\u{e83f}", ScreenPage::Power),
+                    ("\u{e8ea}", ScreenPage::Phone),
                 ] {
                     m.add(icon, page.title(), Control(Command::Page(page)));
                 }
@@ -311,6 +312,20 @@ impl Menu {
                     },
                     Lift,
                 );
+                if owner == Owner::Start && !s.demo {
+                    m.add("\u{e713}", "Run setup again", Setup);
+                    if let Some(on) = s.auto_update {
+                        m.add(
+                            "\u{e895}",
+                            if on {
+                                "Pause automatic updates"
+                            } else {
+                                "Enable automatic updates"
+                            },
+                            AutoUpdate,
+                        );
+                    }
+                }
                 m.group("\u{e711}", "Quit Glint", Exit);
                 m
             }

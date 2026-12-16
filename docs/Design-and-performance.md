@@ -1,4 +1,26 @@
-# Glint 0.11.1 design and performance
+# Glint 0.13 design and performance
+
+## Installation and taskbar
+
+The interactive MSI launches the installed executable with `--after-install` after InstallFinalize. Repairs, removals, pending restarts and fully silent deployments skip this launch. A first run opens the embedded setup page in a borderless, monitor-sized WebView2 window. The native dock reads the saved preferences after the page closes. The welcome pill holds the dock in view for up to five seconds.
+
+The setup renderer uses a 1600 × 900 design space shared by the canvas and accessible HTML controls. The animated sky is sampled at 160 × 90. Name preview appears after 540 ms of quiet typing. The preview moves behind a fixed clipping edge when auto-hide is demonstrated. All assets ship in the executable. Setup allows a single local document, blocks outside navigation, and closes the WebView2 controller at handoff. The normal dock is rendered with Windows Composition.
+
+### Update channel
+
+The [Windows workflow](../.github/workflows/windows.yml) stamps the patch component from its run number on a main-branch push. It tests and builds the x64 app and packages it with a pinned WiX archive. A separate job checks the MSI identity, signs its metadata with the Actions secret `GLINT_UPDATE_SIGNING_KEY`, and advances the `glint-updates` branch in one fast-forward commit. Older workflows cannot publish over newer builds. A normal GitHub release is independent of this channel.
+
+The client uses WinHTTP on a worker thread. It accepts one fixed HTTPS host and two fixed paths. Metadata binds a domain identifier, three-part MSI version, source commit, byte count and SHA-256 digest using ECDSA P-256. The public key is compiled into Glint. The update helper verifies the signature and file again, holds a read lock through installation and waits for an idle handoff. Failed installations fall back to the prior registered application and back off before retrying the same file. This signature applies to the update manifest. Authenticode signing of the initial installer remains separate.
+
+### Taskbar recovery
+
+The windowless helper starts while the first frame is prepared. It checks the dock’s request and visibility, watches for Explorer window-show events, and periodically rechecks for changes to Explorer or the monitor set. It restores bars it hid when the user hides Glint, explicitly uses the Windows tray or exits. Glint computes its own lower edge from the whole monitor while replacing the taskbar. It leaves the Windows work area and Explorer process intact.
+
+## Local phone transfers
+
+A QR scan connects a mobile browser to a per-session Rust listener. Selecting **Show QR code** starts the worker. The data path uses 256 KiB binary records with a 3 MiB acknowledgement window. The PC streams to disk or from selected open file handles. A browser worker handles transfers and authentication away from the page’s controls. Phone downloads are assembled as a browser Blob, so mobile memory and storage can limit file size.
+
+Progress redraws during a transfer are coalesced at roughly 100 ms intervals. Session changes can trigger earlier updates. Before pairing and after disconnecting there is no permanent server. See the [transport notes](../phone-web/README.md) for the trust boundary and test procedure.
 
 ## What changes on screen
 

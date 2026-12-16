@@ -4,7 +4,9 @@
     Manufacturer="D:CODE" UpgradeCode="9CC4EC96-C5CE-40C8-B6E2-ABFE8C92C243">
     <Package InstallerVersion="500" Compressed="yes" InstallScope="perUser"
       InstallPrivileges="limited" Platform="x64" Description="Glint for Windows 11 x64"/>
-    <MajorUpgrade DowngradeErrorMessage="A newer version of Glint is already installed." Schedule="afterInstallInitialize"/>
+    <!-- Keep the registered copy intact until the new files have executed.
+         Stable component GUIDs and versioned Glint.exe let MSI roll back safely. -->
+    <MajorUpgrade DowngradeErrorMessage="A newer version of Glint is already installed." Schedule="afterInstallExecute"/>
     <MediaTemplate EmbedCab="yes"/>
     <Property Id="WINBUILD" Secure="yes">
       <RegistrySearch Id="ReadWindowsBuild" Root="HKLM" Key="SOFTWARE\Microsoft\Windows NT\CurrentVersion"
@@ -17,7 +19,15 @@
     <Property Id="ARPPRODUCTICON" Value="GlintIcon.exe"/>
     <Property Id="ARPHELPLINK" Value="https://github.com/iveezor/Glint/issues"/>
     <Property Id="ARPURLINFOABOUT" Value="https://github.com/iveezor/Glint"/>
-    <Property Id="WIXUI_EXITDIALOGOPTIONALTEXT" Value="Search for Glint in Start to open the dock. Right-click the Windows logo on the dock to restore the taskbar or quit."/>
+    <Property Id="WIXUI_EXITDIALOGOPTIONALTEXT" Value="Glint opens full-screen setup on first launch. Right-click the dock’s Windows button to run setup again, manage automatic updates, restore the Windows taskbar or quit."/>
+    <!-- Start the installed file in the interactive user's session only after
+         a successful commit. Maintenance, removal and silent deployment don't
+         launch desktop UI. A major upgrade is a new product installation. -->
+    <CustomAction Id="StartGlint" FileKey="GlintExe" ExeCommand="--after-install"
+      Execute="immediate" Impersonate="yes" Return="asyncNoWait"/>
+    <InstallExecuteSequence>
+      <Custom Action="StartGlint" After="InstallFinalize">NOT Installed AND NOT REMOVE AND NOT REINSTALL AND NOT UPGRADINGPRODUCTCODE AND UILevel &gt; 2 AND $DesktopApp = 3 AND NOT REBOOTREQUIRED</Custom>
+    </InstallExecuteSequence>
     <WixVariable Id="WixUILicenseRtf" Value="$(var.License)"/>
     <UIRef Id="WixUI_Minimal"/>
     <Directory Id="TARGETDIR" Name="SourceDir">
@@ -26,6 +36,9 @@
           <Directory Id="INSTALLFOLDER" Name="Glint">
             <Component Id="DesktopApp" Guid="CC7F215C-AEAE-402F-9E34-015BA1EAD838" Win64="yes">
               <File Id="GlintExe" Name="Glint.exe" Source="$(var.Exe)" Checksum="yes"/>
+              <?ifdef Loader ?>
+              <File Id="WebView2Loader" Name="WebView2Loader.dll" Source="$(var.Loader)" Checksum="yes"/>
+              <?endif?>
               <File Id="LicenseFile" Name="LICENSE.txt" Source="$(var.Root)\LICENSE"/>
               <File Id="Notices" Name="THIRD-PARTY.txt" Source="$(var.Root)\THIRD-PARTY.txt"/>
               <RegistryValue Root="HKCU" Key="Software\DCode\Glint" Name="Version" Value="[ProductVersion]" Type="string" KeyPath="yes"/>

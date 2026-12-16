@@ -18,6 +18,7 @@ pub enum Page {
     Mixer,
     Display,
     Power,
+    Phone,
 }
 use Page::*;
 impl Page {
@@ -30,6 +31,7 @@ impl Page {
             "glint:mixer" => Mixer,
             "glint:display" => Display,
             "glint:power" => Power,
+            "glint:phone" => Phone,
             _ => return None,
         })
     }
@@ -43,6 +45,7 @@ impl Page {
             Mixer => "Volume mixer",
             Display => "Displays",
             Power => "Power & battery",
+            Phone => "Phone transfer",
         }
     }
     pub fn back(self) -> Option<Self> {
@@ -62,6 +65,7 @@ impl Page {
             Mixer => "ms-settings:apps-volume",
             Display => "ms-settings:display",
             Power => "ms-settings:powersleep",
+            Phone => "ms-settings:network-status",
         }
     }
 }
@@ -92,6 +96,18 @@ pub fn alias(route: &str, q: &str) -> bool {
             "display",
         ],
         Some(Power) => &["battery", "power"],
+        Some(Phone) => &[
+            "phone",
+            "phone transfer",
+            "iphone",
+            "android",
+            "send files",
+            "receive files",
+            "file transfer",
+            "transfer",
+            "qr code",
+            "share files",
+        ],
         Some(Main) => &["controls", "control center", "quick settings"],
         _ => &[],
     };
@@ -100,6 +116,7 @@ pub fn alias(route: &str, q: &str) -> bool {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Command {
     Page(Page),
+    Transfer(crate::phone::Tap),
     Radio(Kind),
     Refresh,
     Slide(Channel),
@@ -114,6 +131,7 @@ pub enum Command {
 #[derive(Default)]
 pub struct Controls {
     pub page: Page,
+    pub phone: crate::phone::Phone,
     pub mixer_from_sound: bool,
     pub index: usize,
     pub wireless: Wireless,

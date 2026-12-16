@@ -270,6 +270,14 @@ impl Drop for Hint {
         }
     }
 }
+pub fn access() -> Access {
+    match Listener::Current().and_then(|l| l.GetAccessStatus()) {
+        Ok(Permission::Allowed) => Access::Ready,
+        Ok(Permission::Unspecified) => Access::Ask,
+        _ => Access::Blocked,
+    }
+}
+
 pub struct Client(Sender<Command>);
 impl Drop for Client {
     fn drop(&mut self) {

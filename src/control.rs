@@ -334,9 +334,28 @@ impl App {
         }
         self.paint_controls(true)
     }
+    pub fn phone_update(&mut self) -> Result<()> {
+        let transition = self.s.quick.phone.refresh();
+        if transition {
+            self.paint_status()?;
+        }
+        if self.s.quick.page == Phone || (transition && self.s.quick.page == Main) {
+            self.paint_controls(transition && self.s.quick.page == Phone)?;
+        }
+        Ok(())
+    }
     pub fn control(&mut self, cmd: Command, origin: Box2) -> Result<()> {
         match cmd {
             Command::Page(page) => return self.quick_page(page, origin),
+            Command::Transfer(action) => {
+                let before = self.s.quick.phone.active();
+                self.s.quick.phone.tap(self.v.hwnd, action, self.s.demo);
+                let changed = before != self.s.quick.phone.active();
+                if changed {
+                    self.paint_status()?;
+                }
+                self.paint_controls(changed)?;
+            }
             Command::Refresh => {
                 self.s.quick.last_devices = None;
                 self.s.quick.message = "";

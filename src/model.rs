@@ -41,6 +41,8 @@ pub enum Action {
     Exit,
     Hide,
     Motion,
+    Setup,
+    AutoUpdate,
     AutoHide,
     WindowsBar,
     Activity,
@@ -76,6 +78,7 @@ pub const SETTINGS: &[(&str, &str)] = &[
     ("Volume mixer", "glint:mixer"),
     ("Displays & brightness", "glint:display"),
     ("Power & battery", "glint:power"),
+    ("Phone transfer", "glint:phone"),
     ("Display settings", "ms-settings:display"),
     ("Sound settings", "ms-settings:sound"),
     ("Do not disturb", "ms-settings:notifications"),
@@ -436,6 +439,8 @@ pub struct State {
     pub stats: Stats,
     pub song: Music,
     pub toast: Option<crate::notifications::Notice>,
+    pub welcome: bool,
+    pub auto_update: Option<bool>,
     pub alerts: bool,
     pub access: crate::notifications::Access,
     pub now: SYSTEMTIME,
@@ -462,7 +467,7 @@ impl State {
         let name = if demo {
             "Alex".into()
         } else {
-            std::env::var("USERNAME").unwrap_or_else(|_| "there".into())
+            crate::setup::display_name()
         };
         let tasks = if demo {
             vec![
@@ -504,7 +509,13 @@ impl State {
             quick: crate::quick::Controls::new(demo),
             song,
             toast: None,
-            alerts: demo || !shell::load("notifications.txt").iter().any(|x| x == "off"),
+            welcome: false,
+            auto_update: if demo {
+                None
+            } else {
+                crate::update::preference()
+            },
+            alerts: demo || shell::load("notifications.txt").iter().any(|x| x == "on"),
             access: crate::notifications::Access::Checking,
             now,
             calendar: now.into(),
@@ -528,6 +539,7 @@ impl State {
             requested: Default::default(),
         }
     }
+
     pub fn index(&mut self, apps: Vec<Item>, files: Vec<Item>) {
         self.groups.clear();
         self.apps = apps;
@@ -1146,6 +1158,8 @@ mod tests {
         assert_eq!(s.results, vec![Target::App(1), Target::App(0), Target::Web]);
         for (query, route) in [
             ("display", "glint:display"),
+            ("phone", "glint:phone"),
+            ("send files", "glint:phone"),
             ("volume", "glint:sound"),
             ("WiFi", "glint:wifi"),
             ("bt", "glint:bluetooth"),

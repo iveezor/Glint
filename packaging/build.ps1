@@ -2,6 +2,7 @@
 param(
     [Parameter(Mandatory)][string]$WixBin,
     [string]$Target = "$PSScriptRoot\..\target",
+    [string]$WebViewLoader,
     [string]$OutDir = "$PSScriptRoot\..\dist"
 )
 $ErrorActionPreference = 'Stop'
@@ -17,7 +18,9 @@ $license = (Get-Content -LiteralPath "$root\LICENSE" -Raw).Trim().Replace('\','\
 Push-Location $tmp
 try {
     $msi = Join-Path $out "Glint-$version-Windows11-x64.msi"
-    & "$bin\candle.exe" -nologo -arch x64 "-dVersion=$version" "-dRoot=$root" "-dExe=$($exe.FullName)" "-dLicense=$tmp\License.rtf" -out "$tmp\Glint.wixobj" "$PSScriptRoot\Glint.wxs"
+    $optional = @()
+    if ($WebViewLoader) { $optional += "-dLoader=$((Resolve-Path -LiteralPath $WebViewLoader).Path)" }
+    & "$bin\candle.exe" -nologo -arch x64 @optional "-dVersion=$version" "-dRoot=$root" "-dExe=$($exe.FullName)" "-dLicense=$tmp\License.rtf" -out "$tmp\Glint.wixobj" "$PSScriptRoot\Glint.wxs"
     if ($LASTEXITCODE) { throw 'candle failed' }
     & "$bin\light.exe" -nologo -ext "$bin\WixUIExtension.dll" -cultures:en-us -spdb -out $msi "$tmp\Glint.wixobj"
     if ($LASTEXITCODE) { throw 'light failed' }

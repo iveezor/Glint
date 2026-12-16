@@ -1,0 +1,74 @@
+* {box-sizing:border-box}
+:root {font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,system-ui,sans-serif;color-scheme:dark;background:#090e17;color:#f8faff;--muted:#afbacc;--blue:#a1d9ff;--mint:#94ebc5;--tile:#161e2ce8;--edge:#ffffff12}
+body {margin:0;min-height:100vh;background:radial-gradient(ellipse 72% 38% at 97% -6%,#604eb546,transparent),radial-gradient(ellipse 88% 46% at -15% 25%,#2566aa35,transparent);background-attachment:fixed;-webkit-font-smoothing:antialiased}
+[hidden],.symbols {display:none!important}
+main {max-width:560px;min-height:94vh;margin:auto;display:flex;flex-direction:column;padding:calc(18px + env(safe-area-inset-top)) max(20px,env(safe-area-inset-right)) calc(18px + env(safe-area-inset-bottom)) max(20px,env(safe-area-inset-left))}
+button,a {color:inherit;font:inherit;outline-offset:5px;cursor:pointer;text-decoration:none;touch-action:manipulation;-webkit-tap-highlight-color:transparent}
+button {border:0;background:none;padding:0}
+button:disabled {opacity:.65;cursor:default}
+button:not(:disabled):active,a:active {transform:scale(.974)}
+button,a,.row {transition:background .16s,opacity .16s,transform .16s}
+header,.brand,.devices,#send,h2,.row,footer,#empty,.quiet,.side,.uplink {display:flex;align-items:center}
+header {justify-content:space-between;height:48px}
+.brand {font-weight:650;font-size:24px;letter-spacing:-1px;gap:7px}
+.quiet {padding:11px 16px;border-radius:25px;background:#ffffff0c;border:1px solid #ffffff14;font-size:14px;color:#e9ecff;min-height:42px;justify-content:center}
+.plain {color:var(--blue);font-weight:500;font-size:14px;min-height:36px;padding:0 3px}
+svg {width:24px;height:24px;stroke:currentColor;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round;fill:none;flex:none}
+h1,h2,p {margin:0}
+h1 {font-size:clamp(30px,7.3vw,39px);line-height:1.16;letter-spacing:-1.45px;font-weight:640}
+h2 {font-size:17px;margin:25px 3px 10px;font-weight:610;letter-spacing:-.3px;justify-content:space-between;min-height:28px}
+h2 span {font-size:14px;font-weight:500;color:var(--muted)}
+p {font-size:15px;color:var(--muted);line-height:1.5}
+b {font-weight:600;color:#dae2ef}
+strong {font-size:16px;letter-spacing:-.22px;font-weight:600}
+small {display:block;color:var(--muted);font-size:13px;line-height:1.45;margin-top:4px}
+#gate {flex:1;text-align:center;display:flex;flex-direction:column;justify-content:center;align-items:center;padding:48px 0 54px}
+#gate p {max-width:330px;margin:13px auto 4px;font-size:16px}
+#gate h1 {font-size:clamp(27px,6.9vw,36px);letter-spacing:-1px}
+.devices {justify-content:center;gap:8px;margin:0 auto 32px}
+.devices span {display:grid;place-items:center;width:68px;height:68px;border-radius:24px;background:#b0dcff10;border:1px solid #bbd7ff28;color:var(--blue)}
+.devices span:last-of-type {color:var(--mint)}
+.devices svg {height:31px;width:31px}
+.devices i {background:var(--blue);width:5px;height:5px;border-radius:50%;animation:pulse 1.45s ease infinite}
+.devices i:nth-of-type(2) {animation-delay:.15s}
+.devices i:nth-of-type(3) {animation-delay:.3s}
+@keyframes pulse {0%,70%,100%{opacity:.35}34%{opacity:1;transform:translateY(-2px)}}
+#code-box {width:100%;max-width:348px;margin:24px auto 12px}
+#code {display:block;border-radius:23px;background:linear-gradient(132deg,#bce5ff13,#b0ffe708);padding:20px 0 20px 5px;border:1px solid #b1c8ff21;color:var(--mint);font-size:clamp(36px,10vw,48px);letter-spacing:4px;font-variant-numeric:tabular-nums}
+#leave {margin-top:19px;min-width:124px}
+.intro {padding:35px 2px 23px}
+#status {display:flex;gap:8px;align-items:center;margin-top:11px;color:var(--mint);font-size:14px;font-weight:500}
+#status:before {content:"";height:7px;width:7px;border-radius:50%;background:currentColor}
+#status.paused,.warning {color:#ffce89}
+#send {width:100%;gap:15px;text-align:left;padding:20px;border-radius:24px;color:#101e30;background:linear-gradient(113deg,#b5e6ff,#95caff 70%,#a9c3ff);box-shadow:inset 0 1px #e6fbff7a,0 14px 40px #051d393a}
+.uplink {padding:13px;border-radius:17px;background:#ffffff63;justify-content:center}
+#send strong {font-size:18px}
+#send small {color:#284461;margin-top:3px;font-size:14px}
+.plus {margin-left:auto;width:22px}
+#empty,.stack {background:var(--tile);border-radius:21px;border:1px solid var(--edge);overflow:hidden}
+#empty {padding:23px 20px;gap:17px;align-items:flex-start}
+#empty p {font-size:14px;margin-top:6px;max-width:285px}
+#empty svg {margin-top:3px;color:var(--blue)}
+.stack:empty {display:none}
+.row {gap:13px;padding:16px;position:relative;min-height:78px}
+.row+.row:before {content:"";position:absolute;top:0;left:18px;right:18px;border-top:1px solid var(--edge)}
+.info {min-width:0;flex:1}
+.info strong {display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:15px}
+.info small {font-size:13px;overflow-wrap:anywhere}
+.side,.glyph {background:#acd7ff12;color:var(--blue);justify-content:center;flex-shrink:0;display:grid;place-items:center;width:42px;height:42px;border-radius:14px;font-size:14px;font-weight:560}
+.side {border-radius:24px;min-width:44px;min-height:44px;width:auto;padding:0 13px;background:#b0deff16}
+.side:disabled {background:none;color:var(--muted)}
+.glyph svg,.side svg {width:21px;height:21px}
+.glyph.good {color:var(--mint);background:#87ffce10}
+.glyph.bad {color:#ffcba3;background:#ee965712}
+progress {appearance:none;display:block;width:100%;height:5px;border:0;border-radius:6px;overflow:hidden;background:#ffffff1a;margin-top:9px;color:var(--blue)}
+progress::-webkit-progress-bar {background:transparent}
+progress::-webkit-progress-value {background:var(--blue);border-radius:6px}
+progress::-moz-progress-bar {background:var(--blue)}
+#message {margin:18px 2px}
+footer {justify-content:center;gap:7px;color:#94a4be;font-size:13px;margin-top:auto;padding-top:34px;text-align:center}
+footer svg {width:17px;height:17px}
+#transfer {animation:enter .28s ease both}
+@keyframes enter {from{opacity:0;transform:translateY(6px)}}
+@media (max-width:355px){main{padding-left:14px;padding-right:14px} #send,.row{padding:14px;gap:10px}.row .glyph{width:32px;height:36px}.side{padding:0 10px}.info small{font-size:12px}}
+@media (prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}

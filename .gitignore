@@ -1,5 +1,6 @@
 # Local builds and portable distributions
 /target/
+/phone-web/node_modules/
 /dist/
 /artifacts/
 *.exe
@@ -27,6 +28,12 @@
 /taskbar.txt
 /native-start.txt
 /position.txt
+/notifications.txt
+/updates.txt
+/setup-v3.json
+/SetupBrowser/
+/Updates/
+*.dpapi
 
 # Editors and Explorer
 /.vs/

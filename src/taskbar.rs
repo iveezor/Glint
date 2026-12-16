@@ -5,31 +5,60 @@ use std::{
     env,
     os::windows::process::CommandExt,
     process::{self, Child, Command},
+    time::{Duration, Instant},
 };
 use windows::{
-    core::{w, PCWSTR},
+    core::{w, PCWSTR, PWSTR},
     Win32::{
         Foundation::{CloseHandle, HANDLE, HWND, WAIT_TIMEOUT},
-        System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE},
-        UI::WindowsAndMessaging::*,
+        System::{SystemInformation::GetWindowsDirectoryW, Threading::*},
+        UI::{
+            Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK},
+            WindowsAndMessaging::*,
+        },
     },
 };
 
 const REQUEST: PCWSTR = w!("Glint.HidePrimaryTaskbar");
 const GUARD: &str = "--taskbar-guard";
+const STARTING: PCWSTR = w!("Glint.Starting");
+const THREAD: PCWSTR = w!("Glint.TaskbarThread");
 
 #[derive(Default)]
 pub struct Controller {
     worker: Option<Child>,
 }
 impl Controller {
+    // Start the independent restoration process while the first frame is built.
+    // The grace period is bounded even if renderer initialization stalls.
+    pub fn prepare(&mut self, dock: HWND) {
+        unsafe {
+            let _ = SetPropW(dock, STARTING, Some(HANDLE(dock.0)));
+        }
+        self.sync(dock, true);
+    }
+    pub fn shown(&mut self, dock: HWND, hide: bool) {
+        unsafe {
+            let _ = RemovePropW(dock, STARTING);
+        }
+        self.sync(dock, hide);
+    }
     pub fn sync(&mut self, dock: HWND, hide: bool) {
         unsafe {
+            let changed = (GetPropW(dock, REQUEST).0 == dock.0) != hide;
             if !hide {
                 let _ = RemovePropW(dock, REQUEST);
+            } else if changed && SetPropW(dock, REQUEST, Some(HANDLE(dock.0))).is_err() {
                 return;
             }
-            if SetPropW(dock, REQUEST, Some(HANDLE(dock.0))).is_err() {
+            if changed {
+                let thread = GetPropW(dock, THREAD).0 as u32;
+                if thread != 0 {
+                    let _ =
+                        PostThreadMessageW(thread, WM_NULL, Default::default(), Default::default());
+                }
+            }
+            if !hide {
                 return;
             }
         }
@@ -68,33 +97,59 @@ unsafe fn pid_of(window: HWND) -> u32 {
     GetWindowThreadProcessId(window, Some(&mut pid));
     pid
 }
-// Only touch taskbars that still belong to this desktop's shell.
+// Explorer's desktop and taskbars can be in different processes. Only accept
+// the current shell's bars or a verified Windows Explorer on this desktop.
+unsafe fn explorer(pid: u32) -> bool {
+    let mut path = [0u16; 1024];
+    let n = GetWindowsDirectoryW(Some(&mut path)) as usize;
+    if n == 0 || n >= path.len() {
+        return false;
+    }
+    let expected = format!("{}\\explorer.exe", String::from_utf16_lossy(&path[..n]));
+    let Ok(process) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+        return false;
+    };
+    let mut len = path.len() as u32;
+    let ok = QueryFullProcessImageNameW(
+        process,
+        PROCESS_NAME_WIN32,
+        PWSTR(path.as_mut_ptr()),
+        &mut len,
+    )
+    .is_ok();
+    let _ = CloseHandle(process);
+    ok && String::from_utf16_lossy(&path[..len as usize]).eq_ignore_ascii_case(&expected)
+}
 unsafe fn taskbars() -> Vec<HWND> {
-    let explorer = GetShellWindow();
-    if explorer.is_invalid() {
-        return Vec::new();
-    }
-    let shell = pid_of(explorer);
-    if shell == 0 {
-        return Vec::new();
-    }
-    let mut bars = Vec::new();
-    if let Ok(primary) = FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()) {
-        if pid_of(primary) == shell {
-            bars.push(primary);
-        }
-    }
-    let mut after = None;
-    while let Ok(next) = FindWindowExW(None, after, w!("Shell_SecondaryTrayWnd"), PCWSTR::null()) {
-        if after == Some(next) || bars.contains(&next) {
-            break;
-        }
-        after = Some(next);
-        if pid_of(next) == shell {
-            bars.push(next);
+    let shell = pid_of(GetShellWindow());
+    let mut bars = Vec::with_capacity(2);
+    for class in [w!("Shell_TrayWnd"), w!("Shell_SecondaryTrayWnd")] {
+        let mut after = None;
+        while let Ok(next) = FindWindowExW(None, after, class, PCWSTR::null()) {
+            if after == Some(next) || bars.contains(&next) {
+                break;
+            }
+            after = Some(next);
+            let pid = pid_of(next);
+            if pid != 0 && (pid == shell || explorer(pid)) {
+                bars.push(next);
+            }
         }
     }
     bars
+}
+
+// This out-of-context hook is scoped to the taskbar process. A window-show
+// event wakes the wait below. Re-enumerate and revalidate before touching it.
+unsafe extern "system" fn appeared(
+    _: HWINEVENTHOOK,
+    _: u32,
+    _: HWND,
+    _: i32,
+    _: i32,
+    _: u32,
+    _: u32,
+) {
 }
 
 #[derive(PartialEq, Debug)]
@@ -120,13 +175,45 @@ unsafe fn watch(pid: u32) {
     let Ok(parent) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) else {
         return;
     };
+    let mut msg = MSG::default();
+    let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
+    let _ = SetPropW(dock, THREAD, Some(HANDLE(GetCurrentThreadId() as _)));
+    let started = Instant::now();
+    let mut watched = 0;
+    let mut hook = HWINEVENTHOOK::default();
     let mut hidden: Vec<HWND> = vec![];
     loop {
         if pid_of(dock) != pid {
             break;
         }
-        let hide = IsWindowVisible(dock).as_bool() && GetPropW(dock, REQUEST).0 == dock.0;
+        let starting =
+            started.elapsed() < Duration::from_millis(1500) && GetPropW(dock, STARTING).0 == dock.0;
+        let showing = IsWindowVisible(dock).as_bool()
+            || starting
+            || FindWindowW(crate::setup::CLASS, w!("Glint setup"))
+                .is_ok_and(|setup| pid_of(setup) == pid && IsWindowVisible(setup).as_bool());
+        let hide = showing && GetPropW(dock, REQUEST).0 == dock.0;
         let bars = taskbars();
+        let owner = bars.first().map_or(0, |&b| pid_of(b));
+        if owner != watched {
+            if !hook.is_invalid() {
+                let _ = UnhookWinEvent(hook);
+            }
+            watched = owner;
+            hook = if owner == 0 {
+                HWINEVENTHOOK::default()
+            } else {
+                SetWinEventHook(
+                    EVENT_OBJECT_SHOW,
+                    EVENT_OBJECT_SHOW,
+                    None,
+                    Some(appeared),
+                    owner,
+                    0,
+                    WINEVENT_OUTOFCONTEXT,
+                )
+            };
+        }
         hidden.retain(|bar| bars.contains(bar));
         for bar in bars {
             let visible = IsWindowVisible(bar).as_bool();
@@ -144,14 +231,29 @@ unsafe fn watch(pid: u32) {
                 Decision::Leave => (),
             }
         }
+        // Also check periodically for a replacement Explorer or a new monitor.
         // The process handle signals immediately on exit, including a crash.
-        if WaitForSingleObject(parent, 220) != WAIT_TIMEOUT {
+        let wait = MsgWaitForMultipleObjects(Some(&[parent]), false, 350, QS_ALLINPUT);
+        if wait == WAIT_TIMEOUT {
+            continue;
+        }
+        if wait.0 != 1 {
             break;
         }
+        while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+            DispatchMessageW(&msg);
+        }
+    }
+    if pid_of(dock) == pid {
+        let _ = RemovePropW(dock, THREAD);
+    }
+    if !hook.is_invalid() {
+        let _ = UnhookWinEvent(hook);
     }
     let bars = taskbars();
     for bar in hidden {
-        if bars.contains(&bar) && !IsWindowVisible(bar).as_bool() {
+        // The previous async hide might still be queued on Explorer's thread.
+        if bars.contains(&bar) {
             let _ = ShowWindowAsync(bar, SW_SHOWNOACTIVATE);
         }
     }

@@ -148,6 +148,8 @@ Choose **Finish** to save, then **Show my dock**. **Skip setup** keeps the origi
 
 A per-user MSI installation checks the signed GitHub feed shortly after starting and every 15 minutes. On an idle dock it verifies and installs a newer MSI, then starts Glint again. An open menu, timer or active phone transfer delays the restart. Right-click Glint’s Windows button and choose **Pause automatic updates** or **Enable automatic updates**. Older releases and portable copies need a one-time MSI installation to join the channel.
 
+If Windows Installer was busy during a managed deployment, Glint can finish registering the exact installed build in the background. This requires the signed manifest and matching MSI staged in `%LOCALAPPDATA%\Glint\Updates\PendingInstall` and the application in its normal installation folder. Pausing updates also pauses this retry. Glint leaves the dock open while registering the same version.
+
 ### Local data
 
 Your display name and setup completion are stored in `setup-v3.json`. The update toggle uses `updates.txt`. Start at sign-in uses your Windows Startup folder. Setup never sends your name or choices to the update service.

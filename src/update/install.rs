@@ -52,9 +52,64 @@ fn executable() -> Option<PathBuf> {
 fn same(a: &Path, b: &Path) -> bool {
     a.as_os_str().eq_ignore_ascii_case(b.as_os_str())
 }
+// A direct deployment can leave a signed copy of its exact installer here
+// after ERROR_INSTALL_ALREADY_RUNNING. A portable executable, an unsigned
+// marker, and an old receipt alongside a different MSI never qualify.
+fn pending_dir() -> PathBuf {
+    updates().join("PendingInstall")
+}
+fn real_directory(dir: &Path) -> bool {
+    fs::symlink_metadata(dir)
+        .is_ok_and(|m| m.is_dir() && m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0)
+}
+fn pending_manifest() -> Option<Manifest> {
+    let dir = pending_dir();
+    if !dir.is_absolute() || !real_directory(&updates()) || !real_directory(&dir) {
+        return None;
+    }
+    let (_, bytes) = read_locked(&dir.join(META), MAX_METADATA)?;
+    Manifest::read(&bytes)
+}
+#[derive(Debug, PartialEq)]
+enum Deployment {
+    Registered,
+    Pending,
+}
+fn identify(
+    path: &Path,
+    target: &Path,
+    registered: Option<&str>,
+    pending: impl FnOnce() -> Option<String>,
+) -> Option<Deployment> {
+    if !same(path, target) {
+        return None;
+    }
+    match registered {
+        Some(VERSION) => Some(Deployment::Registered),
+        Some(_) => None,
+        None if pending().as_deref() == Some(VERSION) => Some(Deployment::Pending),
+        _ => None,
+    }
+}
+fn deployment() -> Option<Deployment> {
+    identify(
+        &env::current_exe().ok()?,
+        &executable()?,
+        installed_version().as_deref(),
+        || pending_manifest().map(|m| m.version),
+    )
+}
 pub fn eligible() -> bool {
-    matches!((env::current_exe(), executable()),(Ok(path),Some(target)) if same(&path,&target))
-        && installed_version().as_deref() == Some(VERSION)
+    deployment().is_some()
+}
+pub fn verified_install() -> bool {
+    match deployment() {
+        Some(Deployment::Registered) => true,
+        Some(Deployment::Pending) => {
+            verified(&pending_dir()).is_some_and(|(m, _)| m.version == VERSION)
+        }
+        None => false,
+    }
 }
 
 fn updates() -> PathBuf {
@@ -65,8 +120,7 @@ fn direct(dir: &Path) -> bool {
     name.len() == 32
         && name.bytes().all(|c| c.is_ascii_hexdigit())
         && dir.parent().is_some_and(|p| same(p, &updates()))
-        && fs::symlink_metadata(dir)
-            .is_ok_and(|m| m.is_dir() && m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0)
+        && real_directory(dir)
 }
 pub fn new_stage() -> Option<PathBuf> {
     let mut nonce = [0u8; 16];
@@ -174,6 +228,56 @@ fn installer() -> Option<PathBuf> {
     let sys = PathBuf::from(String::from_utf16(&buf[..len]).ok()?);
     Some(sys.join("msiexec.exe"))
 }
+fn install_package(msiexec: &Path, dir: &Path) -> Option<i32> {
+    Command::new(msiexec)
+        .arg("/i")
+        .arg(dir.join(MSI))
+        .args(["/qn", "/norestart", "MSIRESTARTMANAGERCONTROL=Disable"])
+        .creation_flags(CREATE_NO_WINDOW.0)
+        .status()
+        .ok()
+        .and_then(|s| s.code())
+}
+
+// The exact same executable is already in place. MSI can register it without
+// closing the dock. A busy service just defers this to the next normal poll.
+// True upgrades still require the idle handoff below, even after registration.
+pub fn registered_for_updates() -> bool {
+    match deployment() {
+        Some(Deployment::Registered) => return true,
+        Some(Deployment::Pending) => (),
+        None => return false,
+    }
+    let dir = pending_dir();
+    let Some((m, lock)) = verified(&dir) else {
+        return false;
+    };
+    if m.version != VERSION
+        || installed_version().is_some()
+        || cooling_down(&m)
+        || super::preference() != Some(true)
+    {
+        return false;
+    }
+    let Some(msiexec) = installer() else {
+        return false;
+    };
+    let status = install_package(&msiexec, &dir);
+    drop(lock);
+    if matches!(status, Some(0 | 3010)) && installed_version().as_deref() == Some(VERSION) {
+        if pending_manifest().is_some_and(|old| old.sha256 == m.sha256) {
+            let _ = fs::remove_file(dir.join(META));
+            let _ = fs::remove_file(dir.join(MSI));
+            let _ = fs::remove_dir(dir);
+        }
+        return true;
+    }
+    if status != Some(1618) {
+        let _ = fs::write(last_attempt(), &m.sha256);
+    }
+    false
+}
+
 // Run from a disposable copy so Windows Installer can replace the app.
 // Never accept a package path, URL, command line or relaunch path from the feed.
 pub fn apply(pid: u32) {
@@ -210,14 +314,7 @@ pub fn apply(pid: u32) {
         std::thread::sleep(Duration::from_millis(80));
     }
     let _ = fs::write(last_attempt(), &m.sha256);
-    let status = Command::new(&msiexec)
-        .arg("/i")
-        .arg(dir.join(MSI))
-        .args(["/qn", "/norestart", "MSIRESTARTMANAGERCONTROL=Disable"])
-        .creation_flags(CREATE_NO_WINDOW.0)
-        .status()
-        .ok()
-        .and_then(|s| s.code());
+    let status = install_package(&msiexec, dir);
     drop(lock);
     let current = installed_version();
     if matches!(status, Some(0 | 3010)) && current.as_deref() == Some(&m.version) {
@@ -236,6 +333,23 @@ pub fn apply(pid: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn pending_registration_requires_an_exact_target_and_signed_current_version() {
+        use Deployment::*;
+        let app = Path::new(r"C:\Local\Programs\Glint\Glint.exe");
+        let portable = Path::new(r"C:\Downloads\Glint.exe");
+        let good = || Some(VERSION.to_owned());
+        assert_eq!(
+            identify(app, app, Some(VERSION), || panic!()),
+            Some(Registered)
+        );
+        assert_eq!(identify(app, app, None, good), Some(Pending));
+        assert_eq!(identify(app, app, Some("0.1.0"), good), None);
+        assert_eq!(identify(app, app, None, || None), None);
+        assert_eq!(identify(app, app, None, || Some("0.1.0".into())), None);
+        assert_eq!(identify(portable, app, None, good), None);
+        assert_eq!(identify(portable, app, Some(VERSION), good), None);
+    }
     #[test]
     fn path_and_length_limits() {
         let path = std::env::temp_dir().join(format!("glint-lock-test-{}.tmp", std::process::id()));

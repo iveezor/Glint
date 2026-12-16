@@ -36,6 +36,7 @@ pub fn command() -> bool {
             true
         }
         // Verification only. No settings, running instances or MSI state change.
+        Some("--verify-install") => process::exit(i32::from(!install::verified_install())),
         Some("--verify-update") => {
             let result = Feed::connect().and_then(|f| {
                 let (m, _) = f.latest()?;
@@ -92,7 +93,7 @@ impl Prepared {
 }
 fn prepare() -> Option<Prepared> {
     install::clean();
-    if !install::eligible() {
+    if !install::registered_for_updates() {
         return None;
     }
     let feed = Feed::connect()?;

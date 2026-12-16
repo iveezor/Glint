@@ -41,7 +41,7 @@ function New-TestPackage([string]$Version,[bool]$Fail) {
 }
 function Invoke-TestInstaller([string]$Version,[string]$Mode,[int]$Expected) {
     $log="$out\$Mode-$Version.log"
-    $argsText="/$Mode ""$out\$Version.msi"" /qn /norestart /l*v ""$log"""
+    $argsText="/$Mode ""$out\$Version.msi"" /qn /norestart MSIRESTARTMANAGERCONTROL=Disable /l*v ""$log"""
     $process=Start-Process -FilePath "$env:SystemRoot\System32\msiexec.exe" -ArgumentList $argsText -WindowStyle Hidden -PassThru
     if (!$process.WaitForExit(90000)) {throw 'Installer timed out'}
     if ($process.ExitCode -ne $Expected) {
@@ -80,3 +80,20 @@ Assert-Fixture '1.0.2'
 Invoke-TestInstaller '1.0.2' 'x' 0
 Assert-Fixture ''
 Write-Output 'Verified silent installation, rollback, upgrade, registration and clean removal.'
+
+# An earlier deployment may already be running the exact released image when
+# Windows Installer becomes available. Keep it read-locked like a live dock.
+New-TestPackage '1.0.3' $false
+[void][IO.Directory]::CreateDirectory($app)
+Copy-Item -LiteralPath "$root\target\release\glint.exe" -Destination "$app\Glint.exe"
+$open=[IO.File]::Open("$app\Glint.exe",[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read)
+try {
+    Invoke-TestInstaller '1.0.3' 'i' 0
+    Assert-Fixture '1.0.3'
+    if ((Get-FileHash -LiteralPath "$app\Glint.exe").Hash -ne (Get-FileHash -LiteralPath "$root\target\release\glint.exe").Hash) {
+        throw 'Image changed while registering the matching package'
+    }
+} finally { $open.Dispose() }
+Invoke-TestInstaller '1.0.3' 'x' 0
+Assert-Fixture ''
+Write-Output 'Verified registration of an already deployed, in-use payload without a restart.'

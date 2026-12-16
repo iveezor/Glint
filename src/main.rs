@@ -288,7 +288,7 @@ impl DayHover {
     }
 }
 struct View {
-    arrival: Option<Arrival>,
+    arrival: Option<Entrance>,
     scene: Scene,
     tucked: bool,
     dock_hover: [Rollover; 5],
@@ -485,6 +485,9 @@ impl View {
         Ok(())
     }
     fn arrange(&mut self, s: &State, next: Layout, redraw: bool) -> Result<()> {
+        if self.layout != next {
+            self.finish_arrival();
+        }
         let resized = next.apps.w != self.apps.bounds.w || next.apps.h != self.apps.bounds.h;
         let reflow = resized || self.icons.len() < next.slots;
         if resized {
@@ -575,7 +578,14 @@ impl View {
             let a = field_rect();
             b(l.main.x + a.x, l.main.y + a.y, a.w, a.h)
         }));
-        HIT.with_borrow_mut(|z| *z = (scale, areas.clone()));
+        // The sliding pills have not reached their hit targets yet. Only the
+        // center can be clicked until the two tracks reach their stops.
+        let hit = if self.arrival.is_some() {
+            vec![Box2::default(), l.media]
+        } else {
+            areas.clone()
+        };
+        HIT.with_borrow_mut(|z| *z = (scale, hit));
         if let Some(p) = &self.peek {
             // The compositor can paint anywhere along this path. Only the
             // frame that is on screen actually receives pointer events.
@@ -594,7 +604,7 @@ impl View {
         if let Some(l) = &self.retired {
             areas.push(l.bounds);
         }
-        if moving || self.retired.is_some() || self.closing.is_some() {
+        if moving || self.arrival.is_some() || self.retired.is_some() || self.closing.is_some() {
             let top = (l.apps.y - 84.).clamp(0., 673.);
             areas.push(b(0., top, self.screen.width(), 807. - top));
             if let Some(ref old) = self.closing {
@@ -1427,6 +1437,7 @@ impl App {
         self.v.draw(&self.s)
     }
     fn finish_welcome(&mut self) -> Result<()> {
+        self.v.finish_arrival();
         if self.s.welcome {
             self.v.cancel(WELCOME);
             self.s.welcome = false;
@@ -1442,6 +1453,7 @@ impl App {
         if self.s.demo {
             return Ok(());
         }
+        self.v.finish_arrival();
         self.return_tray();
         self.mode(Mode::Bar)?;
         self.v.pop_down(false)?;
@@ -2161,6 +2173,11 @@ impl App {
 
 impl App {
     fn updates(&mut self) -> Result<()> {
+        // Keep the measured layout intact until the slide completes. The
+        // arrival timer drains messages even if the app catalog arrived late.
+        if self.v.arrival.is_some() {
+            return Ok(());
+        }
         while let Ok(update) = self.rx.try_recv() {
             match update {
                 shell::Update::Access(status) => {
@@ -2240,7 +2257,7 @@ impl App {
         Ok(())
     }
     fn update_dock(&mut self) -> Result<()> {
-        if self.s.demo || self.s.ordered.is_empty() {
+        if self.v.arrival.is_some() || self.s.demo || self.s.ordered.is_empty() {
             return Ok(());
         }
         // Do not reassign a menu's window indices under the pointer.
@@ -2342,6 +2359,7 @@ impl App {
         if screen == self.v.screen {
             return self.repair_position();
         }
+        self.v.finish_arrival();
         self.end_drag();
         self.edge.reset();
         self.destination = None;
@@ -2526,8 +2544,9 @@ impl App {
                 self.finish_welcome()?;
             }
             ARRIVED => {
-                self.v.cancel(ARRIVED);
-                self.v.arrival = None;
+                self.v.finish_arrival();
+                self.updates()?;
+                self.update_dock()?;
             }
             banner::EXPIRE => self.expire_notice()?,
             banner::PENDING => self.present()?,

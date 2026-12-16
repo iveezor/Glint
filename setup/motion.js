@@ -146,10 +146,12 @@ function setupMotion(canvas,create,plate){
     function previewGeometry(p,ui){
         // Let the button clear the travel path before moving the pill. The
         // native destination is independent of the inset setup artboard.
-        const flight=ui.dock?between(p,5.12,6):0;
+        const t=ui.dock?clamp((p-5.12)/.88):0;
+        const flight=smooth(t);
         const arrive=flight*(2-flight),spread=between(p,5.035,5.56);
         const f=ui.frame||{left:0,top:0,width:1,height:1};
         const goal=ui.dock&&{
+            lead:ui.reduced?0:(ui.dock.lead||0)*vH/f.height,
             mid:(ui.dock.x-f.left)*vW/f.width,y:(ui.dock.y-f.top)*vH/f.height,
             w:ui.dock.w*vW/f.width,h:ui.dock.h*vH/f.height,
         };
@@ -162,7 +164,11 @@ function setupMotion(canvas,create,plate){
         const width=mix(mix(nameWidth(typed),626,notify)+ui.effect*26,goal?.w||536,arrive)-24*(1-ready);
         const height=mix(76+28*notify,goal?.h||76,arrive);
         const mid=mix(800,goal?.mid??800,arrive);
-        const y=mix(shelfY,goal?.y??shelfY,arrive)+(1-ready)*25+hide*94;
+        // Transfer to the compositor while the pill is still moving. The
+        // terminal velocity is 8 * lead per unit of flight time. X and size
+        // have already settled, so the native controls can immediately slide.
+        const tail=(goal?.lead||0)*t*t*(1+10*(1-t));
+        const y=mix(shelfY,goal?.y??shelfY,flight)-tail+(1-ready)*25+hide*94;
         const opacity=ready*(1-between(hide,.025,.985));
         return {arrive,spread,ready,typed,label,notify,hide,width,height,mid,y,opacity,clipY};
     }

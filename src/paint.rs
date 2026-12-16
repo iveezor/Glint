@@ -2,6 +2,9 @@
 #[path = "backdrop.rs"]
 mod backdrop;
 pub use backdrop::Arrival;
+#[path = "entrance.rs"]
+mod entrance;
+pub use entrance::{Entrance, LEAD, SLIDE_MS};
 #[path = "entry.rs"]
 mod entry;
 pub use entry::{field_rect, TaskEntry};
@@ -705,35 +708,6 @@ impl Scene {
         } else {
             l.node.SetScale(target)
         }
-    }
-    // Keep the center fixed at its landing point. Reveal the live controls
-    // from the inside out, with icons sharing the app strip's exact transform.
-    pub fn arrive(&self, l: &Layer, left: bool, delay: f32) -> Result<()> {
-        if !self.motion {
-            return Ok(());
-        }
-        let at = xyz(l.bounds.x, l.bounds.y, 0.);
-        let from = xyz(
-            l.bounds.x + if left { 7. } else { -7. },
-            l.bounds.y + 7.,
-            0.,
-        );
-        let ease = self
-            .comp
-            .CreateCubicBezierEasingFunction(v(0.16, 0.76), v(0.20, 1.))?;
-        let slide = self.comp.CreateVector3KeyFrameAnimation()?;
-        slide.SetDuration(ms(422))?;
-        slide.InsertKeyFrame(0., from)?;
-        slide.InsertKeyFrame(delay, from)?;
-        slide.InsertKeyFrameWithEasingFunction(1., at, &ease)?;
-        let fade = self.comp.CreateScalarKeyFrameAnimation()?;
-        fade.SetDuration(ms(422))?;
-        fade.InsertKeyFrame(0., 0.)?;
-        fade.InsertKeyFrame(delay, 0.)?;
-        fade.InsertKeyFrameWithEasingFunction(0.90, 1., &ease)?;
-        fade.InsertKeyFrame(1., 1.)?;
-        l.node.StartAnimation(h!("Offset"), &slide)?;
-        l.node.StartAnimation(h!("Opacity"), &fade)
     }
     pub fn opacity(&self, l: &Layer, opacity: f32, duration: i64) -> Result<()> {
         self.alpha(&l.node, opacity, duration)

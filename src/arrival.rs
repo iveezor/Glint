@@ -1,4 +1,4 @@
-//! Keep setup alive until its preview occupies the native center pill's pixels.
+//! Transfer the last stretch of setup's descent into the native dock.
 //! Both first launch and the dock menu use the same transition.
 use super::*;
 
@@ -43,25 +43,25 @@ impl App {
 
 impl View {
     pub(crate) fn reveal_sides(&mut self, rect: RECT, sky: &Picture) {
-        let scene = &self.scene;
-        if let Ok(cover) = Arrival::begin(scene, self.hwnd, rect, sky) {
-            self.arrival = Some(cover);
-            for (layer, left, delay) in [
-                (&self.date.base, true, 0.19),
-                (&self.status, true, 0.045),
-                (&self.apps, false, 0.045),
-                (&self.cpu, false, 0.18),
-                (&self.desk, false, 0.27),
-            ] {
-                let _ = scene.arrive(layer, left, delay);
-            }
-            for icon in &self.icons {
-                let _ = scene.arrive(icon, false, 0.045);
-            }
-            self.timer(ARRIVED, 555);
+        if !self.scene.motion {
+            return;
+        }
+        let sky = Arrival::begin(&self.scene, self.hwnd, rect, sky).ok();
+        if let Ok(entrance) = Entrance::start(self, sky) {
+            self.arrival = Some(entrance);
+            self.region(true);
+            self.timer(ARRIVED, SLIDE_MS + 24);
             unsafe {
                 let _ = DwmFlush();
             }
+        }
+    }
+
+    pub(crate) fn finish_arrival(&mut self) {
+        if self.arrival.take().is_some() {
+            // On interruption the one-shot ARRIVED timer still needs to
+            // drain shell events queued while the controls were in motion.
+            self.region(false);
         }
     }
 }

@@ -2,11 +2,11 @@
 
 ## Installation and taskbar
 
-The interactive MSI launches the installed executable with `--after-install` after InstallFinalize. Repairs, removals, pending restarts and fully silent deployments skip this launch. A first run opens the embedded setup page in a borderless, monitor-sized WebView2 window. After Finish saves the preferences, Glint prepares the native dock behind the last setup screen. The welcome pill holds the dock in view for up to five seconds.
+The interactive MSI launches the installed executable with `--after-install` after InstallFinalize. Repairs, removals, pending restarts and fully silent deployments skip this launch. A first run opens the embedded setup page in a borderless, monitor-sized WebView2 window above other apps. Switching away releases its topmost position. After Finish saves the preferences, Glint prepares the native dock behind the last setup screen. The welcome pill holds the dock in view for up to five seconds.
 
 The canvas and accessible controls share an inset 1600 × 900 design space. At a 1440 × 900 logical display size, its width is 1080 pixels. Small screens keep the controls within the viewport and large screens cap the width at 1184 CSS pixels. The animated sky is sampled at 160 × 90. Name preview appears after 540 ms of quiet typing. The preview moves behind a fixed clipping edge when auto-hide is demonstrated. All assets ship in the executable. Setup allows a single local document, blocks outside navigation, and closes the WebView2 controller at handoff. Windows Composition renders the live dock.
 
-When the user selects **Show my dock**, Glint measures the native center pill after grouping open windows on the selected display. The preview moves into that rectangle. Its final frame shares a low-resolution copy of the background colors with the compositor. The native side controls fade in around the stationary center as the colors fade away to reveal the desktop. Reduced motion skips the movement. The center greeting then fades into the current media or Today view.
+When the user selects **Show my dock**, Glint measures the native center pill after grouping open windows on the selected display. The preview passes the last 12 logical pixels of its descent to Windows Composition with its size and horizontal position already aligned. The final frame shares a low-resolution copy of the background colors with the compositor. As the center settles over 225 ms, the live controls slide out from behind it on two clipped tracks over 580 ms. All icons move with the app strip. The background fades to the actual desktop. Reduced motion skips the movement. The center greeting then fades into the current media or Today view.
 
 ### Update channel
 

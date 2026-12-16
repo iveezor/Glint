@@ -70,6 +70,12 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
     match msg {
         WM_SIZE => post(hwnd, RESIZE),
         WM_DISPLAYCHANGE | WM_DPICHANGED => post(hwnd, REFIT),
+        // Keep setup above the dock while active. Yield on Alt+Tab and
+        // restore priority only when the user activates setup again.
+        WM_ACTIVATE => {
+            let active = (w.0 & 0xffff) != WA_INACTIVE as usize;
+            let _ = set_priority(hwnd, active);
+        }
         WM_CLOSE => {
             post(hwnd, WM_APP);
             return LRESULT(0);
@@ -365,6 +371,7 @@ pub struct Destination {
     y: f32,
     w: f32,
     h: f32,
+    lead: f32,
     label: String,
     motion: bool,
 }
@@ -382,6 +389,7 @@ impl Destination {
             y,
             w: k * pill.w / w,
             h: k * pill.h / h,
+            lead: k * crate::paint::LEAD / h,
             label,
             motion: motion && (0.0..=1.0).contains(&x) && (0.0..=1.0).contains(&y),
         }
@@ -400,6 +408,23 @@ pub fn show() -> Outcome {
         }
         Outcome::default()
     })
+}
+
+unsafe fn set_priority(hwnd: HWND, active: bool) -> Result<()> {
+    let after = if active { HWND_TOPMOST } else { HWND_NOTOPMOST };
+    SetWindowPos(
+        hwnd,
+        Some(after),
+        0,
+        0,
+        0,
+        0,
+        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+    )
+}
+
+unsafe fn is_topmost(hwnd: HWND) -> bool {
+    GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0
 }
 
 unsafe fn run(store: Store, initial: Initial, test: bool) -> Result<Outcome> {
@@ -440,7 +465,7 @@ unsafe fn run(store: Store, initial: Initial, test: bool) -> Result<Outcome> {
             r.top,
             r.right - r.left,
             r.bottom - r.top,
-            WS_EX_APPWINDOW,
+            WS_EX_APPWINDOW | WS_EX_TOPMOST,
         )
     };
     let hwnd = CreateWindowExW(
@@ -471,7 +496,18 @@ unsafe fn run(store: Store, initial: Initial, test: bool) -> Result<Outcome> {
             4,
         );
     }
+    // An installer can supply SW_HIDE for the first ShowWindow. Explicitly
+    // show the full frame above the dock before WebView2 starts loading.
     let _ = ShowWindow(hwnd, if test { SW_SHOWNOACTIVATE } else { SW_SHOW });
+    SetWindowPos(
+        hwnd,
+        Some(HWND_TOPMOST),
+        0,
+        0,
+        0,
+        0,
+        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW,
+    )?;
     if !test {
         let _ = SetForegroundWindow(hwnd);
     }
@@ -496,16 +532,8 @@ unsafe fn run(store: Store, initial: Initial, test: bool) -> Result<Outcome> {
 impl Window {
     pub fn cover_dock(&self, dock: HWND) {
         unsafe {
-            if GetForegroundWindow() == self.0 {
-                let _ = SetWindowPos(
-                    self.0,
-                    Some(HWND_TOPMOST),
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOMOVE,
-                );
+            if is_topmost(self.0) || GetForegroundWindow() == self.0 {
+                let _ = set_priority(self.0, true);
                 let _ = SetWindowPos(
                     dock,
                     Some(self.0),
@@ -526,8 +554,8 @@ impl Window {
         (r.right > r.left && r.bottom > r.top).then_some(r)
     }
 
-    // Remain on screen until the final WebView frame has reached the exact
-    // destination. The owner shows the already-painted dock before dropping us.
+    // Match the incoming native offset on the last WebView frame. The owner
+    // shows the already-painted dock beneath us before dropping the window.
     pub fn land(
         &self,
         resolve: impl FnOnce(RECT) -> Result<Destination>,
@@ -539,15 +567,7 @@ impl Window {
             let rect = self.frame().ok_or_else(|| Error::from(E_FAIL))?;
             let target = resolve(rect)?;
             if target.motion && GetForegroundWindow() == self.0 {
-                let _ = SetWindowPos(
-                    self.0,
-                    Some(HWND_TOPMOST),
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOMOVE,
-                );
+                let _ = set_priority(self.0, true);
             }
             let controller = self.1.controller().ok_or_else(|| Error::from(E_FAIL))?;
             controller
@@ -689,6 +709,9 @@ mod tests {
                 let k = screen.scale;
                 let dst = Destination::new(frame, r, k, pill, String::new(), true);
                 assert!(dst.motion);
+                let first_y = top as f32 + (dst.y - dst.lead) * h as f32;
+                let expected_y = r.top as f32 + k * (pill.y + pill.h * 0.5 - crate::paint::LEAD);
+                assert!((first_y - expected_y).abs() < 0.005);
                 let x = left as f32 + (dst.x - dst.w / 2.) * w as f32;
                 let bottom = top as f32 + (dst.y + dst.h / 2.) * h as f32;
                 assert!((x - (r.left as f32 + k * pill.x)).abs() < 0.005);
@@ -741,6 +764,14 @@ mod tests {
             let outcome = run(store, initial, true).unwrap();
             assert!(outcome.saved && outcome.prompt);
             let window = outcome.window.unwrap();
+            assert!(is_topmost(window.0) && IsWindowVisible(window.0).as_bool());
+            let prior = GetForegroundWindow();
+            set_priority(window.0, false).unwrap();
+            assert!(!is_topmost(window.0));
+            set_priority(window.0, true).unwrap();
+            assert!(is_topmost(window.0));
+            assert_ne!(GetForegroundWindow(), window.0);
+            assert_ne!(prior, window.0);
             // Exercise the native DWM bridge on the same STA, with a second
             // offscreen, non-activating window and no real taskbar changes.
             let queue = CreateDispatcherQueueController(DispatcherQueueOptions {
@@ -796,17 +827,40 @@ mod tests {
             }
             if let Some((rect, picture)) = landed {
                 assert_eq!(picture.data.len(), SKY_BYTES);
-                let _ = ShowWindow(dock, SW_SHOWNOACTIVATE);
+                window.cover_dock(dock);
+                assert!(IsWindowVisible(dock).as_bool());
+                assert_eq!(GetWindow(dock, GW_HWNDPREV).unwrap(), window.0);
                 view.reveal_sides(rect, &picture);
                 assert!(
-                    view.arrival.is_some(),
-                    "the native fading surface was not created"
+                    view.arrival.as_ref().is_some_and(|a| a.has_sky()),
+                    "the native sliding tracks or fading surface were not created"
                 );
                 let mut actual = RECT::default();
                 GetWindowRect(dock, &mut actual).unwrap();
                 assert_eq!(actual, screen.window_rect());
+                let root = view.media.node.Parent().unwrap();
+                let left = view.status.node.Parent().unwrap();
+                let right = view.apps.node.Parent().unwrap();
+                assert_ne!(left, root);
+                assert_ne!(right, root);
+                assert_ne!(left, right);
+                assert_eq!(left, view.date.base.node.Parent().unwrap());
+                assert_eq!(right, view.desk.node.Parent().unwrap());
+                assert_eq!(right, view.cpu.node.Parent().unwrap());
+                assert!(view
+                    .icons
+                    .iter()
+                    .all(|icon| icon.node.Parent().unwrap() == right));
+                assert_eq!(crate::HIT.with_borrow(|(_, hit)| hit.len()), 2);
                 view.cancel(crate::ARRIVED);
-                view.arrival = None;
+                view.finish_arrival();
+                assert_eq!(view.apps.node.Parent().unwrap(), root);
+                assert_eq!(view.date.base.node.Parent().unwrap(), root);
+                assert!(view
+                    .icons
+                    .iter()
+                    .all(|icon| icon.node.Parent().unwrap() == root));
+                assert_eq!(crate::HIT.with_borrow(|(_, hit)| hit.len()), 6);
                 view.retire_greeting(&state).unwrap();
                 assert!(view.outgoing_banner.is_some());
                 view.finish_banner().unwrap();

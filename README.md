@@ -1,4 +1,4 @@
-# Glint
+# <img src="docs/glint.svg" width="37" height="37" alt=""> Glint
 
 A native dock and launcher for Windows 11. Search your apps, switch windows and check notifications without leaving the dock. Built in Rust.
 
@@ -54,6 +54,12 @@ cargo clippy --release --all-targets --locked -- -D warnings
 The Windows workflow runs these checks and compiles the app on pushes to `main` and on pull requests. It has read-only access. Binaries stay on the runner and no release is published.
 
 The optional `laptop_read_only` test requires a Windows laptop with an internal display, audio devices and brightness controls. Run it separately on compatible hardware with `cargo test --release --locked laptop_read_only -- --ignored`.
+
+## Release announcements
+
+Publish a release on GitHub to update the [Glint page](https://dcode.build/glint/) and the D:CODE release and changelog channels. Use a version tag, attach the Windows 11 x64 MSI and SHA256SUMS.txt, and put the changes before the installation instructions. Keep prereleases marked as previews.
+
+The Discord workflow listens for published and edited releases. It also checks after successful Windows pushes and twice an hour to catch releases created by automation. It updates existing announcements when notes or assets change. Run **Glint Discord** from Actions for a manual check. It uses two channel-specific webhooks and encrypted delivery receipts. Forks and pull requests do not run the publisher.
 
 ## Source map
 

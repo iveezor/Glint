@@ -1,13 +1,25 @@
 //! Retained composition surfaces. Coordinates are DIPs, textures are native pixels.
+#[path = "backdrop.rs"]
+mod backdrop;
+#[path = "entry.rs"]
+mod entry;
+pub use entry::{field_rect, TaskEntry};
+#[path = "preview_plate.rs"]
+mod preview_plate;
+pub use preview_plate::Plate;
 #[path = "clock_pill.rs"]
 mod clock_pill;
-#[path = "lens.rs"]
-mod lens;
-#[path = "liquid.rs"]
-mod liquid;
+#[path = "dock_shape.rs"]
+mod dock_shape;
+#[path = "page_edges.rs"]
+mod page_edges;
 pub use clock_pill::ClockPill;
-pub use lens::Lens;
-use std::{cell::RefCell, collections::HashMap, rc::Rc};
+pub use dock_shape::Crown;
+use std::{
+    cell::{Cell, RefCell},
+    collections::HashMap,
+    rc::Rc,
+};
 use windows::{
     core::*,
     Foundation::{Size, TimeSpan},
@@ -27,13 +39,20 @@ use windows::{
 };
 use windows_numerics::{Matrix3x2, Vector2, Vector3};
 
+// Motion is shared by the outline, its clip and the adjacent dock
+// controls. The opening settles fractionally past full size. A close
+// decelerates into the exact resting circle without ever inverting it.
+pub const OPEN_MAIN: i64 = 274;
+pub const OPEN_PANEL: i64 = 236;
+pub const SWITCH_PAGE: i64 = 150;
+pub const CLOSE_PANEL: i64 = 194;
 pub const WHITE: u32 = 0xfffafafa;
-pub const DIM: u32 = 0xffc4d1e0;
-pub const FAINT: u32 = 0xffa4b5c8;
+pub const DIM: u32 = 0xffbbc2cf;
+pub const FAINT: u32 = 0xff9ea8b9;
 pub const GOLD: u32 = 0xffffc267;
 pub const BLUE: u32 = 0xff73bdff;
-pub const TILE: u32 = 0x12ffffff;
-pub const HOVER: u32 = 0x25ffffff;
+pub const TILE: u32 = 0x0fffffff;
+pub const HOVER: u32 = 0x1fffffff;
 
 #[derive(Clone, Default, PartialEq)]
 pub struct Picture {
@@ -177,6 +196,15 @@ pub fn b(x: f32, y: f32, w: f32, h: f32) -> Box2 {
     Box2 { x, y, w, h }
 }
 impl Box2 {
+    pub fn round_hit(self, x: f32, y: f32, r: f32) -> bool {
+        if !self.has(x, y) {
+            return false;
+        }
+        let r = r.min(self.w.min(self.h) * 0.5);
+        let dx = ((x - self.x - self.w * 0.5).abs() - self.w * 0.5 + r).max(0.);
+        let dy = ((y - self.y - self.h * 0.5).abs() - self.h * 0.5 + r).max(0.);
+        dx * dx + dy * dy <= r * r
+    }
     pub fn has(self, x: f32, y: f32) -> bool {
         x >= self.x && y >= self.y && x < self.x + self.w && y < self.y + self.h
     }
@@ -235,11 +263,13 @@ fn ms(n: i64) -> TimeSpan {
 }
 type Formats = RefCell<HashMap<(u8, u8, bool), IDWriteTextFormat>>;
 pub struct Scene {
+    veil: Option<backdrop::Veil>,
     pub comp: Compositor,
+    edges: Option<CompositionNineGridBrush>,
     dev: CompositionGraphicsDevice,
     _target: DesktopWindowTarget,
     root: ContainerVisual,
-    wave: RefCell<Option<liquid::Wave>>,
+    pub contact: Cell<Option<(f32, f32)>>,
     text: IDWriteFactory,
     formats: Formats,
     pub scale: f32,
@@ -247,7 +277,9 @@ pub struct Scene {
 }
 #[derive(Clone)]
 pub struct Layer {
-    skin: Option<Rc<liquid::Membrane>>,
+    skin: Option<Rc<dock_shape::Pill>>,
+    join: RefCell<Option<Rc<dock_shape::Pill>>>,
+    edge: Option<SpriteVisual>,
     pub content: SpriteVisual,
     density: f32,
     pub node: SpriteVisual,
@@ -282,6 +314,11 @@ impl Rollover {
             target: None,
         })
     }
+    pub fn clear(&mut self) -> Result<()> {
+        self.target = None;
+        self.node.StopAnimation(h!("Opacity"))?;
+        self.node.SetOpacity(0.)
+    }
     pub fn set(&mut self, scene: &Scene, target: Option<Box2>) -> Result<()> {
         if self.target == target {
             return Ok(());
@@ -292,6 +329,7 @@ impl Rollover {
                 65. => 16.,
                 72. | 55. | 52. | 49. => 15.,
                 53. if a.w == 56. => 26.5,
+                29. | 36. => a.w.min(a.h) * 0.5,
                 43. => 18.,
                 _ => (a.h * 0.30).min(12.),
             };
@@ -342,7 +380,7 @@ impl Scene {
             )
         };
         // Only rasterize dirty surfaces. DWM animates retained textures in either mode.
-        let (first, fallback) = if std::env::args().any(|a| a == "--gpu") {
+        let (first, fallback) = if std::env::args_os().any(|a| a == "--gpu") {
             (D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP)
         } else {
             (D3D_DRIVER_TYPE_WARP, D3D_DRIVER_TYPE_HARDWARE)
@@ -354,19 +392,25 @@ impl Scene {
             .cast::<ICompositorInterop>()?
             .CreateGraphicsDevice(&d2)?;
         let text = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
-        Ok(Self {
+        let mut scene = Self {
+            veil: None,
+            edges: None,
             comp,
             dev,
             root,
-            wave: RefCell::new(None),
+            contact: Cell::new(None),
             text,
             formats: RefCell::new(HashMap::new()),
             scale,
             motion,
             _target: target,
-        })
+        };
+        scene.edges = page_edges::brush(&scene).ok();
+        scene.veil = backdrop::Veil::new(&scene, hwnd).ok();
+        Ok(scene)
     }
     pub fn shelve(&self, tucked: bool, immediate: bool) -> Result<()> {
+        self.backdrop(!tucked, !immediate || !tucked);
         let pos = xyz(0., if tucked { 60. * self.scale } else { 0. }, 0.);
         let alpha = if tucked { 0. } else { 1. };
         if immediate || !self.motion {
@@ -395,8 +439,8 @@ impl Scene {
         self.texture(area, r, 1., None)
     }
     /// A dock backing has its own path. The content surface stays rectangular.
-    pub fn pill(&self, area: Box2, r: f32, inset_ink: bool) -> Result<Layer> {
-        self.surface(area, r, 1., None, Some(inset_ink))
+    pub fn pill(&self, area: Box2, r: f32) -> Result<Layer> {
+        self.surface(area, r, 1., None, true)
     }
     /// Keep enough texels for an icon at maximum magnification.
     pub fn texture(
@@ -406,15 +450,15 @@ impl Scene {
         factor: f32,
         parent: Option<&Layer>,
     ) -> Result<Layer> {
-        self.surface(area, r, factor, parent, None)
+        self.surface(area, r, factor, parent.map(|l| &l.content), false)
     }
     fn surface(
         &self,
         area: Box2,
         r: f32,
         factor: f32,
-        parent: Option<&Layer>,
-        pill: Option<bool>,
+        parent: Option<&SpriteVisual>,
+        pill: bool,
     ) -> Result<Layer> {
         let density = self.scale * factor;
         let (w, h) = (area.w, area.h);
@@ -435,7 +479,8 @@ impl Scene {
         body.SetSize(v(w, h))?;
         let mut mask = None;
         let skin = pill
-            .and_then(|follow| liquid::Membrane::new(&self.comp, &node, area, follow).ok())
+            .then(|| dock_shape::Pill::new(&self.comp, &node, &body, area, r))
+            .transpose()?
             .map(Rc::new);
         if r > 0. {
             if let Some(skin) = &skin {
@@ -446,13 +491,15 @@ impl Scene {
                 shape.SetCornerRadius(v(r, r))?;
                 body.SetClip(&self.comp.CreateGeometricClipWithGeometry(&shape)?)?;
                 mask = Some(shape);
-                if let Ok(bg) = self.comp.CreateHostBackdropBrush() {
-                    body.SetBrush(&bg)?;
-                }
+                body.SetBrush(
+                    &self
+                        .comp
+                        .CreateColorBrushWithColor(dock_shape::color(dock_shape::INK))?,
+                )?;
             }
             let shadow = self.comp.CreateDropShadow()?;
-            shadow.SetBlurRadius(if h > 90. { 24. } else { 9. })?;
-            shadow.SetOpacity(0.52)?;
+            shadow.SetBlurRadius(if h > 90. { 20. } else { 10. })?;
+            shadow.SetOpacity(0.34)?;
             shadow.SetOffset(xyz(0., 3., 0.))?;
             shadow.SetSourcePolicy(CompositionDropShadowSourcePolicy::InheritFromVisualContent)?;
             node.SetShadow(&shadow)?;
@@ -466,11 +513,13 @@ impl Scene {
         body.Children()?.InsertAtTop(&ink)?;
         node.Children()?.InsertAtTop(&body)?;
         if let Some(parent) = parent {
-            parent.content.Children()?.InsertAtTop(&node)?;
+            parent.Children()?.InsertAtTop(&node)?;
         } else {
             self.root.Children()?.InsertAtTop(&node)?;
         }
         Ok(Layer {
+            join: RefCell::new(None),
+            edge: None,
             skin,
             content: ink,
             density,
@@ -484,7 +533,7 @@ impl Scene {
     pub fn attach(&self, l: &Layer) -> Result<()> {
         self.root.Children()?.InsertAtTop(&l.node)
     }
-    // Reflow live app groups without disturbing a panel or its in-flight wave.
+    // Reflow live app groups without disturbing a panel above the dock.
     pub fn dock_stack(&self, bar: &Layer, icons: &[Layer]) -> Result<()> {
         let children = self.root.Children()?;
         for item in icons.iter().rev().chain(std::iter::once(bar)) {
@@ -494,8 +543,20 @@ impl Scene {
         Ok(())
     }
     pub fn remove(&self, l: &Layer) {
-        self.end_wave(Some(l));
+        let _ = self.unbind(l, false);
         let _ = self.root.Children().and_then(|kids| kids.Remove(&l.node));
+    }
+    /// Replace one page with another on the same shell, without collapsing
+    /// the source between keystrokes or snapping the outline back to rest.
+    pub fn replace_page(&self, l: &Layer) {
+        l.join.take();
+        self.remove(l);
+    }
+    pub fn fade_page(&self, l: &Layer) -> Result<()> {
+        // Retain its clip until the incoming page has art on screen. The
+        // outgoing page must not close the pill on later removal.
+        l.join.take();
+        self.opacity(l, 0., 106)
     }
     pub fn paint(&self, l: &Layer, f: impl FnOnce(&Canvas)) -> Result<()> {
         unsafe {
@@ -516,14 +577,22 @@ impl Scene {
                 dc.Clear(Some(&c(0)));
                 let brush = dc.CreateSolidColorBrush(&c(WHITE), None)?;
                 let rt: ID2D1RenderTarget = dc.cast()?;
-                f(&Canvas {
+                let canvas = Canvas {
                     rt,
                     brush,
                     scene: self,
-                    elastic: l.skin.is_some(),
                     w: l.bounds.w,
                     h: l.bounds.h,
-                });
+                };
+                if l.mask.is_some() {
+                    canvas.border(
+                        inset(b(0., 0., canvas.w, canvas.h), 0.5),
+                        l.radius - 0.5,
+                        dock_shape::EDGE,
+                        1.,
+                    );
+                }
+                f(&canvas);
                 Ok(())
             })();
             inter.EndDraw()?;
@@ -562,8 +631,30 @@ impl Scene {
         anim.InsertKeyFrameWithEasingFunction(1., to, &curve)?;
         node.StartAnimation(&HSTRING::from(property), &anim)
     }
-    pub fn slide(&self, l: &mut Layer, x: f32, y: f32) -> Result<()> {
-        self.glide(l, x, y, 178)
+    pub fn slide(&self, l: &mut Layer, x: f32, y: f32, duration: i64) -> Result<()> {
+        if (x, y) == (l.bounds.x, l.bounds.y) {
+            return Ok(());
+        }
+        l.bounds.x = x;
+        l.bounds.y = y;
+        let to = xyz(x, y, 0.);
+        if !self.motion || duration == 0 {
+            l.node.StopAnimation(h!("Offset"))?;
+            return l.node.SetOffset(to);
+        }
+        let move_to = self.comp.CreateVector3KeyFrameAnimation()?;
+        move_to.SetDuration(ms(duration))?;
+        let ease = Self::dock_curve(&self.comp, duration)?;
+        move_to.InsertKeyFrameWithEasingFunction(1., to, &ease)?;
+        l.node.StartAnimation(h!("Offset"), &move_to)
+    }
+    fn dock_curve(comp: &Compositor, duration: i64) -> Result<CubicBezierEasingFunction> {
+        let (a, b) = match duration {
+            OPEN_MAIN | OPEN_PANEL => (v(0.23, 0.46), v(0.19, 1.117)),
+            CLOSE_PANEL => (v(0.28, 0.10), v(0.15, 1.)),
+            _ => (v(0.21, 0.62), v(0.22, 1.)),
+        };
+        comp.CreateCubicBezierEasingFunction(a, b)
     }
     pub fn glide(&self, l: &mut Layer, x: f32, y: f32, duration: i64) -> Result<()> {
         if (x, y) == (l.bounds.x, l.bounds.y) {
@@ -575,22 +666,16 @@ impl Scene {
         if self.motion {
             self.animate(l, "Offset", None, to, duration, false)
         } else {
+            l.node.StopAnimation(h!("Offset"))?;
             l.node.SetOffset(to)
         }
     }
-    pub fn lift(&self, l: &Layer, amount: f32) -> Result<()> {
-        let s = 1. + 0.51 * amount;
-        let to = xyz(s, s, 1.);
+    pub fn magnify(&self, l: &Layer, scale: f32, duration: i64) -> Result<()> {
+        let to = xyz(scale, scale, 1.);
         if self.motion {
-            self.animate(
-                l,
-                "Scale",
-                None,
-                to,
-                if amount > 0. { 146 } else { 126 },
-                amount > 0.,
-            )
+            self.animate(l, "Scale", None, to, duration, false)
         } else {
+            l.node.StopAnimation(h!("Scale"))?;
             l.node.SetScale(to)
         }
     }
@@ -634,6 +719,14 @@ impl Scene {
         node.StartAnimation(h!("Opacity"), &a)
     }
     pub fn reset(&self, l: &Layer) -> Result<()> {
+        if let Some(edge) = &l.edge {
+            for k in [h!("Size"), h!("Offset"), h!("Opacity")] {
+                edge.StopAnimation(k)?;
+            }
+            edge.SetOpacity(0.)?;
+            edge.SetOffset(xyz(0., 0., 0.))?;
+            edge.SetSize(v(l.bounds.w, l.bounds.h))?;
+        }
         for k in [h!("Scale"), h!("Offset"), h!("Opacity")] {
             l.node.StopAnimation(k)?;
         }
@@ -645,12 +738,56 @@ impl Scene {
             mask.SetOffset(v(0., 0.))?;
             mask.SetSize(v(l.bounds.w, l.bounds.h))?;
         }
+        l.content.StopAnimation(h!("Scale"))?;
+        l.content.SetScale(xyz(1., 1., 1.))?;
+        l.content.StopAnimation(h!("Offset"))?;
+        l.content.SetOffset(xyz(0., 0., 0.))?;
         l.node.SetScale(xyz(1., 1., 1.))?;
         l.node.SetOffset(xyz(l.bounds.x, l.bounds.y, 0.))?;
         l.node.SetOpacity(1.)
     }
-    /// Slide only the page artwork. The glass body, its shadow and the
-    /// enclosing droplet all keep independent compositor properties.
+    /// A notice is a sibling of the painted track inside the shared pill
+    /// clip. Fading or repainting one cannot move the other or its outline.
+    pub fn notice_layer(&self, media: &Layer) -> Result<Layer> {
+        let host = media.content.Parent()?.cast::<SpriteVisual>()?;
+        let a = b(0., 0., media.bounds.w, media.bounds.h);
+        let layer = self.surface(a, 0., 1., Some(&host), false)?;
+        layer.node.SetOpacity(0.)?;
+        layer.node.SetOffset(xyz(0., 7., 0.))?;
+        Ok(layer)
+    }
+    pub fn label_motion(&self, node: &SpriteVisual, visible: bool, duration: i64) -> Result<()> {
+        let opacity = if visible { 1. } else { 0. };
+        let to = xyz(0., if visible { 0. } else { -7. }, 0.);
+        if !self.motion || duration == 0 {
+            node.StopAnimation(h!("Opacity"))?;
+            node.StopAnimation(h!("Offset"))?;
+            node.SetOpacity(opacity)?;
+            return node.SetOffset(to);
+        }
+        // Leave the first key implicit so an early dismissal reverses at the
+        // current presentation value. Let outgoing type clear before new text
+        // reaches full contrast. The two opacities overlap briefly.
+        let fade = self.comp.CreateScalarKeyFrameAnimation()?;
+        let slide = self.comp.CreateVector3KeyFrameAnimation()?;
+        let (alpha, travel) = if visible {
+            ((v(0.43, 0.), v(0.36, 1.)), (v(0.25, 0.15), v(0.21, 1.)))
+        } else {
+            ((v(0.33, 0.), v(0.49, 1.)), (v(0.42, 0.), v(0.64, 1.)))
+        };
+        fade.SetDuration(ms(if visible { duration } else { duration * 3 / 5 }))?;
+        slide.SetDuration(ms(duration))?;
+        let ease = self
+            .comp
+            .CreateCubicBezierEasingFunction(alpha.0, alpha.1)?;
+        fade.InsertKeyFrameWithEasingFunction(1., opacity, &ease)?;
+        let ease = self
+            .comp
+            .CreateCubicBezierEasingFunction(travel.0, travel.1)?;
+        slide.InsertKeyFrameWithEasingFunction(1., to, &ease)?;
+        node.StartAnimation(h!("Opacity"), &fade)?;
+        node.StartAnimation(h!("Offset"), &slide)
+    }
     pub fn turn(&self, face: &Layer, back: bool) -> Result<()> {
         if !self.motion {
             return Ok(());
@@ -719,49 +856,33 @@ impl Scene {
         }
         Ok(())
     }
-    pub fn reveal(
-        &self,
-        l: &Layer,
-        from: Box2,
-        duration: i64,
-        source: Option<&Layer>,
-    ) -> Result<()> {
+    // Nested cards belong to a button inside an existing panel. Their
+    // motion is local and never changes a second control on the dock.
+    pub fn reveal(&self, l: &Layer, from: Box2, duration: i64) -> Result<()> {
         self.reset(l)?;
         if self.motion {
-            if let Some(source) =
-                source.filter(|s| s.skin.is_some() && l.bounds.y + l.bounds.h <= from.y - 2.)
-            {
-                if self
-                    .liquid(l, from, source, true, l.bounds.h == 700.)
-                    .is_ok()
-                {
-                    return Ok(());
-                }
-                self.reset(l)?;
-            }
             self.shape_motion(l, from, duration, true)?;
-            self.fade(l, 0.08, 1., (duration * 7 / 16).max(50))?;
+            self.fade(l, 0.10, 1., (duration / 2).max(50))?;
         }
         Ok(())
     }
-    pub fn collapse(&self, l: &Layer, to: Box2, source: Option<&Layer>) -> Result<()> {
+    pub fn collapse(&self, l: &Layer, to: Box2) -> Result<()> {
+        if self.unbind(l, true)? {
+            // Fade the contents back into the mask before the compact label
+            // returns. Keep the current opacity on an interrupted opening.
+            let fade = self.comp.CreateScalarKeyFrameAnimation()?;
+            fade.SetDuration(ms(CLOSE_PANEL * 6 / 10))?;
+            let ease = self
+                .comp
+                .CreateCubicBezierEasingFunction(v(0.16, 0.05), v(0.45, 1.))?;
+            fade.InsertKeyFrameWithEasingFunction(1., 0., &ease)?;
+            return l.node.StartAnimation(h!("Opacity"), &fade);
+        }
         if !self.motion {
             return Ok(());
         }
-        if source.is_some_and(|s| self.rewind(l, s)) {
-            return Ok(());
-        }
-        let early = self.wave_recent(l);
-        self.end_wave(Some(l));
-        if let Some(source) =
-            source.filter(|s| s.skin.is_some() && l.bounds.y + l.bounds.h <= to.y - 2.)
-        {
-            if !early && self.liquid(l, to, source, false, false).is_ok() {
-                return Ok(());
-            }
-        }
-        self.shape_motion(l, to, 152, false)?;
-        self.opacity(l, 0., 126)
+        self.shape_motion(l, to, 137, false)?;
+        self.opacity(l, 0., 108)
     }
     pub fn fade(&self, l: &Layer, start: f32, end: f32, d: i64) -> Result<()> {
         let a = self.comp.CreateScalarKeyFrameAnimation()?;
@@ -772,7 +893,6 @@ impl Scene {
     }
 }
 pub struct Canvas<'a> {
-    elastic: bool,
     rt: ID2D1RenderTarget,
     brush: ID2D1SolidColorBrush,
     scene: &'a Scene,
@@ -782,53 +902,10 @@ pub struct Canvas<'a> {
 pub fn inset(a: Box2, d: f32) -> Box2 {
     b(a.x + d, a.y + d, a.w - d * 2., a.h - d * 2.)
 }
-pub fn blue_glass(c: &Canvas, r: f32, main: bool) {
-    let a = b(0., 0., c.w, c.h);
-    c.gradient(
-        a,
-        r,
-        &[
-            (0., 0xeb7090b8),
-            (0.017, 0xe6324a6d),
-            (0.27, 0xe0173152),
-            (0.60, 0xe10d2037),
-            (0.87, 0xe0142741),
-            (0.99, 0xdf243f5e),
-            (1., 0xf3476487),
-        ],
-    );
-    c.reflection(a, r, (11., 2.), (294., 288.), 0x526c99d3);
-    if main {
-        c.reflection(a, r, (c.w - 42., 41.), (313., 314.), 0x691678e5);
-        c.reflection(a, r, (c.w - 21., c.h - 12.), (182., 173.), 0x391e96ff);
-    }
-    c.reflection(a, r, (77., c.h + 8.), (159., 108.), 0x374c70ac);
-    c.border(inset(a, 0.55), r - 0.55, 0x86d5ebff, 1.);
-    c.line(r, 0.68, c.w - r, 0.68, 0x91f4fcff, 0.9);
+pub fn tile_surface(c: &Canvas, a: Box2, r: f32) {
+    c.fill(a, r, TILE);
+    c.border(inset(a, 0.45), r - 0.45, 0x0dffffff, 0.9);
 }
-pub fn tile_glass(c: &Canvas, a: Box2, r: f32) {
-    c.gradient(
-        a,
-        r,
-        &[
-            (0., 0x48e1f1ff),
-            (0.055, 0x2fdbeeff),
-            (0.49, 0x17cee2ff),
-            (0.88, 0x0ed5ecff),
-            (1., 0x25b7dcff),
-        ],
-    );
-    c.border(inset(a, 0.45), r - 0.45, 0x46cbe8ff, 0.9);
-    c.line(
-        a.x + r,
-        a.y + 0.55,
-        a.x + a.w - r,
-        a.y + 0.55,
-        0x42ebf6ff,
-        0.8,
-    );
-}
-
 impl Canvas<'_> {
     fn brush(&self, color: u32) -> &ID2D1SolidColorBrush {
         unsafe { self.brush.SetColor(&c(color)) };
@@ -875,7 +952,7 @@ impl Canvas<'_> {
             }
         }
     }
-    /// A soft reflection, clipped to the rounded glass casting it.
+    /// A radial color accent clipped to a rounded rectangle.
     pub fn reflection(&self, a: Box2, r: f32, at: (f32, f32), extent: (f32, f32), col: u32) {
         let fade = col & 0x00ff_ffff;
         let Ok(coll) = self.stops(&[(0., col), (0.54, fade | ((col >> 26) << 24)), (1., fade)])
@@ -893,59 +970,6 @@ impl Canvas<'_> {
                 self.rt.FillRoundedRectangle(&a.rounded(r), &br);
             }
         }
-    }
-    pub fn capsule(&self, r: f32) {
-        if self.elastic {
-            return;
-        }
-        self.gradient(
-            b(0., 0., self.w, self.h),
-            r,
-            &[
-                (0., 0xdd475466),
-                (0.14, 0xdb1b2535),
-                (0.66, 0xd50c1220),
-                (0.91, 0xc81c2432),
-                (1., 0xcf3d4856),
-            ],
-        );
-    }
-    pub fn glass(&self, r: f32) {
-        if self.elastic {
-            return;
-        }
-        let a = b(0., 0., self.w, self.h);
-        if self.h > 90. {
-            self.gradient(
-                a,
-                r,
-                &[
-                    (0., 0xde475d7b),
-                    (0.023, 0xe726354c),
-                    (0.32, 0xe1122136),
-                    (0.73, 0xe10c1627),
-                    (0.98, 0xda1b2d46),
-                    (1., 0xe53b506d),
-                ],
-            );
-            self.reflection(a, r, (23., 0.), (self.w * 0.64, self.h * 0.47), 0x366394c5);
-            self.reflection(
-                a,
-                r,
-                (self.w, self.h),
-                (self.w * 0.58, self.h * 0.35),
-                0x332d72af,
-            );
-        } else {
-            self.capsule(r);
-        }
-        self.border(
-            inset(a, 0.5),
-            r - 0.5,
-            if self.h > 90. { 0x73cbe6ff } else { 0x51daedff },
-            0.91,
-        );
-        self.line(r, 0.63, self.w - r, 0.63, 0x48ffffff, 0.8);
     }
     fn write(&self, text: &str, a: Box2, size: u8, col: u32, kind: u8, center: bool) {
         unsafe {
@@ -979,6 +1003,8 @@ impl Canvas<'_> {
                 let _ = fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
                 if center {
                     let _ = fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+                } else if kind == 3 {
+                    let _ = fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
                 }
                 if kind != 2 {
                     if let Ok(mark) = self.scene.text.CreateEllipsisTrimmingSign(&fmt) {
@@ -1007,8 +1033,36 @@ impl Canvas<'_> {
     pub fn text(&self, t: &str, a: Box2, size: u8, col: u32) {
         self.write(t, a, size, col, 0, false)
     }
+    pub fn label_width(&self, text: &str, size: u8) -> f32 {
+        unsafe {
+            let measure = || -> Result<f32> {
+                let fmt = self.scene.text.CreateTextFormat(
+                    w!("Segoe UI Variable Text"),
+                    None,
+                    DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                    DWRITE_FONT_STYLE_NORMAL,
+                    DWRITE_FONT_STRETCH_NORMAL,
+                    size as f32,
+                    w!("en-US"),
+                )?;
+                let l = self.scene.text.CreateTextLayout(
+                    &text.encode_utf16().collect::<Vec<_>>(),
+                    &fmt,
+                    4096.,
+                    42.,
+                )?;
+                let mut m = DWRITE_TEXT_METRICS::default();
+                l.GetMetrics(&mut m)?;
+                Ok(m.width)
+            };
+            measure().unwrap_or(76.)
+        }
+    }
     pub fn bold(&self, t: &str, a: Box2, size: u8, col: u32) {
         self.write(t, a, size, col, 1, false)
+    }
+    pub fn right(&self, t: &str, a: Box2, size: u8, col: u32) {
+        self.write(t, a, size, col, 3, false)
     }
     pub fn mid(&self, t: &str, a: Box2, size: u8, col: u32) {
         self.write(t, a, size, col, 1, true)
@@ -1144,6 +1198,7 @@ impl Canvas<'_> {
 }
 impl Scene {
     pub fn detach(&self) -> Result<()> {
+        self.park_backdrop();
         self._target.SetRoot(None)?;
         self._target.Close()
     }

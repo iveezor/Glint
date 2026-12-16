@@ -20,20 +20,14 @@ pub struct Grid {
 }
 impl Grid {
     pub fn build(scene: &Scene, s: &State, bounds: Box2, all: bool) -> Result<Self> {
-        let frame = scene.layer(bounds, 27.)?;
+        let frame = scene.sheet(bounds, 24.)?;
         scene.remove(&frame);
         let mut hits = vec![];
         scene.paint(&frame, |c| ui::home(c, s, &mut hits, all))?;
         let h = if all { 70. } else { 83. };
         let light = scene.texture(b(0., 0., 99., h), 0., 1., Some(&frame))?;
         scene.paint(&light, |c| {
-            c.gradient(
-                b(0.6, 0.6, 97.8, h - 1.2),
-                15.,
-                &[(0., 0x2cffffff), (1., 0x13ffffff)],
-            );
-            c.border(b(0.6, 0.6, 97.8, h - 1.2), 15., 0x29ffffff, 0.8);
-            c.line(15., 0.8, 84., 0.8, 0x25ffffff, 0.75);
+            c.fill(b(0.6, 0.6, 97.8, h - 1.2), 14., HOVER);
         })?;
         light.node.SetOpacity(0.)?;
         let size = if all { 36. } else { 42. };

@@ -1,0 +1,50 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Product Id="*" Name="Glint" Language="1033" Version="$(var.Version)"
+    Manufacturer="D:CODE" UpgradeCode="9CC4EC96-C5CE-40C8-B6E2-ABFE8C92C243">
+    <Package InstallerVersion="500" Compressed="yes" InstallScope="perUser"
+      InstallPrivileges="limited" Platform="x64" Description="Glint for Windows 11 x64"/>
+    <MajorUpgrade DowngradeErrorMessage="A newer version of Glint is already installed." Schedule="afterInstallInitialize"/>
+    <MediaTemplate EmbedCab="yes"/>
+    <Property Id="WINBUILD" Secure="yes">
+      <RegistrySearch Id="ReadWindowsBuild" Root="HKLM" Key="SOFTWARE\Microsoft\Windows NT\CurrentVersion"
+        Name="CurrentBuildNumber" Type="raw" Win64="yes"/>
+    </Property>
+    <Condition Message="Glint requires Windows 11 x64 (build 22000 or later).">
+      Installed OR (VersionNT64 AND MsiNTProductType = 1 AND WINBUILD AND WINBUILD &gt;= 22000)
+    </Condition>
+    <Icon Id="GlintIcon.exe" SourceFile="$(var.Root)\glint.ico"/>
+    <Property Id="ARPPRODUCTICON" Value="GlintIcon.exe"/>
+    <Property Id="ARPHELPLINK" Value="https://github.com/iveezor/Glint/issues"/>
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/iveezor/Glint"/>
+    <Property Id="WIXUI_EXITDIALOGOPTIONALTEXT" Value="Search for Glint in Start to open the dock. Right-click the Windows logo on the dock to restore the taskbar or quit."/>
+    <WixVariable Id="WixUILicenseRtf" Value="$(var.License)"/>
+    <UIRef Id="WixUI_Minimal"/>
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="LocalAppDataFolder">
+        <Directory Id="UserPrograms" Name="Programs">
+          <Directory Id="INSTALLFOLDER" Name="Glint">
+            <Component Id="DesktopApp" Guid="CC7F215C-AEAE-402F-9E34-015BA1EAD838" Win64="yes">
+              <File Id="GlintExe" Name="Glint.exe" Source="$(var.Exe)" Checksum="yes"/>
+              <File Id="LicenseFile" Name="LICENSE.txt" Source="$(var.Root)\LICENSE"/>
+              <File Id="Notices" Name="THIRD-PARTY.txt" Source="$(var.Root)\THIRD-PARTY.txt"/>
+              <RegistryValue Root="HKCU" Key="Software\DCode\Glint" Name="Version" Value="[ProductVersion]" Type="string" KeyPath="yes"/>
+              <RemoveFolder Id="CleanEmptyPrograms" On="uninstall" Directory="UserPrograms"/>
+              <RemoveFolder Id="CleanApp" On="uninstall" Directory="INSTALLFOLDER"/>
+            </Component>
+          </Directory>
+        </Directory>
+      </Directory>
+      <Directory Id="ProgramMenuFolder">
+        <Component Id="StartMenu" Guid="537AE4EF-70CA-421F-90B3-7D6B23E590C2" Win64="yes">
+          <Shortcut Id="LaunchGlint" Name="Glint" Target="[INSTALLFOLDER]Glint.exe" WorkingDirectory="INSTALLFOLDER" Icon="GlintIcon.exe" Advertise="no"/>
+          <RegistryValue Root="HKCU" Key="Software\DCode\Glint" Name="StartMenu" Type="integer" Value="1" KeyPath="yes"/>
+        </Component>
+      </Directory>
+    </Directory>
+    <Feature Id="Glint" Title="Glint" Level="1" Display="hidden">
+      <ComponentRef Id="DesktopApp"/>
+      <ComponentRef Id="StartMenu"/>
+    </Feature>
+  </Product>
+</Wix>

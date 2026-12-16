@@ -237,6 +237,27 @@ unsafe fn installed() -> Result<Vec<(Item, IShellItem)>> {
     result.dedup_by(|a, b| a.0.name == b.0.name);
     Ok(result)
 }
+fn recent_document(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    !lower.is_empty()
+        && ![
+            "ms-photos",
+            "ms-screenclip",
+            "ms-settings",
+            "ms-windows-store",
+            "microsoft-edge:",
+            "shell:",
+        ]
+        .iter()
+        .any(|prefix| lower.starts_with(prefix))
+}
+#[test]
+fn recent_documents_are_readable() {
+    assert!(!recent_document("ms-photospareprocess"));
+    assert!(!recent_document("ms-settings"));
+    assert!(recent_document("First draft.docx"));
+    assert!(recent_document("Holiday photos"));
+}
 pub fn recent(demo: bool) -> Vec<Item> {
     let mut files = vec![];
     if !demo {
@@ -246,6 +267,11 @@ pub fn recent(demo: bool) -> Vec<Item> {
                 .filter_map(|entry| {
                     let path = entry.path();
                     if !path.extension()?.eq_ignore_ascii_case("lnk") {
+                        return None;
+                    }
+                    // Shell protocol hand-offs and app-internal jump-list links
+                    // have no user-facing document name.
+                    if !recent_document(path.file_stem()?.to_str()?) {
                         return None;
                     }
                     let stamp = entry.metadata().ok()?.modified().ok()?;
@@ -278,6 +304,9 @@ pub fn recent(demo: bool) -> Vec<Item> {
 pub enum Update {
     Apps(Vec<Item>, Vec<Item>),
     Music(Music),
+    Toast(crate::notifications::Notice),
+    Withdraw(crate::notifications::Stamp),
+    Access(crate::notifications::Access),
     Icons(Vec<(usize, Picture)>),
     Extra(String, Picture),
 }
@@ -286,10 +315,19 @@ pub enum Request {
     File(String),
 }
 pub type IconRequest = mpsc::Sender<Request>;
-pub fn workers(hwnd: HWND, demo: bool) -> (mpsc::Receiver<Update>, IconRequest) {
+pub fn workers(
+    hwnd: HWND,
+    demo: bool,
+    alerts: bool,
+) -> (
+    mpsc::Receiver<Update>,
+    IconRequest,
+    Option<crate::notifications::Client>,
+) {
     let (request, needed) = mpsc::channel::<Request>();
     let (tx, rx) = mpsc::channel();
     let h = hwnd.0 as usize;
+    let listener = (!demo).then(|| crate::notifications::listen(h, tx.clone(), alerts));
     let apps = tx.clone();
     std::thread::spawn(move || unsafe {
         let _ = RoInitialize(RO_INIT_SINGLETHREADED);
@@ -377,7 +415,7 @@ pub fn workers(hwnd: HWND, demo: bool) -> (mpsc::Receiver<Update>, IconRequest) 
             RoUninitialize();
         });
     }
-    (rx, request)
+    (rx, request, listener)
 }
 #[derive(Clone, PartialEq, Default)]
 pub struct Music {
@@ -391,7 +429,10 @@ pub struct Music {
 unsafe fn cover(
     props: &GlobalSystemMediaTransportControlsSessionMediaProperties,
 ) -> Result<Picture> {
-    let stream = props.Thumbnail()?.OpenReadAsync()?.join()?;
+    read_art(&props.Thumbnail()?)
+}
+pub unsafe fn read_art(reference: &IRandomAccessStreamReference) -> Result<Picture> {
+    let stream = reference.OpenReadAsync()?.join()?;
     let n = stream.Size()?;
     if n == 0 || n > 6 * 1024 * 1024 {
         return Ok(Picture::default());
@@ -662,6 +703,22 @@ pub fn windows() -> Vec<Window> {
         result
     }
 }
+pub fn minimize_active(dock: HWND, previous: HWND, target: HWND) -> bool {
+    unsafe {
+        let focus = GetForegroundWindow();
+        let active = if focus == dock { previous } else { focus };
+        active == target
+            && !IsIconic(target).as_bool()
+            && (GetWindowLongW(target, GWL_STYLE) as u32 & WS_MINIMIZEBOX.0) != 0
+            && PostMessageW(
+                Some(target),
+                WM_SYSCOMMAND,
+                WPARAM(SC_MINIMIZE as usize),
+                LPARAM(0),
+            )
+            .is_ok()
+    }
+}
 pub fn activate(h: HWND) {
     unsafe {
         if IsIconic(h).as_bool() {
@@ -670,36 +727,59 @@ pub fn activate(h: HWND) {
         let _ = SetForegroundWindow(h);
     }
 }
-pub struct Thumb(isize);
+pub struct Thumb {
+    id: isize,
+    source: (i32, i32),
+    visible: bool,
+}
 impl Drop for Thumb {
     fn drop(&mut self) {
         unsafe {
-            let _ = DwmUnregisterThumbnail(self.0);
+            let _ = DwmUnregisterThumbnail(self.id);
         }
     }
 }
-pub fn thumb(host: HWND, source: HWND, a: Box2, scale: f32) -> Result<Thumb> {
-    unsafe {
-        let t = Thumb(DwmRegisterThumbnail(host, source)?);
-        let sz = DwmQueryThumbnailSourceSize(t.0)?;
-        let k = (a.w / sz.cx.max(1) as f32).min(a.h / sz.cy.max(1) as f32);
-        let (w, h) = (sz.cx as f32 * k, sz.cy as f32 * k);
-        let (x, y) = (a.x + (a.w - w) / 2., a.y + (a.h - h) / 2.);
-        let px = |d: f32| (d * scale).round() as i32;
-        let props = DWM_THUMBNAIL_PROPERTIES {
-            dwFlags: DWM_TNP_VISIBLE | DWM_TNP_RECTDESTINATION | DWM_TNP_OPACITY,
-            rcDestination: RECT {
-                left: px(x),
-                top: px(y),
-                right: px(x + w),
-                bottom: px(y + h),
-            },
-            opacity: 255,
-            fVisible: TRUE,
-            ..Default::default()
+impl Thumb {
+    pub fn new(host: HWND, source: HWND) -> Result<Self> {
+        unsafe {
+            let mut t = Self {
+                id: DwmRegisterThumbnail(host, source)?,
+                source: (1, 1),
+                visible: false,
+            };
+            let sz = DwmQueryThumbnailSourceSize(t.id)?;
+            t.source = (sz.cx.max(1), sz.cy.max(1));
+            Ok(t)
+        }
+    }
+    // DWM lives outside the Composition visual tree. Apply the same native
+    // crop to both rectangles, so a clipped edge never squashes a window.
+    pub fn place(&mut self, cell: Box2, clip: Box2, scale: f32, opacity: u8) -> Result<()> {
+        let projection = crate::preview::projection(self.source, cell, clip, scale);
+        let props = if let Some((src, dst)) = projection.filter(|_| opacity > 0) {
+            DWM_THUMBNAIL_PROPERTIES {
+                dwFlags: DWM_TNP_VISIBLE
+                    | DWM_TNP_RECTDESTINATION
+                    | DWM_TNP_RECTSOURCE
+                    | DWM_TNP_OPACITY,
+                rcDestination: dst,
+                rcSource: src,
+                opacity,
+                fVisible: TRUE,
+                ..Default::default()
+            }
+        } else if self.visible {
+            DWM_THUMBNAIL_PROPERTIES {
+                dwFlags: DWM_TNP_VISIBLE,
+                fVisible: FALSE,
+                ..Default::default()
+            }
+        } else {
+            return Ok(());
         };
-        DwmUpdateThumbnailProperties(t.0, &props)?;
-        Ok(t)
+        unsafe { DwmUpdateThumbnailProperties(self.id, &props)? };
+        self.visible = props.fVisible.as_bool();
+        Ok(())
     }
 }
 #[derive(Default)]

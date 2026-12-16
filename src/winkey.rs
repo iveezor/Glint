@@ -69,6 +69,34 @@ fn input(vk: VIRTUAL_KEY, flags: KEYBD_EVENT_FLAGS) -> INPUT {
         },
     }
 }
+/// Only named shell commands selected from Glint use this path.
+/// Tag both sides of each chord so the bare-Win router ignores them.
+pub fn shell_shortcut(key: VIRTUAL_KEY, shift: bool) -> bool {
+    unsafe {
+        if [VK_CONTROL, VK_MENU, VK_SHIFT, VK_LWIN, VK_RWIN, key]
+            .iter()
+            .any(|v| GetAsyncKeyState(v.0 as i32) < 0)
+        {
+            return false;
+        }
+        let mut keys = vec![VK_LWIN];
+        if shift {
+            keys.push(VK_SHIFT);
+        }
+        keys.push(key);
+        let batch = keys
+            .iter()
+            .map(|&v| input(v, KEYBD_EVENT_FLAGS(0)))
+            .chain(keys.iter().rev().map(|&v| input(v, KEYEVENTF_KEYUP)))
+            .collect::<Vec<_>>();
+        let sent = SendInput(&batch, size_of::<INPUT>() as i32) as usize;
+        if sent > 0 && sent < batch.len() {
+            let held = sent.min(batch.len() - sent);
+            let _ = SendInput(&batch[batch.len() - held..], size_of::<INPUT>() as i32);
+        }
+        sent == batch.len()
+    }
+}
 unsafe extern "system" fn tap(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
     if code == HC_ACTION as i32 {
         let data = &*(l.0 as *const KBDLLHOOKSTRUCT);

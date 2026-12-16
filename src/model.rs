@@ -35,12 +35,17 @@ pub enum Action {
     Focus(u64),
     Done(usize),
     Entry,
+    FocusEntry,
+    ToggleNotices,
+    HideNotice,
     Exit,
     Hide,
     Motion,
     AutoHide,
     WindowsBar,
     Activity,
+    Desktop(crate::desktop::Tool),
+    Date(crate::calendar::Change),
     Control(crate::quick::Command),
     WinKey,
     Back,
@@ -49,12 +54,22 @@ pub enum Action {
     DefaultDock,
     Dismiss,
     CloseWin(usize),
+    CloseTask(usize),
     Preview(usize),
     PreviewPage(i32),
     Open(&'static str),
 }
 pub const SETTINGS: &[(&str, &str)] = &[
     ("Quick settings", "glint:quick"),
+    ("Calendar", "glint:calendar"),
+    ("Desktop tools", "glint:tools"),
+    ("Notification center", "glint:notifications"),
+    ("Tray icons", "glint:tray"),
+    ("Task view and desktops", "glint:tasks"),
+    ("Widgets", "glint:widgets"),
+    ("Clipboard history", "glint:clipboard"),
+    ("Cast to a display", "glint:cast"),
+    ("Power options", "glint:shutdown"),
     ("Wi-Fi", "glint:wifi"),
     ("Bluetooth", "glint:bluetooth"),
     ("Sound & volume", "glint:sound"),
@@ -78,7 +93,13 @@ pub const SETTINGS: &[(&str, &str)] = &[
     ("Accessibility", "ms-settings:easeofaccess"),
     ("Background", "ms-settings:personalization-background"),
     ("Mouse", "ms-settings:mousetouchpad"),
-    ("Keyboard", "ms-settings:keyboard"),
+    ("Keyboard language", "ms-settings:keyboard"),
+    ("On-screen keyboard", "ms-settings:easeofaccess-keyboard"),
+    ("Date and time", "ms-settings:dateandtime"),
+    ("Account info", "ms-settings:yourinfo"),
+    ("Sign-in options", "ms-settings:signinoptions"),
+    ("Default apps", "ms-settings:defaultapps"),
+    ("Clipboard settings", "ms-settings:clipboard"),
     ("Notifications", "ms-settings:notifications"),
 ];
 pub const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
@@ -97,6 +118,15 @@ pub const MONTHS: [&str; 12] = [
     "December",
 ];
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Bay {
+    Clock,
+    Status,
+    Center,
+    Activity,
+    Desktop,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Layout {
     pub date: Box2,
@@ -109,6 +139,7 @@ pub struct Layout {
     pub slots: usize,
     pub cols: usize,
     width: f32,
+    pub mode: Mode,
 }
 impl Layout {
     pub fn new(width: f32, bottom: f32, mode: Mode) -> Self {
@@ -122,26 +153,41 @@ impl Layout {
         let datew = if mode == Mode::Day { 90. } else { 204. };
         Self {
             date: b(0., y - 35., datew, 35.),
-            status: b(0., y - 35., 98., 35.),
+            status: b(0., y - 35., 130., 35.),
             media: b(0., y - 42., 324., 42.),
             main: b(0., y - h, w, h),
             apps: b(0., y - 35., 338., 35.),
             cpu: b(0., y - 35., 110., 35.),
-            desk: b(0., y - 35., 48., 35.),
+            desk: b(0., y - 35., 80., 35.),
             slots: 10,
             cols: 10,
             width,
+            mode,
         }
         .with_pins(9)
+    }
+    pub fn quick(self) -> Box2 {
+        b(self.status.x + 32., self.status.y, 98., 35.)
+    }
+    pub fn tools(self) -> Box2 {
+        b(self.status.x, self.status.y, 32., 35.)
+    }
+    pub fn clock(self) -> Box2 {
+        let full = self.full_date();
+        b(full.x, full.y, 120., 35.)
+    }
+    pub fn battery(self) -> Box2 {
+        let full = self.full_date();
+        let w = if self.date.w < 204. { self.date.w } else { 84. };
+        b(full.x + 204. - w, full.y, w, 35.)
     }
     pub fn full_date(&self) -> Box2 {
         b(self.date.x + self.date.w - 204., self.date.y, 204., 35.)
     }
-    // Center the entire strip, including live app groups. The clock retracts
-    // within its original slot, keeping the battery and all other targets still.
+    // Every view uses the same grid of running apps. A launcher transition
+    // only slides the strip, never reallocates or reorders its icons.
     pub fn with_pins(mut self, count: usize) -> Self {
-        let gap = 9.;
-        let fixed = 204. + self.status.w + self.media.w + self.cpu.w + self.desk.w + 5. * gap;
+        let fixed = 204. + 130. + 324. + 110. + 80. + 5. * 9.;
         let max = (((self.width - fixed - 24. - 18.) / 32.).floor() as usize).max(1);
         self.slots = count + 1;
         let rows = self.slots.div_ceil(max);
@@ -151,39 +197,146 @@ impl Layout {
             self.slots.div_ceil(rows).max(10).min(max)
         };
         let appw = 18. + self.cols as f32 * 32.;
-        let left = ((self.width - fixed - appw) * 0.5).round();
-        self.date.x = left + 204. - self.date.w;
-        self.status.x = left + 204. + gap;
-        self.media.x = self.status.x + self.status.w + gap;
+        let x = ((self.width - fixed - appw) * 0.5).round();
+        let y = self.media.y + self.media.h;
+        self.date = b(x, y - 35., 204., 35.);
+        self.status = b(x + 213., y - 35., 130., 35.);
+        self.media = b(x + 352., y - 42., 324., 42.);
         let h = 35. + 38. * (rows - 1) as f32;
-        self.apps = b(
-            self.media.x + self.media.w + gap,
-            self.desk.y + 35. - h,
-            appw,
-            h,
-        );
-        self.cpu.x = self.apps.x + appw + gap;
-        self.desk.x = self.cpu.x + self.cpu.w + gap;
-        if self.main.h == 42. {
+        self.apps = b(x + 685., y - h, appw, h);
+        self.cpu = b(self.apps.x + appw + 9., y - 35., 110., 35.);
+        self.desk = b(self.cpu.x + 119., y - 35., 80., 35.);
+        if self.mode == Mode::Bar {
             self.main = self.media;
         } else {
-            let center = if self.main.h == 700. {
-                self.media.x + self.media.w * 0.5
-            } else {
-                self.width * 0.5
-            };
-            self.main.x = (center - self.main.w * 0.5)
-                .round()
-                .clamp(12., self.width - self.main.w - 12.);
-            self.main.y = (self.media.y.min(self.apps.y) - 12. - self.main.h).max(14.);
-            // A third row of icons can reach above the floor of Today.
-            // Keep that panel to the left of the grid in the crowded case.
-            if self.main.h == 700. && self.main.y + self.main.h > self.apps.y - 9. {
-                self.main.x = self.main.x.min(self.apps.x - 12. - self.main.w).max(12.);
-            }
+            let (mut next, body) = self.expand(Bay::Center, self.main.w, self.main.h);
+            next.main = body;
+            return next;
         }
         self
     }
+
+    pub fn bay(self, owner: Bay) -> Box2 {
+        match owner {
+            Bay::Clock => self.date,
+            Bay::Status => self.status,
+            Bay::Center => self.media,
+            Bay::Activity => self.cpu,
+            Bay::Desktop => self.desk,
+        }
+    }
+
+    // Lay out the *expanded* pill in the row. Its compact visual remains
+    // anchored to its original coordinates throughout the morph. Every other
+    // pill gets a new position, and the bottom of the page stays on the dock.
+    pub fn expand(mut self, owner: Bay, w: f32, h: f32) -> (Self, Box2) {
+        let bottom = self.media.y + self.media.h;
+        let ordinary = [
+            self.date,
+            self.status,
+            self.media,
+            self.apps,
+            self.cpu,
+            self.desk,
+        ];
+        let which = match owner {
+            Bay::Clock => 0,
+            Bay::Status => 1,
+            Bay::Center => 2,
+            Bay::Activity => 4,
+            Bay::Desktop => 5,
+        };
+        let mut widths = ordinary.map(|a| a.w);
+        widths[which] = w;
+        let available = self.width - 20.;
+        let min_span = |v: &[f32; 6]| {
+            v.iter().sum::<f32>() + 6. * (v.iter().filter(|x| **x > 0.).count() - 1) as f32
+        };
+        if which != 0 && (self.mode == Mode::Day || min_span(&widths) > available) {
+            widths[0] = 90.;
+        }
+        // In a crowded row, keep all app slots accessible at their original
+        // DPI. Move the end controls into the space above the apps as needed.
+        let mut upper = false;
+        let mut folded = false;
+        if min_span(&widths) > available {
+            upper = true;
+            if which != 5 {
+                widths[5] = 0.;
+            }
+            if which != 4 {
+                widths[4] = 0.;
+            }
+        }
+        if min_span(&widths) > available && which != 0 && which != 1 {
+            folded = true;
+            widths[0] = 130.;
+            widths[1] = 0.;
+        }
+        let gaps = (widths.iter().filter(|v| **v > 0.).count() - 1) as f32;
+        let used = widths.iter().sum::<f32>();
+        let gap = ((available - used) / gaps).clamp(5., 9.).floor();
+        let room = (self.width - used - gap * gaps).max(0.);
+        let clock_bias = if self.mode == Mode::Day {
+            114f32.min((room - 20.).max(0.))
+        } else {
+            0.
+        };
+        let mut x = ((room + clock_bias) * 0.5).round();
+        let mut cells = ordinary;
+        let mut body = Box2::default();
+        for (i, width) in widths.into_iter().enumerate() {
+            if width == 0. {
+                continue;
+            }
+            if i == which {
+                body = b(x, bottom - h, w, h);
+            } else {
+                cells[i].x = x;
+                if i == 0 {
+                    cells[i].w = width;
+                }
+            }
+            x += width + gap;
+        }
+        if folded {
+            cells[1].x = cells[0].x;
+            cells[1].y = bottom - 79.;
+            cells[0].x += 20.;
+            cells[0].w = 90.;
+        }
+        if upper {
+            let mut edge = cells[3].x + cells[3].w;
+            let mut y = cells[3].y - 55.;
+            if y < 10. {
+                // Exceptionally tall app grids can use the opposite wing.
+                y = bottom - 127.;
+                edge = cells[2].x - 9.;
+            }
+            for i in [5, 4] {
+                if i == which {
+                    continue;
+                }
+                edge -= cells[i].w;
+                cells[i].x = edge;
+                cells[i].y = y;
+                edge -= 9.;
+            }
+        }
+        [
+            self.date,
+            self.status,
+            self.media,
+            self.apps,
+            self.cpu,
+            self.desk,
+        ] = cells;
+        if self.mode == Mode::Bar {
+            self.main = self.media;
+        }
+        (self, body)
+    }
+
     pub fn icon(&self, i: usize) -> Box2 {
         b(
             self.apps.x + 9. + 32. * (i % self.cols) as f32,
@@ -192,18 +345,53 @@ impl Layout {
             40.,
         )
     }
+    pub fn icon_pose(self, i: usize, hover: Option<usize>) -> (Box2, f32) {
+        let slot = self.icon(i);
+        let selected = hover.filter(|&j| j / self.cols == i / self.cols);
+        let distance = selected.map_or(usize::MAX, |j| i.abs_diff(j));
+        let dir = if selected.is_some_and(|j| i < j) {
+            -1.
+        } else {
+            1.
+        };
+        let (scale, dx, dy) = if i < self.cols {
+            match distance {
+                0 => (1.18, 0., -0.4),
+                1 => (1.026, 1.45, 0.),
+                2 => (1.012, 0.55, 0.),
+                _ => (1., 0., 0.),
+            }
+        } else {
+            // The next row must leave the running markers above it visible.
+            match distance {
+                0 => (1.12, 0., 0.),
+                1 => (1.045, 1.6, 0.),
+                _ => (1., 0., 0.),
+            }
+        };
+        (b(slot.x + 2. + dx * dir, slot.y + 7. + dy, 28., 28.), scale)
+    }
+    pub fn lifted(self, i: usize) -> Box2 {
+        let (a, k) = self.icon_pose(i, Some(i));
+        b(
+            a.x + (1. - k) * a.w * 0.5,
+            a.y + (1. - k) * a.h,
+            a.w * k,
+            a.h * k,
+        )
+    }
     pub fn dock(&self, x: f32, y: f32) -> Option<usize> {
         (0..self.slots).rev().find(|&i| self.icon(i).has(x, y))
     }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-enum GroupKey {
+pub(crate) enum GroupKey {
     Catalog(usize),
     External(String),
 }
 pub struct Group {
-    key: GroupKey,
+    pub(crate) key: GroupKey,
     extra: Option<Item>,
     pub wins: Vec<usize>,
 }
@@ -230,6 +418,7 @@ impl Group {
     }
 }
 pub struct State {
+    pub calendar: crate::calendar::Date,
     pub quick: crate::quick::Controls,
     pub mode: Mode,
     pub apps: Vec<Item>,
@@ -246,10 +435,13 @@ pub struct State {
     pub page: i32,
     pub stats: Stats,
     pub song: Music,
+    pub toast: Option<crate::notifications::Notice>,
+    pub alerts: bool,
+    pub access: crate::notifications::Access,
     pub now: SYSTEMTIME,
     pub name: String,
     pub tasks: Vec<String>,
-    pub entry: String,
+    pub entry: crate::typing::Field,
     pub timer: Option<(Instant, u64)>,
     pub finished: bool,
     pub demo: bool,
@@ -293,6 +485,7 @@ impl State {
         } else {
             Music::default()
         };
+        let now = unsafe { GetLocalTime() };
         Self {
             mode: Mode::Bar,
             apps: shell::fallback(),
@@ -310,10 +503,14 @@ impl State {
             stats,
             quick: crate::quick::Controls::new(demo),
             song,
-            now: unsafe { GetLocalTime() },
+            toast: None,
+            alerts: demo || !shell::load("notifications.txt").iter().any(|x| x == "off"),
+            access: crate::notifications::Access::Checking,
+            now,
+            calendar: now.into(),
             name,
             tasks,
-            entry: String::new(),
+            entry: crate::typing::Field::default(),
             timer: None,
             finished: false,
             demo,
@@ -450,8 +647,24 @@ impl State {
             self.timer = Some((Instant::now() + Duration::from_secs(seconds), seconds));
         }
     }
+    pub fn sync_clock(&mut self) -> bool {
+        self.set_clock(unsafe { GetLocalTime() })
+    }
+    fn set_clock(&mut self, now: SYSTEMTIME) -> bool {
+        use crate::calendar::Date;
+        let last = Date::from(self.now);
+        let next = Date::from(now);
+        let changed =
+            last != next || self.now.wHour != now.wHour || self.now.wMinute != now.wMinute;
+        if self.calendar == last {
+            self.calendar = next;
+        }
+        self.now = now;
+        changed
+    }
     pub fn tick(&mut self) {
-        self.now = unsafe { GetLocalTime() };
+        // A timer tick must never consume the minute change before the
+        // dock and calendar have a chance to redraw.
         if self.timer.is_some_and(|(t, _)| Instant::now() >= t) {
             self.timer = None;
             self.finished = true;
@@ -566,6 +779,9 @@ impl State {
             Target::Setting(i) => (SETTINGS[i].0, "Settings"),
             Target::Web => (&self.query, "Search the web"),
         }
+    }
+    pub fn task_page(&self) -> usize {
+        (self.page.max(0) as usize).min(self.tasks.len().saturating_sub(1) / 3)
     }
     pub fn search(&mut self) {
         let q = self.query.trim().to_lowercase();
@@ -792,27 +1008,37 @@ mod tests {
         assert_eq!(s.groups[0].item(&s).name, "Terminal");
     }
     #[test]
+    fn explorer_windows_share_the_native_pin() {
+        let mut s = State::new(true, true);
+        s.index(vec![Item::new("File Explorer", "explorer.exe")], vec![]);
+        s.update_windows(vec![window(1, "explorer"), window(2, "explorer")]);
+        assert_eq!(s.groups.len(), 1);
+        assert_eq!(s.groups[0].wins, vec![0, 1]);
+        assert_eq!(s.groups[0].catalog(), Some(0));
+    }
+    #[test]
     fn large_sets_wrap_without_overlapping_widgets() {
         for mode in [Mode::Bar, Mode::Day, Mode::Home, Mode::All, Mode::Search] {
             for width in [1420., 1440., 1536., 2250.] {
-                for n in 0..101 {
+                for n in (0..101).chain([135, 170, 205, 249]) {
                     let l = Layout::new(width, 807., mode).with_pins(n);
-                    assert!(l.date.x >= 10. && l.desk.x + l.desk.w <= width - 10.);
-                    assert!(l.media.x + l.media.w < l.apps.x && l.apps.x + l.apps.w < l.cpu.x);
-                    assert!(
-                        l.date.x + l.date.w < l.status.x && l.status.x + l.status.w < l.media.x
-                    );
-                    assert!((l.full_date().x - (width - l.desk.x - l.desk.w)).abs() <= 1.);
-                    assert!(l.cpu.x + l.cpu.w < l.desk.x);
                     assert_eq!(l, l.with_pins(n));
-                    if mode != Mode::Bar {
-                        assert!(l.main.y + l.main.h < l.media.y);
-                    }
-                    if mode == Mode::Day {
+                    assert_eq!(l.main.y + l.main.h, 807.);
+                    let rects = [l.date, l.status, l.main, l.apps, l.cpu, l.desk];
+                    for (idx, r) in rects.iter().enumerate() {
                         assert!(
-                            l.main.y + l.main.h <= l.apps.y - 9.
-                                || l.main.x + l.main.w <= l.apps.x - 10.
+                            r.x >= 8. && r.x + r.w <= width - 8. && r.y >= 0. && r.y + r.h <= 807.,
+                            "{mode:?}, {width} {n} {r:?}"
                         );
+                        for s in &rects[idx + 1..] {
+                            assert!(
+                                r.x + r.w <= s.x
+                                    || s.x + s.w <= r.x
+                                    || r.y + r.h <= s.y
+                                    || s.y + s.h <= r.y,
+                                "overlap {mode:?} {width} {n}: {r:?} {s:?}"
+                            );
+                        }
                     }
                     for i in 0..=n {
                         let a = l.icon(i);
@@ -824,16 +1050,59 @@ mod tests {
         }
     }
     #[test]
-    fn day_retracts_only_the_clock_side_of_the_pill() {
+    fn expanded_center_replaces_the_pill_and_shares_its_baseline() {
         for n in 0..50 {
             let idle = Layout::new(1440., 807., Mode::Bar).with_pins(n);
             let day = Layout::new(1440., 807., Mode::Day).with_pins(n);
-            assert_eq!(idle.date, day.full_date());
             assert_eq!(idle.media, day.media);
-            assert_eq!(idle.apps, day.apps);
-            assert_eq!(idle.status, day.status);
-            assert_eq!(idle.date.x + idle.date.w, day.date.x + day.date.w);
-            assert!(idle.date.x < day.date.x);
+            assert_eq!(idle.media.y + idle.media.h, day.main.y + day.main.h);
+            assert_eq!(day.date.w, 90.);
+            assert!(day.date.x > idle.date.x);
+            assert!(day.apps.x > idle.apps.x);
+            assert_eq!(idle.cols, day.cols);
+            assert!(day.main.has(idle.media.x + 162., 790.));
+        }
+    }
+    #[test]
+    fn side_panels_also_consume_their_slot() {
+        for width in [1420., 1440., 1536., 1920., 2560.] {
+            for n in (0..75).chain([135, 170, 205, 249]) {
+                let base = Layout::new(width, 807., Mode::Bar).with_pins(n);
+                for (bay, w, h) in [
+                    (Bay::Status, 422., 494.),
+                    (Bay::Clock, 388., 536.),
+                    (Bay::Clock, 422., 478.),
+                    (Bay::Activity, 396., 423.),
+                    (Bay::Desktop, 272., 279.),
+                ] {
+                    let (l, body) = base.expand(bay, w, h);
+                    assert_eq!(body.y + body.h, 807.);
+                    assert_eq!(base.bay(bay), l.bay(bay));
+                    let rects = [
+                        (Bay::Clock, l.date),
+                        (Bay::Status, l.status),
+                        (Bay::Center, l.media),
+                        (Bay::Activity, l.cpu),
+                        (Bay::Desktop, l.desk),
+                    ]
+                    .map(|(id, r)| if id == bay { body } else { r });
+                    for (idx, r) in rects.iter().enumerate() {
+                        assert!(
+                            r.x >= 8. && r.x + r.w <= width - 8. && r.y > 0.,
+                            "{bay:?}, {width}, {n}, {r:?}"
+                        );
+                        for s in rects[idx + 1..].iter().chain([&l.apps]) {
+                            assert!(
+                                r.x + r.w <= s.x
+                                    || s.x + s.w <= r.x
+                                    || r.y + r.h <= s.y
+                                    || s.y + s.h <= r.y,
+                                "{bay:?} {width} {n} {r:?} overlaps {s:?}"
+                            );
+                        }
+                    }
+                }
+            }
         }
     }
     #[test]
@@ -919,6 +1188,41 @@ mod tests {
         assert_eq!(all.len(), 18);
     }
     #[test]
+    fn calendar_tracks_midnight_without_moving_a_browsed_date() {
+        let mut s = State::new(true, true);
+        let old = SYSTEMTIME {
+            wYear: 2026,
+            wMonth: 12,
+            wDay: 31,
+            wHour: 23,
+            wMinute: 59,
+            ..Default::default()
+        };
+        s.set_clock(old);
+        s.calendar = old.into();
+        s.focus(0);
+        s.tick();
+        assert_eq!(s.now.wMinute, 59);
+        let today = SYSTEMTIME {
+            wYear: 2027,
+            wMonth: 1,
+            wDay: 1,
+            wHour: 0,
+            wMinute: 0,
+            ..Default::default()
+        };
+        assert!(s.set_clock(today));
+        assert_eq!(s.calendar, today.into());
+        assert!(!s.set_clock(SYSTEMTIME {
+            wSecond: 58,
+            ..today
+        }));
+        assert!(s.set_clock(SYSTEMTIME { wHour: 1, ..today }));
+        s.calendar = old.into();
+        assert!(s.set_clock(SYSTEMTIME { wDay: 2, ..today }));
+        assert_eq!(s.calendar, old.into());
+    }
+    #[test]
     fn timers_toggle_and_expire() {
         let mut s = State::new(true, true);
         s.focus(300);
@@ -948,6 +1252,25 @@ mod tests {
             assert_eq!(l.dock(tail.x + 16., tail.y + 20.), Some(n));
             assert_eq!(l.dock(tail.x + 48., tail.y + 20.), None);
             assert_eq!(l.cpu.x, l.apps.x + l.apps.w + 9.);
+        }
+    }
+    #[test]
+    fn rounded_transparent_corners_do_not_capture_bottom_app() {
+        for width in [1420., 1440., 2240.] {
+            let l = Layout::new(width, 807., Mode::Bar);
+            for (p, r) in [
+                (l.status, 17.5),
+                (l.media, 21.),
+                (l.apps, 17.5),
+                (l.desk, 17.5),
+                (l.date, 17.5),
+                (l.cpu, 17.5),
+            ] {
+                assert!(!p.round_hit(p.x + 0.5, p.y + 0.5, r));
+                assert!(!p.round_hit(p.x + p.w - 0.5, p.y + p.h - 0.5, r));
+                assert!(p.round_hit(p.x + 0.5, p.y + p.h * 0.5, r));
+                assert!(p.round_hit(p.x + p.w * 0.5, p.y + 0.5, r));
+            }
         }
     }
     #[test]

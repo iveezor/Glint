@@ -1,16 +1,46 @@
-# Glint 0.7.1 for Windows 11
+# Glint 0.11.1 for Windows 11
 
-Glint is a native Rust dock, app launcher and Quick Settings panel for Windows 11. Build the project using the [repository instructions](../README.md#build-on-windows) or double-click **Glint.exe** in the local portable folder. If Glint is already running, launching it again toggles the current launcher.
+Glint is a native Rust dock and launcher for Windows 11. Use the [Windows 11 installer](../README.md#install-glint) or [build the project](../README.md#build-on-windows). If Glint is already running, launching it again toggles the current launcher.
 
 **Tap either Windows key to open Glint.** Type to search, tap Win again to close, or press Esc to step back. Right-click the Windows logo and choose **Use Windows Start for Win** to return the key to the Windows shell. Choose **Use Glint for Win** to switch back. Ctrl + Esc remains available for Windows Start.
 
 ## The dock
 
-From left to right, the dock shows the date, time and battery, then Quick Settings, media, running and pinned apps, System Activity and Show desktop. The full strip stays centered as windows appear and close.
+The dock groups the clock and battery, Desktop tools and Quick Settings, media, apps, System Activity, Task view and Show desktop. The full strip stays centered as windows appear and close.
 
-Click the **media pill** to open Today. The top of the pill stretches up with the droplet. When it separates, the glass dips, ripples outward and settles. The bottom edge and the click targets stay in place. The clock’s left edge slides over the date and time while the battery stays put. Opening Today from the clock places it above that end of the dock.
+Tap **Win** or click the **Windows logo** to open Home. The **center pill** showing your media title grows in place. The same pill holds Home, All apps and Search. The neighboring controls make room, and your running apps stay within reach.
 
-Click again or press Esc to bring the card back into its pill. You can change direction mid-animation. The launcher, Quick Settings, System Activity and dock menus use the same motion.
+Click the center pill to open **Today** with media, timers and tasks. Press **Esc** or click outside to close it. The clock, battery, system controls and activity indicator each expand in their own position.
+
+Hover over an app to lift its icon. The upper edge follows the icon and leaves room for its count badge. After a brief pause, a preview appears. Move across the icons and the frame slides along the dock, growing or shrinking to fit the windows for each app. Move up to select a window. Use the wheel or arrows for groups larger than five. A short last page keeps the arrows in the same place. If you close a window, the others slide into the space it leaves.
+
+For instant transitions, open **System activity** and choose **Reduce motion**.
+
+## Calendar and Desktop tools
+
+Click **the date or time** to browse the month. Select any day to see how far it is from today. Arrow keys change the selection by a day or a week. Page Up and Page Down change the month, and Home jumps to today. **Focus** starts the 25-minute timer. **Today view** opens your tasks and media. The calendar uses the local clock and has no calendar-account connection.
+
+Click **the battery** for power controls. Click **the chevron beside Wi-Fi** for Desktop tools. You can also select **Tools** in Quick Settings or search for **desktop tools** with Win.
+
+| Destination | What opens |
+| --- | --- |
+| File Explorer | Windows File Explorer. **Win + E** and the **Explorer** button at the bottom of the launcher open it too. |
+| Task view | Windows’ open windows and virtual desktops. The left button in the far-right capsule does the same thing. The right button shows the desktop. |
+| Notifications, Widgets, Search | The corresponding Windows views. Search here uses Windows Search. Typing after Win searches Glint. |
+| Clipboard, Cast, Screenshot | Windows clipboard history, wireless display picker or screen snip. Windows may ask you to enable a feature. |
+| Tray icons | Glint steps aside while the actual Windows tray is available. This gives each tray app access to its own menus. |
+| Next keyboard | Switch to the next installed input language or layout. |
+| Accessibility, Task Manager, Power… | Windows accessibility settings, Task Manager, or the Windows power dialog. You choose and confirm any power action in Windows. |
+
+If Glint normally hides the taskbar, a tray visit lasts at least about 3½ seconds. Move away and return focus to an app to end the visit. Glint also takes the bar back when you reopen its launcher, or after about 45 seconds if the tray keeps focus. The visit leaves your taskbar preference alone. With Windows auto-hide enabled you may need to touch the screen edge.
+
+## Notifications
+
+A new Windows app alert briefly replaces the media title in the center pill. When you dismiss it or it expires, the current title eases back into view. Click the pill to read the details in Today. Click the alert row to open **Windows Notification Center**, or use **Win + N**. The × dismisses only the Glint copy. Your Windows banners and notification history keep their usual settings.
+
+- Right-click the center pill for **Pause dock notifications** or **Show dock notifications**. If Windows needs permission, choose **Allow notifications** there. If access is blocked, **Notification access** opens Windows Settings.
+- Glint uses Windows notification access to check which alerts are new. It skips existing history on launch and resume. It keeps the displayed message in memory and never writes notification content to disk. Hiding Glint with **Ctrl + Alt + G** pauses the listener.
+- An alert can briefly reveal an auto-hidden dock without taking keyboard focus. The most recent alert waits briefly while you finish using another menu or preview. Hover over the center pill or leave Today open to keep reading. Glint skips app alerts when Windows reports a restricted notification mode. Apps that draw their own overlays outside Windows notifications may have nothing for Glint to display.
 
 ## Quick Settings
 
@@ -24,7 +54,7 @@ Click the **Wi-Fi, Bluetooth and speaker icons** beside the battery. Right-click
 | Volume mixer | Adjust or mute playback sessions on your default output. Identically named sessions are numbered. The page arrows, mouse wheel or Page Up and Page Down reveal additional sessions. |
 | Displays | Adjust laptop brightness on the main panel when the internal display supports it. Open **Displays** to choose where Glint appears and see the resolution, scale and refresh rate. Projection, refresh rate and night light open Windows controls. |
 | Power & battery | Click the battery at the bottom left for battery usage, power, sleep and night light settings. |
-| Notifications | Open Windows notification preferences. |
+| Notifications | Open Windows Notification Center. Search for **notifications** in the launcher for Windows preferences. |
 
 Use Tab or Up and Down to select controls. Left and Right adjust the selected slider by two points. Home and End jump to the limits. Space toggles mute on an audio slider. The mouse wheel adjusts the slider under the pointer. Esc steps back, and **×** closes the panel.
 
@@ -38,7 +68,7 @@ Glint uses one dock. With **Follow the pointer** selected, pause near the bottom
 
 The dock shows your pins first, followed by a divider and other running apps. A white dash means an app has an open window. Minimized windows stay in the dock. An unpinned app leaves the dock when its last window closes.
 
-Click an icon to bring its window forward. A numbered badge means there are several windows. Click or hover over the icon to see numbered previews, then click the one you want. Use the arrows or mouse wheel for groups larger than five. The × on a preview asks that individual window to close.
+Click an icon to bring its window forward. Click again to minimize a single active window. Shift-click or middle-click to request another window from an app that supports it. A numbered badge means there are several windows. Click or hover over the icon to see numbered previews, then click the one you want. Use the arrows or mouse wheel for groups larger than five. The × on a preview asks that individual window to close.
 
 Windows Terminal gets one icon for all its open windows. Tabs inside a single window stay inside Terminal. The dock follows app windows on the current Windows desktop, excluding hidden utilities and background processes.
 
@@ -56,7 +86,9 @@ The dock slides away about half a second after you move away. **Pause just above
 
 Right-click Glint’s Windows logo and choose **Keep dock visible** to pin the bar. Choose **Auto-hide dock** to restore the default. Glint remembers the choice between sessions. **Lift dock** moves the dock higher and leaves the reveal area at the lower edge of the work area.
 
-The softened reflection on each glass card follows the most recent pointer position directly. Text, icons and click areas stay aligned. Choose **Reduce motion** in the Windows-logo menu to skip the droplet, page movement and clock wipe. Choose **Enable motion** to restore them.
+The dock and panels have a matte graphite finish. Moving between controls highlights the section you can click. Choose **Reduce motion** in the Windows-logo menu to skip transitions, including the clock wipe. **Enable motion** restores the animations.
+
+The strip behind the dock softens toward the lower edge of the display. This background lets clicks through. It fades with the dock. Where the Windows compositor cannot provide live blur, Glint keeps a shaded gradient.
 
 ## Dock and launcher
 
@@ -65,37 +97,40 @@ The softened reflection on each glass card follows the most recent pointer posit
 | Win, Glint’s Windows logo or Ctrl + Alt + Space | Toggle the launcher. The keyboard shortcuts are available when Windows permits registration and input routing. |
 | Hover over an app | The icon lifts. In the compact dock, a short pause shows the app name or matching window previews in pages of five. |
 | Click a dock app | Launch it, switch to a running window, or choose among its windows. Click × on a preview to request that window close. |
-| Right-click an app | Open a glass menu anchored to the icon. Open the app, select a window, move a pin, or explicitly pin or unpin. Opening and dismissing the menu preserves the order. |
+| Right-click an app | **Pin** or **Unpin from dock** follows the open command. For one live window, **Close window** is last. For several, **Close a window…** opens previews so you can use the × on the right window. Dismissing the menu preserves the order. |
 | Right-click the Windows logo | Open desktop controls. **Undo dock change** appears after an edit. **Restore default pins** appears for a custom order. |
 | Right-click a date, media, processor, Quick Settings or desktop capsule | Open the corresponding shortcut menu. Use Up, Down and Enter in a menu. Esc or an outside click dismisses it. |
 | Arrow keys in the pinned grid | Move the highlight. Enter opens the app. The context-menu key or Shift + F10 opens its menu. |
 | All apps | Use the wheel or Page Up and Page Down to change pages. Select an icon with the arrow keys. |
 | Type in the launcher | Search installed apps, known windows, recent items and settings. Up and Down select a result. Enter opens it. Web searches open the default browser only on selection. |
 | Ctrl + Alt + G | Hide or restore Glint if the shortcut is free. Hiding Glint lets the Windows key pass through. |
-| Small desktop capsule at the far right | Toggle Show desktop through Explorer. |
+| Far-right capsule | The left half opens Task view. The right half toggles Show desktop. |
+| Launcher footer | Your name opens Account info. The other buttons open File Explorer, Today, System Activity, Quick Settings, Settings, Desktop tools and power choices. |
+| Tab or Shift + Tab | Move between controls. Enter activates the selected control. Ctrl + V pastes text into search or task entry. |
 
 You can save up to nine pins. Running apps can extend the dock beyond the pins and wrap onto more rows when needed. If all nine pins are occupied, the pin command identifies the last pin it will replace. Undo restores the previous pin list during the same session.
 
 ## Today and System Activity
 
-- Select the date or media capsule for Today. Type a task and press Enter to add it. Select a task to remove it. Today shows the first three tasks.
+- Click **Add to today** or **To do**, type your task, and press **Enter**. Click in the text to position the caret. Drag to select text or use Shift + arrow keys. Ctrl + A selects the draft. Ctrl + V pastes. Home and End jump to either end. Click a finished task to remove it.
+- Use the page controls, wheel or Page Up and Page Down to browse three tasks at a time. Select the week to open Calendar or Workspace to open Task view.
 - Timer and Focus start five- and 25-minute countdowns. Select the same timer again to cancel it. Glint displays completion in the dock.
 - Select the CPU capsule, the processor icon in the launcher footer, or the System activity card in Today. The panel expands from the selected control. Esc or × folds it away and leaves the underlying view available.
 - **Reduce motion** disables the custom movements for the session. **Lift dock** raises it by 78 logical pixels, useful if another control covers the bottom edge. **Quit** exits Glint.
 
 ## Installation and data
 
-The local portable folder contains the executable, source and two optional backgrounds, **Alpine.png** and **BlueHour.png**. Glint leaves Explorer running and preserves your wallpaper and Windows taskbar settings. Win combinations such as Win + E pass through to Windows. Some games, elevated applications, managed devices and other shortcut tools can limit interception or focus changes.
+Glint leaves Explorer running and preserves your wallpaper and Windows taskbar settings. Win combinations such as Win + E pass through to Windows. Some games, elevated applications, managed devices and other shortcut tools can limit interception or focus changes.
 
-The installed copy uses `%LOCALAPPDATA%\Programs\Glint`. Its Start menu and sign-in shortcuts point to the same executable. The portable app does not add sign-in shortcuts by itself. To remove the installation, quit Glint and remove its Glint shortcuts from the current user’s Programs and Startup folders, then remove the installed Glint folder. The binary is unsigned and runs without elevation.
+The MSI installs to `%LOCALAPPDATA%\Programs\Glint` and creates a Start menu shortcut. It leaves automatic startup off. Quit Glint before you upgrade or uninstall it. To remove it, open **Settings → Apps → Installed apps**. The installer and executable are unsigned.
 
-Preferences and tasks are local to `%LOCALAPPDATA%\Glint`. Dock order, tasks, raised position, auto-hide, Windows taskbar visibility and the Win key preference use `dock.txt`, `today.txt`, `position.txt`, `autohide.txt`, `taskbar.txt` and `native-start.txt`. The optional screen pin is stored in `display.txt`. Device names, network lists and audio session details stay in memory. These preferences are separate from the program. A running timer, an unfinished task entry, the undo history and the motion toggle are session-only.
+Preferences and tasks are local to `%LOCALAPPDATA%\Glint`. Dock order, tasks, raised position, auto-hide, Windows taskbar visibility and the Win key preference use `dock.txt`, `today.txt`, `position.txt`, `autohide.txt`, `taskbar.txt` and `native-start.txt`. The notification switch uses `notifications.txt`. The optional screen pin is stored in `display.txt`. Device names, network lists and audio session details stay in memory. These preferences are separate from the program. A running timer, an unfinished task entry, the undo history and the motion toggle are session-only.
 
 Glint uses the Windows app catalog, Recent shortcuts, visible window information, current media session, clock and system counters. The app and recent lists refresh on relaunch. The Windows-key handler keeps only the pending side and a shortcut flag. It records no keystrokes. Normal text input for search and tasks is handled in Glint’s focused window. Windows supplies window thumbnails and media metadata. Some apps expose limited artwork, previews or playback controls.
 
 ## Build
 
-Use 64-bit Rust on Windows with the GNU toolchain and MinGW-w64, or MSVC and Visual Studio C++ build tools. A resource compiler embeds the icon and file version.
+Use 64-bit Rust on Windows with the GNU toolchain and MinGW-w64, or MSVC and Visual Studio C++ build tools. Include windres for GNU or the Windows SDK resource compiler rc.exe for MSVC. The compiler embeds the icon, file version and application manifest.
 
 ```powershell
 cargo build --release --locked
@@ -103,8 +138,8 @@ cargo test --release --locked
 cargo clippy --release --all-targets --locked -- -D warnings
 ```
 
-The default build output is `target\release\glint.exe`. The local portable build uses the GNU toolchain. Verify its SHA-256 against `SHA256.txt` with `Get-FileHash -LiteralPath .\Glint.exe`.
+The default build output is `target\release\glint.exe`. See [download and verification](../README.md#install-glint) for the packaged installer.
 
-The optional `--gpu` flag requests hardware Direct2D painting. The default uses WARP to paint changed surfaces and Windows Composition for motion. Quit the previous instance before switching modes. The optional `--demo` flag supplies a sample name, tasks, music, devices and two display entries. Quick Settings changes in this mode affect only the demo. It skips global shortcuts, taskbar management and the Win key hook. Launch and desktop actions remain live.
+The optional `--gpu` flag requests hardware Direct2D painting. The default uses WARP to paint changed surfaces and Windows Composition for motion. Quit the previous instance before switching modes. The optional `--demo` flag supplies a sample name, tasks, music, devices and two display entries. Quick Settings changes in this mode affect only the demo. It skips global shortcuts, taskbar management and the Win key hook. Desktop tools skip system shortcuts in demo mode. Some app and settings links still open real windows.
 
 See [design and performance](Design-and-performance.md) for implementation details, measurements and limits.

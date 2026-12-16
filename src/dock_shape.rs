@@ -1,0 +1,769 @@
+//! Each pill owns one outline. A panel changes the dimensions and radius
+//! of that same outline, from its existing bottom edge. There is no second
+//! box above the control. All page content shares this animated clip.
+use super::*;
+use windows::{
+    Graphics::{IGeometrySource2D, IGeometrySource2D_Impl},
+    Win32::System::WinRT::Graphics::Direct2D::{
+        IGeometrySource2DInterop, IGeometrySource2DInterop_Impl,
+    },
+};
+
+const K: f32 = 0.552_284_8;
+pub(super) const INK: u32 = 0xff1b1e25;
+pub(super) const EDGE: u32 = 0xff43464e;
+
+pub(super) fn color(argb: u32) -> windows::UI::Color {
+    windows::UI::Color {
+        A: (argb >> 24) as u8,
+        R: (argb >> 16) as u8,
+        G: (argb >> 8) as u8,
+        B: argb as u8,
+    }
+}
+
+type Curve = [Vector2; 3];
+struct Contour {
+    start: Vector2,
+    curves: Vec<Curve>,
+}
+fn line(a: Vector2, b: Vector2) -> Curve {
+    let p = |t: f32| v(a.X + (b.X - a.X) * t, a.Y + (b.Y - a.Y) * t);
+    [p(1. / 3.), p(2. / 3.), b]
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Sheet {
+    rect: Box2,
+    radius: f32,
+}
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Crown {
+    pub center: f32,
+    pub roundness: f32,
+}
+impl Picture {
+    /// Sample alpha at the upper corners when an icon texture is updated.
+    /// Rounded app marks get a shorter, softer contour than square tiles.
+    /// A window-count badge occupies the shoulder even on a circular icon.
+    pub fn roundness(&self, badge: bool) -> f32 {
+        if badge || self.w < 8 || self.h < 8 {
+            return 0.;
+        }
+        let mut solid = 0.;
+        for (u, v) in [(7, 12), (11, 12), (15, 10), (19, 8), (12, 17), (8, 21)] {
+            for x in [u, 100 - u] {
+                let i = ((v * self.h / 100) * self.w + x * self.w / 100) as usize;
+                let a = self.data.get(i * 4 + 3).copied().unwrap_or_default();
+                solid += f32::from(a) / 255.;
+            }
+        }
+        (1. - solid / 12.).clamp(0., 1.)
+    }
+}
+#[derive(Clone, Copy, Debug)]
+struct Profile {
+    w: f32,
+    h: f32,
+    radius: f32,
+    visible: f32,
+    icon: Option<Crown>,
+    panel: Option<Sheet>,
+}
+
+impl Profile {
+    // Horizontal coordinates of these knots stay fixed across all hover
+    // positions. A fast sweep lowers the old shoulder and raises the new
+    // one in phase with the icons, including when several slots are skipped.
+    fn arch(self, x: f32) -> (f32, f32) {
+        let Some(crown) = self.icon.filter(|_| self.panel.is_none()) else {
+            return (0., 0.);
+        };
+        let dx = x - crown.center;
+        let taper = 21. + crown.roundness;
+        let top = 9. - 5.5 * crown.roundness;
+        let t = ((dx.abs() - top) / taper).clamp(0., 1.);
+        let height = 7. - 0.55 * crown.roundness;
+        (
+            -height * (1. - t * t * (3. - 2. * t)),
+            dx.signum() * height * 6. * t * (1. - t) / taper,
+        )
+    }
+    // The lower corners travel out together with the upper corners.
+    // A compact arch and a full page have the same cubic topology even
+    // mid-reversal, so the compositor can always start at the current pose.
+    fn side(self, dir: f32) -> (Vector2, [Curve; 3]) {
+        let (edge, r, top, slope, flare) = if let Some(sheet) = self.panel {
+            let a = sheet.rect;
+            let edge = if dir < 0. { a.x } else { a.x + a.w };
+            (edge, sheet.radius, a.y, 0., 0.)
+        } else {
+            let edge = if dir < 0. {
+                self.w - self.visible
+            } else {
+                self.w
+            };
+            let (lift, slope) = self.arch(edge - dir * self.radius);
+            (edge, self.radius, lift, slope, -lift * 0.115)
+        };
+        let x = edge + dir * flare;
+        let knot = edge - dir * r;
+        let start = v(knot, self.h);
+        let lower = v(x, self.h - r);
+        let upper = v(x, top + r);
+        let lead = dir * (r + flare) * K;
+        let base = [v(knot + lead, self.h), v(x, lower.Y + K * r), lower];
+        let crown = [
+            v(x, upper.Y - r * K),
+            v(knot + lead, top + slope * lead),
+            v(knot, top),
+        ];
+        (start, [base, line(lower, upper), crown])
+    }
+    fn outline(self) -> Contour {
+        let (start, l) = self.side(-1.);
+        let (other, r) = self.side(1.);
+        let left = l[2][2];
+        let right = r[2][2];
+        let n = ((self.w - 2. * self.radius) / 5.).ceil().max(1.) as usize;
+        let mut curves = Vec::with_capacity(7 + n);
+        curves.extend(l);
+        let dx = (right.X - left.X) / n as f32;
+        let mut p = left;
+        let mut slope = self.arch(left.X).1;
+        for i in 1..=n {
+            let x = if i == n {
+                right.X
+            } else {
+                left.X + dx * i as f32
+            };
+            let (y, d) = self.arch(x);
+            let q = v(x, self.panel.map_or(y, |s| s.rect.y));
+            curves.push([
+                v(p.X + dx / 3., p.Y + slope * dx / 3.),
+                v(q.X - dx / 3., q.Y - d * dx / 3.),
+                q,
+            ]);
+            p = q;
+            slope = d;
+        }
+        for i in (0..r.len()).rev() {
+            let prev = if i == 0 { other } else { r[i - 1][2] };
+            curves.push([r[i][1], r[i][0], prev]);
+        }
+        curves.push(line(other, start));
+        Contour { start, curves }
+    }
+}
+impl Contour {
+    fn geometry(&self, factory: &ID2D1Factory) -> Result<ID2D1Geometry> {
+        unsafe {
+            let path = factory.CreatePathGeometry()?;
+            let sink = path.Open()?;
+            sink.BeginFigure(self.start, D2D1_FIGURE_BEGIN_FILLED);
+            for pts in &self.curves {
+                sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                    point1: pts[0],
+                    point2: pts[1],
+                    point3: pts[2],
+                });
+            }
+            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+            sink.Close()?;
+            path.cast()
+        }
+    }
+    fn path(self) -> Result<CompositionPath> {
+        let source: IGeometrySource2D = Outline(self).into();
+        CompositionPath::Create(&source)
+    }
+}
+
+// Store only immutable coordinates in the WinRT object. The compositor can
+// request the path on another thread using its own Direct2D factory.
+#[implement(IGeometrySource2D, IGeometrySource2DInterop)]
+struct Outline(Contour);
+impl IGeometrySource2D_Impl for Outline_Impl {}
+impl IGeometrySource2DInterop_Impl for Outline_Impl {
+    fn GetGeometry(&self) -> Result<ID2D1Geometry> {
+        let f: ID2D1Factory = unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_MULTI_THREADED, None)? };
+        self.0.geometry(&f)
+    }
+    fn TryGetGeometryUsingFactory(&self, factory: Ref<'_, ID2D1Factory>) -> Result<ID2D1Geometry> {
+        self.0.geometry(factory.ok()?)
+    }
+}
+
+pub(super) struct Pill {
+    path: RefCell<CompositionPathGeometry>,
+    art: ShapeVisual,
+    compact: SpriteVisual,
+    fill: CompositionSpriteShape,
+    profile: Cell<Profile>,
+    viewport: Cell<Box2>,
+}
+impl Pill {
+    pub(super) fn new(
+        comp: &Compositor,
+        parent: &SpriteVisual,
+        compact: &SpriteVisual,
+        area: Box2,
+        radius: f32,
+    ) -> Result<Self> {
+        let path = comp.CreatePathGeometry()?;
+        let profile = Profile {
+            w: area.w,
+            h: area.h,
+            radius,
+            visible: area.w,
+            icon: None,
+            panel: None,
+        };
+        path.SetPath(&profile.outline().path()?)?;
+        let art = comp.CreateShapeVisual()?;
+        let fill = comp.CreateSpriteShapeWithGeometry(&path)?;
+        fill.SetFillBrush(&comp.CreateColorBrushWithColor(color(INK))?)?;
+        fill.SetStrokeBrush(&comp.CreateColorBrushWithColor(color(EDGE))?)?;
+        fill.SetStrokeThickness(0.85)?;
+        art.Shapes()?.Append(&fill)?;
+        parent.Children()?.InsertAtBottom(&art)?;
+        let pill = Self {
+            path: RefCell::new(path),
+            art,
+            compact: compact.clone(),
+            fill,
+            profile: Cell::new(profile),
+            viewport: Cell::new(Box2::default()),
+        };
+        pill.fit(false)?;
+        Ok(pill)
+    }
+    // The path uses pill-local coordinates. These opposing offsets allow
+    // negative coordinates above the dock without allocating panel-sized
+    // backing textures for each of the six idle pills.
+    fn fit(&self, keep_old: bool) -> Result<()> {
+        let p = self.profile.get();
+        let old = self.viewport.get();
+        let mut left = -5f32;
+        let mut right = p.w + 5.;
+        let mut top = -19f32;
+        if let Some(sheet) = p.panel {
+            let a = sheet.rect;
+            // Reserve a little room for elastic settling. Compact surfaces
+            // stay small and release this larger viewport immediately on close.
+            left = left.min(a.x - 12.);
+            right = right.max(a.x + a.w + 12.);
+            top = top.min(a.y - 20.);
+        }
+        if keep_old {
+            left = left.min(old.x);
+            top = top.min(old.y);
+            right = right.max(old.x + old.w);
+        }
+        let area = b(left, top, right - left, p.h + 3. - top);
+        if area != old {
+            self.art.SetOffset(xyz(left, top, 0.))?;
+            self.art.SetSize(v(area.w, area.h))?;
+            self.fill.SetOffset(v(-left, -top))?;
+            self.viewport.set(area);
+        }
+        Ok(())
+    }
+    fn update(&self, comp: &Compositor, next: Profile, duration: i64, resize: bool) -> Result<()> {
+        let old = self.profile.replace(next);
+        if old.panel != next.panel {
+            self.fit(duration > 0)?;
+        }
+        let target = next.outline().path()?;
+        if duration == 0 {
+            if old.panel.is_some() && next.panel.is_none() {
+                // An immediate dismissal can interrupt an opening on the
+                // compositor thread. Its last Path value must never land on
+                // the compact visual after the viewport has shrunk.
+                let rest = comp.CreatePathGeometry()?;
+                rest.SetPath(&target)?;
+                let clip = comp.CreateGeometricClipWithGeometry(&rest)?;
+                self.fill.SetGeometry(&rest)?;
+                self.compact.SetClip(&clip)?;
+                self.path.replace(rest);
+                return Ok(());
+            }
+            let path = self.path.borrow();
+            path.StopAnimation(h!("Path"))?;
+            return path.SetPath(&target);
+        }
+        let ease = if resize || next.panel.is_some() || old.panel.is_some() {
+            Scene::dock_curve(comp, duration)?
+        } else {
+            comp.CreateCubicBezierEasingFunction(v(0.19, 0.83), v(0.20, 1.))?
+        };
+        // An implicit first frame picks up the actual presentation value on
+        // direction changes. There is no animation clock on the UI thread.
+        let a = comp.CreatePathKeyFrameAnimation()?;
+        a.SetDuration(ms(duration))?;
+        a.InsertKeyFrameWithEasingFunction(1., &target, &ease)?;
+        self.path.borrow().StartAnimation(h!("Path"), &a)
+    }
+    pub(super) fn resize(&self, comp: &Compositor, visible: f32, duration: i64) -> Result<()> {
+        self.update(
+            comp,
+            Profile {
+                visible,
+                ..self.profile.get()
+            },
+            duration,
+            true,
+        )
+    }
+    pub(super) fn clip_content(&self, comp: &Compositor, node: &SpriteVisual) -> Result<()> {
+        node.SetClip(&comp.CreateGeometricClipWithGeometry(&*self.path.borrow())?)
+    }
+    fn label(&self, comp: &Compositor, show: bool, duration: i64) -> Result<()> {
+        let target = if show { 1. } else { 0. };
+        if duration == 0 {
+            self.compact.StopAnimation(h!("Opacity"))?;
+            return self.compact.SetOpacity(target);
+        }
+        let fade = comp.CreateScalarKeyFrameAnimation()?;
+        fade.SetDuration(ms(if show { duration } else { duration * 3 / 10 }))?;
+        let ease = if show {
+            comp.CreateCubicBezierEasingFunction(v(0.60, 0.01), v(0.65, 0.45))?
+        } else {
+            comp.CreateCubicBezierEasingFunction(v(0.30, 0.12), v(0.52, 1.))?
+        };
+        fade.InsertKeyFrameWithEasingFunction(1., target, &ease)?;
+        self.compact.StartAnimation(h!("Opacity"), &fade)
+    }
+    fn open(&self, comp: &Compositor, anchor: Box2, l: &Layer, duration: i64) -> Result<()> {
+        let a = l.bounds;
+        let rect = b(a.x - anchor.x, a.y - anchor.y, a.w, a.h);
+        let sheet = Sheet {
+            rect,
+            radius: l.radius,
+        };
+        // Use the owner's path for the content as well. Text and icons are
+        // always drawn at their final DPI and never stretched to fit a pill.
+        let clip = comp.CreateGeometricClipWithGeometry(&*self.path.borrow())?;
+        clip.SetOffset(v(-rect.x, -rect.y))?;
+        l.node.SetClip(&clip)?;
+        let p = self.profile.get();
+        if p.panel.is_none() {
+            self.label(comp, false, duration)?;
+        }
+        if p.panel != Some(sheet) {
+            self.update(
+                comp,
+                Profile {
+                    panel: Some(sheet),
+                    ..p
+                },
+                duration,
+                false,
+            )?;
+        }
+        Ok(())
+    }
+    fn close(&self, comp: &Compositor, duration: i64) -> Result<()> {
+        let p = self.profile.get();
+        if p.panel.is_some() {
+            self.label(comp, true, duration)?;
+            self.update(comp, Profile { panel: None, ..p }, duration, false)?;
+        }
+        Ok(())
+    }
+}
+impl Layer {
+    pub fn holding_panel(&self) -> bool {
+        self.skin
+            .as_ref()
+            .is_some_and(|p| p.profile.get().panel.is_some())
+    }
+    pub fn joined_to(&self, source: &Layer) -> bool {
+        self.join
+            .borrow()
+            .as_ref()
+            .zip(source.skin.as_ref())
+            .is_some_and(|(a, b)| Rc::ptr_eq(a, b))
+    }
+    pub fn base_bounds(&self) -> Box2 {
+        let mut a = self.bounds;
+        if let Some(p) = &self.skin {
+            let w = p.profile.get().visible;
+            a.x += a.w - w;
+            a.w = w;
+        }
+        a
+    }
+    pub fn trim(&self) -> Result<()> {
+        if let Some(p) = &self.skin {
+            if p.path
+                .borrow()
+                .TryGetAnimationController(h!("Path"))
+                .is_err()
+            {
+                p.fit(false)?;
+            }
+        }
+        Ok(())
+    }
+}
+impl Scene {
+    pub fn arch(&self, bar: &Layer, x: Option<Crown>, duration: i64) -> Result<()> {
+        if let Some(skin) = &bar.skin {
+            let p = skin.profile.get();
+            if x != p.icon {
+                let next = Profile { icon: x, ..p };
+                if p.panel.is_some() {
+                    skin.profile.set(next);
+                } else {
+                    skin.update(
+                        &self.comp,
+                        next,
+                        if self.motion { duration } else { 0 },
+                        false,
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+    pub fn sheet(&self, area: Box2, r: f32) -> Result<Layer> {
+        let mut layer = self.texture(area, 0., 1., None)?;
+        layer.radius = r;
+        self.add_edges(&mut layer)?;
+        Ok(layer)
+    }
+    pub fn bind(&self, l: &Layer, source: &Layer, duration: i64) -> Result<()> {
+        let Some(p) = &source.skin else {
+            return Err(Error::from(windows::Win32::Foundation::E_INVALIDARG));
+        };
+        let duration = if self.motion { duration } else { 0 };
+        p.open(&self.comp, source.bounds, l, duration)?;
+        l.join.replace(Some(p.clone()));
+        Ok(())
+    }
+    pub fn expand(&self, l: &Layer, source: &Layer, duration: i64) -> Result<()> {
+        let opening = source.skin.as_ref().and_then(|p| p.profile.get().panel);
+        let start = if let Some(s) = opening {
+            b(
+                s.rect.x + source.bounds.x,
+                s.rect.y + source.bounds.y,
+                s.rect.w,
+                s.rect.h,
+            )
+        } else {
+            source.base_bounds()
+        };
+        self.reset(l)?;
+        self.bind(l, source, duration)?;
+        if !self.motion {
+            return Ok(());
+        }
+        self.fit_page(l, start, duration, true)?;
+        if opening.is_some() {
+            return self.fade(l, 0., 1., 106);
+        }
+        let fade = self.comp.CreateScalarKeyFrameAnimation()?;
+        fade.SetDuration(ms(duration))?;
+        fade.InsertKeyFrame(0., 0.)?;
+        fade.InsertKeyFrame(0.19, 0.)?;
+        let appear = self
+            .comp
+            .CreateCubicBezierEasingFunction(v(0.20, 0.15), v(0.25, 1.))?;
+        fade.InsertKeyFrameWithEasingFunction(0.72, 1., &appear)?;
+        fade.InsertKeyFrame(1., 1.)?;
+        l.node.StartAnimation(h!("Opacity"), &fade)
+    }
+    // Artwork follows the same baseline and timing curve as the outline
+    // both ways. On reversal let Composition use its presentation value.
+    pub fn fit_page(&self, l: &Layer, start: Box2, duration: i64, opening: bool) -> Result<()> {
+        let end = l.bounds;
+        // The skin does the large change of size. Reveal almost life-sized
+        // text and icons through that moving contour, with a short follow-through.
+        let scale = (start.w / end.w).min(start.h / end.h).clamp(0.934, 1.);
+        let dx = ((start.x + start.w * 0.5) - (end.x + end.w * 0.5)).clamp(-23., 23.);
+        let dy = (start.y + start.h - end.y - end.h).clamp(-14., 14.) + (1. - scale) * 83.;
+        l.content.SetCenterPoint(xyz(end.w * 0.5, end.h, 0.))?;
+        let ease = Self::dock_curve(&self.comp, duration)?;
+        if (start.h - end.h).abs() > 32. || (start.w - end.w).abs() > 30. {
+            self.move_edges(l, start, duration, opening, &ease)?;
+        }
+        for (prop, from, to) in [
+            (h!("Scale"), xyz(scale, scale, 1.), xyz(1., 1., 1.)),
+            (h!("Offset"), xyz(dx, dy, 0.), xyz(0., 0., 0.)),
+        ] {
+            if opening && from == to {
+                continue;
+            }
+            let a = self.comp.CreateVector3KeyFrameAnimation()?;
+            a.SetDuration(ms(duration))?;
+            if opening {
+                a.InsertKeyFrame(0., from)?;
+            }
+            a.InsertKeyFrameWithEasingFunction(1., if opening { to } else { from }, &ease)?;
+            l.content.StartAnimation(prop, &a)?;
+        }
+        Ok(())
+    }
+    pub(super) fn unbind(&self, l: &Layer, animated: bool) -> Result<bool> {
+        let Some(pill) = l.join.take() else {
+            return Ok(false);
+        };
+        let duration = if animated && self.motion {
+            CLOSE_PANEL
+        } else {
+            0
+        };
+        if duration > 0 {
+            let p = pill.profile.get();
+            if let Some(sheet) = p.panel {
+                let dest = b(
+                    l.bounds.x - sheet.rect.x + p.w - p.visible,
+                    l.bounds.y - sheet.rect.y,
+                    p.visible,
+                    p.h,
+                );
+                self.fit_page(l, dest, duration, false)?;
+            }
+        }
+        pill.close(&self.comp, duration)?;
+        Ok(true)
+    }
+    pub fn raise(&self, l: &Layer) -> Result<()> {
+        let children = self.root.Children()?;
+        children.Remove(&l.node)?;
+        children.InsertAtTop(&l.node)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Layout, Mode};
+
+    fn mix(a: Vector2, b: Vector2, t: f32) -> Vector2 {
+        v(a.X + (b.X - a.X) * t, a.Y + (b.Y - a.Y) * t)
+    }
+    // Sample the actual cubic outline that Windows interpolates. Testing only
+    // the final hover size misses clipping during a reversal between slots.
+    fn sample(first: &Contour, last: &Contour, f: f32) -> Vec<Vector2> {
+        assert_eq!(first.curves.len(), last.curves.len());
+        let mut p = mix(first.start, last.start, f);
+        let mut points = vec![p];
+        for (a, b) in first.curves.iter().zip(&last.curves) {
+            let [q, r, s] = std::array::from_fn(|i| mix(a[i], b[i], f));
+            for i in 1..=10 {
+                let t = i as f32 / 10.;
+                let a = mix(p, q, t);
+                let b = mix(q, r, t);
+                let c = mix(r, s, t);
+                points.push(mix(mix(a, b, t), mix(b, c, t), t));
+            }
+            p = s;
+        }
+        points
+    }
+    fn inside(points: &[Vector2], x: f32, y: f32) -> bool {
+        let mut inside = false;
+        for w in points.windows(2) {
+            let (a, b) = (w[0], w[1]);
+            if (a.Y > y) != (b.Y > y) && x < (b.X - a.X) * (y - a.Y) / (b.Y - a.Y) + a.X {
+                inside = !inside;
+            }
+        }
+        inside
+    }
+    fn profile(l: Layout, i: Option<usize>) -> Profile {
+        let w = l.apps.w;
+        Profile {
+            w,
+            h: l.apps.h,
+            visible: w,
+            radius: 17.5,
+            icon: i.filter(|n| *n < l.cols).map(|n| Crown {
+                center: l.icon(n).x - l.apps.x + 16.,
+                roundness: 0.,
+            }),
+            panel: None,
+        }
+    }
+
+    #[test]
+    fn hovered_icons_and_badges_fit_through_fast_sweeps() {
+        for count in [0, 1, 2, 9, 14, 15, 17, 33] {
+            let l = Layout::new(1440., 807., Mode::Bar).with_pins(count);
+            let end = l.cols - 1;
+            let mut transitions = vec![(None, Some(0)), (Some(0), Some(end)), (Some(end), None)];
+            for i in 1..=end {
+                transitions.push((Some(i - 1), Some(i)));
+            }
+            for (prev, next) in transitions {
+                for roundness in [0., 0.5, 1.] {
+                    let shape = |at| {
+                        let mut p = profile(l, at);
+                        if let Some(ref mut c) = p.icon {
+                            c.roundness = roundness;
+                        }
+                        p.outline()
+                    };
+                    let start = shape(prev);
+                    let target = shape(next);
+                    for n in 0..=6 {
+                        let t = n as f32 / 6.;
+                        let shape = sample(&start, &target, t);
+                        for j in 0..l.cols {
+                            let (a, ka) = l.icon_pose(j, prev);
+                            let (b, kb) = l.icon_pose(j, next);
+                            let k = ka + (kb - ka) * t;
+                            let x = a.x + (b.x - a.x) * t + 14. - l.apps.x;
+                            let y = a.y + (b.y - a.y) * t + 28. - l.apps.y;
+                            // Includes the four corners of a completely square
+                            // 24 px icon and the extremes of a multi-window chip.
+                            let mut check = vec![(-12., 26.), (12., 26.), (-12., 2.), (12., 2.)];
+                            if j > 0 {
+                                check.extend([
+                                    (3.5, 27.),
+                                    (7.5, 27.),
+                                    (13., 21.5),
+                                    (11.4, 25.4),
+                                    (9.6, 26.6),
+                                ]);
+                            }
+                            for (dx, dy) in check {
+                                let (u, w) = (x + dx * k, y - dy * k);
+                                for (x, y) in [(u - 1., w), (u + 1., w), (u, w - 1.4), (u, w + 1.)]
+                                {
+                                    assert!(inside(&shape,x,y),
+                                    "slot {j} at {x:.1}, {y:.1} too close to edge with {count} apps / {prev:?} to {next:?}, t={t}");
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    #[test]
+    fn shape_stays_in_its_own_slot_and_tracks_the_artwork() {
+        let layout = Layout::new(1440., 807., Mode::Bar);
+        let mut p = profile(layout, Some(4));
+        let x = p.icon.unwrap().center;
+        let shoulder = p.arch(x + 14.).0;
+        assert_eq!(p.arch(x).0, -7.);
+        assert_eq!(p.arch(x + 30.).0, 0.);
+        p.icon.as_mut().unwrap().roundness = 1.;
+        assert!(p.arch(x + 14.).0 > shoulder + 1.);
+        assert_eq!(p.arch(x + 26.).0, 0.);
+        let mut icon = Picture {
+            w: 32,
+            h: 32,
+            data: vec![0; 32 * 32 * 4],
+        };
+        assert_eq!(icon.roundness(false), 1.);
+        assert_eq!(icon.roundness(true), 0.);
+        icon.data.fill(255);
+        assert_eq!(icon.roundness(false), 0.);
+    }
+    #[test]
+    fn hovering_a_lower_row_preserves_the_markers_above() {
+        for count in [17, 28, 48, 105] {
+            let l = Layout::new(1420., 807., Mode::Bar).with_pins(count);
+            for i in l.cols..l.slots {
+                let a = l.lifted(i);
+                assert!(a.y > l.icon(i - l.cols).y + 40.);
+                assert!(a.y + a.h < l.apps.y + l.apps.h);
+                assert!(a.x > l.apps.x && a.x + a.w < l.apps.x + l.apps.w);
+                assert_eq!(
+                    l.icon_pose(i - l.cols, Some(i)),
+                    l.icon_pose(i - l.cols, None)
+                );
+            }
+        }
+    }
+    #[test]
+    fn the_pill_itself_grows_and_never_leaves_a_narrow_foot() {
+        for (width, visible, h, w, height, offset) in [
+            (204., 204., 35., 388., 536., -94.),
+            (204., 90., 35., 422., 478., -93.),
+            (130., 130., 35., 422., 478., -146.),
+            (324., 324., 42., 416., 700., -46.),
+            (110., 110., 35., 396., 423., -158.),
+            (338., 338., 35., 642., 634., -268.),
+            (80., 80., 35., 272., 330., -174.),
+        ] {
+            let compact = Profile {
+                w: width,
+                h,
+                visible,
+                radius: h / 2.,
+                icon: None,
+                panel: None,
+            };
+            let origin = compact.outline();
+            let open = Profile {
+                panel: Some(Sheet {
+                    rect: b(offset, h - height, w, height),
+                    radius: 22.,
+                }),
+                ..compact
+            }
+            .outline();
+            for n in 0..=16 {
+                let t = n as f32 / 16.;
+                let outline = sample(&origin, &open, t);
+                let left = (width - visible) * (1. - t) + offset * t;
+                let right = width * (1. - t) + (offset + w) * t;
+                let x = (left + right) * 0.5;
+                let r = compact.radius * (1. - t) + 22. * t;
+                let top = (h - height) * t;
+                let low = h - r;
+                assert!(inside(&outline, x, h - 0.2));
+                for u in [left + 0.8, right - 0.8] {
+                    assert!(inside(&outline, u, low), "foot at {u} {t} {width}");
+                    assert!(inside(&outline, u, top + r), "head at {u} {t} {width}");
+                }
+                for i in 1..=49 {
+                    let y = top + (h - top) * i as f32 / 50.;
+                    assert!(inside(&outline, x, y), "gap {width}, {t}, {x}, {y}");
+                }
+                assert!(outline.iter().all(|p| p.Y <= h + 0.01));
+            }
+        }
+    }
+
+    #[test]
+    fn clock_wipe_keeps_battery_and_right_edge_still() {
+        let full = Profile {
+            w: 204.,
+            h: 35.,
+            visible: 204.,
+            radius: 17.5,
+            icon: None,
+            panel: None,
+        };
+        let short = Profile {
+            visible: 90.,
+            ..full
+        };
+        for i in 0..=10 {
+            let t = i as f32 / 10.;
+            let p = sample(&full.outline(), &short.outline(), t);
+            assert!(p.iter().all(|p| p.X >= 114. * t - 0.001 && p.X <= 204.001));
+            assert!(inside(&p, 195., 17.5));
+            assert!(inside(&p, 125., 17.5));
+        }
+    }
+    #[test]
+    fn far_icons_have_no_displacement_or_scale_change() {
+        let l = Layout::new(1440., 807., Mode::Bar);
+        for i in 0..l.slots {
+            let p = profile(l, Some(i));
+            for j in 0..l.slots {
+                if i.abs_diff(j) > 2 {
+                    assert_eq!(l.icon_pose(j, Some(i)), l.icon_pose(j, None));
+                    assert_eq!(p.arch(l.icon(j).x + 16. - l.apps.x).0, 0.);
+                }
+            }
+        }
+    }
+}

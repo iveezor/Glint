@@ -15,6 +15,8 @@ pub enum Owner {
     Start,
     Media,
     Date,
+    Board,
+    Calendar,
     Performance,
     Desktop,
     Activity,
@@ -52,13 +54,24 @@ impl Menu {
         self.add(glyph, label, a);
         self.rows.last_mut().unwrap().divider = true;
     }
+    fn close_row(&mut self, slot: usize, wins: &[usize]) {
+        match wins {
+            [] => (),
+            &[i] => self.group("\u{e711}", "Close window", Action::CloseTask(i)),
+            // The user chooses the exact instance in the live preview strip.
+            // Never broadcast WM_CLOSE to a group of unrelated documents.
+            _ => self.group("\u{e711}", "Close a window…", Action::Dock(slot)),
+        }
+    }
     fn height(&self) -> f32 {
         76. + self.rows.len() as f32 * 37.
             + self.rows.iter().filter(|r| r.divider).count() as f32 * 11.
     }
     fn build(s: &State, owner: Owner) -> Self {
+        use crate::desktop::Tool;
         use Action::*;
         match owner {
+            Owner::Calendar | Owner::Board => unreachable!("custom card"),
             Owner::Live(slot) => {
                 let Some(group) = s.group(slot) else {
                     return Menu::new("Windows", "");
@@ -70,6 +83,7 @@ impl Menu {
                 if group.wins.len() > 5 {
                     m.group("\u{e8fd}", "Show all windows", Dock(slot));
                 }
+                m.close_row(slot, &group.wins);
                 m
             }
             Owner::App(i) => {
@@ -110,18 +124,21 @@ impl Menu {
                     m.add("\u{e8a7}", "Open", Run(Target::App(i)));
                 }
                 if let Some(slot) = s.dock.iter().position(|&k| k == i) {
+                    m.add("\u{e77a}", "Unpin from dock", Pin(i));
                     if slot > 0 {
                         m.add("\u{e72b}", "Move left", Reorder(i, -1));
                     }
                     if slot + 1 < s.dock.len() {
                         m.add("\u{e72a}", "Move right", Reorder(i, 1));
                     }
-                    m.group("\u{e77a}", "Unpin from dock", Pin(i));
                 } else {
-                    m.group("\u{e718}", &s.pin_label(i), Pin(i));
+                    m.add("\u{e718}", &s.pin_label(i), Pin(i));
                 }
                 if s.prior_dock.is_some() {
                     m.add("\u{e7a7}", "Undo dock change", UndoDock);
+                }
+                if let Some((slot, g)) = group {
+                    m.close_row(slot + 1, &g.wins);
                 }
                 m
             }
@@ -147,11 +164,39 @@ impl Menu {
                     );
                     m.add("\u{e893}", "Next track", Media(1));
                 }
-                m.group("\u{e767}", "Sound settings", Open("ms-settings:sound"));
+                m.group(
+                    "\u{ea8f}",
+                    "Notification Center",
+                    Desktop(Tool::Notifications),
+                );
+                use crate::notifications::Access;
+                match (s.alerts, s.access) {
+                    (true, Access::Ask) => m.add("\u{e8fa}", "Allow notifications", ToggleNotices),
+                    (true, Access::Blocked) => m.add(
+                        "\u{e713}",
+                        "Notification access",
+                        Open("ms-settings:privacy-notifications"),
+                    ),
+                    _ => (),
+                }
+                if s.access != Access::Ask || !s.alerts {
+                    m.add(
+                        if s.alerts { "\u{e7ed}" } else { "\u{ea8f}" },
+                        if s.alerts {
+                            "Pause dock notifications"
+                        } else {
+                            "Show dock notifications"
+                        },
+                        ToggleNotices,
+                    );
+                }
+                m.add("\u{e767}", "Sound settings", Open("ms-settings:sound"));
                 m
             }
             Owner::Date => {
                 let mut m = Menu::new(&s.date(), "Time & power");
+                m.add("\u{e787}", "Calendar", Desktop(Tool::Month));
+                m.add("\u{ea8f}", "Notifications", Desktop(Tool::Notifications));
                 m.add("\u{e787}", "Open Today", Show(Mode::Day));
                 m.add(
                     "\u{e823}",
@@ -161,12 +206,15 @@ impl Menu {
                 m.add(
                     "\u{e945}",
                     "Power and battery",
-                    Open("ms-settings:powersleep"),
+                    Control(Command::Page(ScreenPage::Power)),
                 );
                 m
             }
             Owner::Desktop => {
                 let mut m = Menu::new("Desktop", "Windows");
+                m.add("\u{e7c4}", "Task view", Desktop(Tool::TaskView));
+                m.add("\u{e80f}", "Desktop tools", Desktop(Tool::Board));
+                m.add("\u{e8b7}", "File Explorer", Desktop(Tool::Explorer));
                 m.add("\u{e770}", "Show desktop", Desk);
                 m.add(
                     "\u{e790}",
@@ -189,12 +237,16 @@ impl Menu {
                 ] {
                     m.add(icon, page.title(), Control(Command::Page(page)));
                 }
-                m.group("\u{e713}", "Windows settings", Open("ms-settings:"));
+                m.group("\u{e70e}", "Tray icons", Desktop(Tool::Tray));
+                m.add("\u{e80f}", "Desktop tools", Desktop(Tool::Board));
+                m.add("\u{e713}", "Windows settings", Open("ms-settings:"));
                 m
             }
             Owner::Start | Owner::Performance | Owner::Activity => {
                 let mut m = Menu::new("Glint", "Desktop controls");
                 m.add("\u{e71d}", "Open launcher", Show(Mode::Home));
+                m.add("\u{e8b7}", "File Explorer", Desktop(Tool::Explorer));
+                m.add("\u{e80f}", "Desktop tools", Desktop(Tool::Board));
                 m.add(
                     "\u{e9e9}",
                     "Quick settings",
@@ -274,6 +326,9 @@ pub struct Flyout {
     pub owner: Owner,
     pub layer: Layer,
     pub origin: Box2,
+    pub bay: Option<Bay>,
+    pub dock: Option<Layout>,
+    pub duration: i64,
     pub hits: ui::Hits,
     menu: Option<Menu>,
     highlight: Option<Layer>,
@@ -306,26 +361,70 @@ impl Flyout {
         origin: Box2,
         owner: Owner,
         width: f32,
-        source: Option<&Layer>,
+        layout: Layout,
+        source: Option<(Bay, &Layer)>,
     ) -> Result<Self> {
-        let menu =
-            (!matches!(owner, Owner::Activity | Owner::Controls)).then(|| Menu::build(s, owner));
+        let menu = (!matches!(
+            owner,
+            Owner::Activity | Owner::Controls | Owner::Calendar | Owner::Board
+        ))
+        .then(|| Menu::build(s, owner));
         let (w, h) = if let Some(m) = &menu {
             (272., m.height())
+        } else if owner == Owner::Board {
+            (crate::desktop::WIDTH, crate::desktop::HEIGHT)
+        } else if owner == Owner::Calendar {
+            (crate::calendar::WIDTH, crate::calendar::HEIGHT)
         } else if owner == Owner::Controls {
             (panel::WIDTH, panel::HEIGHT)
         } else {
             (396., 423.)
         };
+        let source =
+            source.filter(|_| !matches!(owner, Owner::App(_) | Owner::Live(_) | Owner::Start));
+        let bay = source.map(|(side, _)| side);
+        let mut dock = None;
         let mut bounds = above(origin, w, h, width);
-        if owner == Owner::Activity && origin.w > 300. {
-            // The dashboard card unfolds down from its own top edge.
+        if let Some((side, parent)) = source {
+            if layout.mode == Mode::Bar {
+                let (next, page) = layout.expand(side, w, h);
+                dock = Some(next);
+                bounds = page;
+            } else {
+                // Over an open launcher keep the rest of the dock in place.
+                let pill = parent.base_bounds();
+                bounds = above(pill, w, h, width);
+                bounds.y = pill.y + pill.h - h;
+            }
+        } else if owner == Owner::Activity && origin.w > 300. {
             bounds.y = origin.y.min(807. - h);
         }
-        let layer = scene.layer(bounds, if menu.is_some() { 20. } else { 23. })?;
+        let source = source.map(|(_, p)| p);
+        let switching = source.is_some_and(Layer::holding_panel);
+        let r = if menu.is_some() { 19. } else { 22. };
+        let layer = if let Some(p) = source {
+            // Keep the originating pill and its controls over any existing
+            // panel, including when opening power while Today is showing.
+            if !switching {
+                scene.raise(p)?;
+            }
+            scene.sheet(bounds, r)?
+        } else {
+            scene.layer(bounds, r)?
+        };
+        let duration = if switching {
+            SWITCH_PAGE
+        } else if menu.is_some() && source.is_none() {
+            156
+        } else {
+            OPEN_PANEL
+        };
         let mut f = Self {
+            duration,
             owner,
             origin,
+            bay,
+            dock,
             menu,
             hits: vec![],
             layer,
@@ -339,24 +438,18 @@ impl Flyout {
         if f.menu.is_some() {
             let light = scene.texture(b(9., 67., w - 18., 36.), 0., 1., Some(&f.layer))?;
             scene.paint(&light, |c| {
-                c.gradient(
-                    b(0., 0., c.w, c.h),
-                    10.,
-                    &[(0., 0x20ffffff), (1., 0x14ffffff)],
-                );
-                c.border(b(0.5, 0.5, c.w - 1., c.h - 1.), 10., 0x14ffffff, 0.8);
+                c.fill(b(0., 0., c.w, c.h), 10., HOVER);
             })?;
             light.node.SetOpacity(0.)?;
             f.highlight = Some(light);
         } else {
             f.buttons = Some(Rollover::new(scene, &f.layer)?);
         }
-        scene.reveal(
-            &f.layer,
-            origin,
-            if f.menu.is_some() { 174 } else { 214 },
-            source,
-        )?;
+        if let Some(p) = source {
+            scene.expand(&f.layer, p, duration)?;
+        } else {
+            scene.reveal(&f.layer, origin, duration)?;
+        }
         Ok(f)
     }
     pub fn draw(&mut self, scene: &Scene, s: &State) -> Result<()> {
@@ -367,12 +460,8 @@ impl Flyout {
             let page = s.quick.page;
             let index = s.quick.index;
             let main = page == ScreenPage::Main;
-            if self
-                .face
-                .as_ref()
-                .is_none_or(|face| (face.page == ScreenPage::Main) != main)
-            {
-                scene.paint(&self.layer, |c| blue_glass(c, 23., main))?;
+            if self.face.is_none() {
+                scene.paint(&self.layer, |_| {})?;
             }
             if self.face.is_none() {
                 let art = scene.texture(
@@ -408,8 +497,6 @@ impl Flyout {
         hits.clear();
         scene.paint(&self.layer, |c| {
             if let Some(menu) = &self.menu {
-                c.glass(20.);
-                c.fill(b(0., 0., c.w, c.h), 20., 0x13121a25);
                 if let Owner::Live(slot) = owner {
                     if let Some(group) = s.group(slot) {
                         ui::icon(c, group.item(s), b(19., 15., 34., 34.));
@@ -442,7 +529,7 @@ impl Flyout {
                         row.glyph,
                         b(15., y, 34., 36.),
                         15,
-                        if row.action == Action::Exit {
+                        if matches!(row.action, Action::Exit | Action::CloseTask(_)) {
                             0xffffb7ab
                         } else {
                             DIM
@@ -451,6 +538,10 @@ impl Flyout {
                     c.bold(&row.caption, b(53., y, c.w - 70., 36.), 14, WHITE);
                     y += 37.;
                 }
+            } else if owner == Owner::Board {
+                crate::desktop::draw(c, s, hits);
+            } else if owner == Owner::Calendar {
+                crate::calendar::draw(c, s, hits);
             } else {
                 ui::system(c, s, hits);
             }
@@ -473,6 +564,7 @@ impl Flyout {
         self.selected
     }
     pub fn navigate(&mut self, scene: &Scene, next: Option<usize>) -> Result<()> {
+        let next = next.filter(|&i| i < self.hits.len());
         if self.selected == next {
             return Ok(());
         }
@@ -501,7 +593,7 @@ impl Flyout {
         Ok(())
     }
     pub fn step(&self, delta: i32) -> usize {
-        let n = self.hits.len() as i32;
+        let n = self.hits.len().max(1) as i32;
         let old = self
             .selected
             .map(|i| i as i32)
@@ -524,6 +616,48 @@ mod tests {
                 assert!(p.x >= 12. && p.x + p.w <= w - 12. && p.y > 12.);
             }
         }
+    }
+    #[test]
+    fn close_action_is_last_and_uses_the_selected_instance() {
+        let mut s = State::new(true, true);
+        s.prior_dock = Some(s.dock.clone());
+        let w = crate::shell::Window {
+            hwnd: Default::default(),
+            pid: 123,
+            name: "Project".into(),
+            path: "".into(),
+            exe: "demo".into(),
+        };
+        s.wins = vec![w.clone(), w];
+        s.groups[2].wins = vec![1];
+        for owner in [Owner::App(2), Owner::Live(3)] {
+            let m = Menu::build(&s, owner);
+            let close = m.rows.last().unwrap();
+            assert!(close.divider && close.action == Action::CloseTask(1));
+            if owner == Owner::App(2) {
+                assert_eq!(m.rows[2].action, Action::Pin(2));
+                assert!(
+                    m.rows
+                        .iter()
+                        .position(|r| r.action == Action::UndoDock)
+                        .unwrap()
+                        < m.rows.len() - 1
+                );
+            }
+        }
+        s.groups[2].wins.push(0);
+        let chosen = Menu::build(&s, Owner::App(2));
+        assert_eq!(chosen.rows.last().unwrap().action, Action::Dock(3));
+        assert!(!chosen
+            .rows
+            .iter()
+            .any(|r| matches!(r.action, Action::CloseTask(_))));
+        s.groups[2].wins.clear();
+        let none = Menu::build(&s, Owner::App(2));
+        assert!(!none
+            .rows
+            .iter()
+            .any(|r| matches!(r.action, Action::CloseTask(_))));
     }
     #[test]
     fn building_menu_leaves_order_intact() {

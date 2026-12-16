@@ -1,6 +1,133 @@
-# Glint 0.7.1 design and performance
+# Glint 0.11.1 design and performance
 
-## How the glass moves
+## What changes on screen
+
+Press Win or choose the Windows logo. The media pill itself widens and grows from its baseline. Today, Calendar, Quick Settings, Desktop tools and System activity use the same motion on their respective controls. The app previews have an independent sliding frame. Windows File Explorer handles folders and the launcher’s Explorer button.
+
+One Composition path supplies the fill, the stroke and the clip for each expanded page. On a reversal the compositor can pick up the outline at its displayed position. Artwork starts close to its native size. A shared 76 × 76 texture softens the moving top and sides as the page opens or folds away. The texture disappears before the page settles. The compact title and the full page have separate opacity curves. The main opening lasts 274 ms, a side panel 236 ms, a page change 150 ms and a close 194 ms. Reduce motion bypasses these transitions.
+
+The dock now lifts the selected icon to 118% of its size. Its contour rises about 6.5–7 logical pixels. The previous contour rose 15.5 pixels. Glint samples the upper corners of the actual icon when it prepares the dock and leaves extra space for count badges. Only nearby icons shift. A preview follows the current app, can retarget mid-slide, and uses the number of visible windows to choose its width. Window identity is checked across the press and release before acting on a preview.
+
+A click-through window behind Glint covers the lowest 158 logical pixels. It uses a Windows compositor backdrop, Gaussian blur, a gradient mask and a light-to-dark tint. If the host blur cannot be created, the gradient still shades the area. Glint hides this surface after the dock slides away. The installed dock does not capture the desktop or store background images to make the effect.
+
+Today keeps its entry field on its own DirectWrite surface. Clicking, dragging, keyboard selection and the caret use the same text layout. The To do tile focuses that field. The field has its own hit target and the bottom margin has no action.
+
+An immediate close gives the compact pill a fresh path for both the fill and clip. This keeps an interrupted opening from drawing into the smaller surface after dismissal.
+
+## Notifications and permissions
+
+The title and notification share the outer clip and animate independently. The incoming notice settles in 285 ms. Dismissing it brings the current title back over 340 ms. Only one outgoing notice is retained during a handoff. Reduce motion switches the labels immediately.
+
+The center pill temporarily shows the source and title of a new Windows toast. Today shows the available detail. A click on the message opens Notification Center. The × clears only Glint’s copy. Right-click the center pill to pause or resume. Windows keeps control of native banners, permission and notification history.
+
+A worker checks [Windows notification listener](https://learn.microsoft.com/en-us/windows/apps/develop/notifications/app-notifications/notification-listener) access. The first snapshot establishes a baseline on launch or resume. In the absence of permission no alert text is read. The listener tracks IDs and creation times, ignores stale arrivals, and keeps the banner and one pending alert in memory. Shell availability and the Windows [notification mode](https://learn.microsoft.com/en-us/uwp/api/windows.ui.notifications.toastnotificationmode) are checked before presenting a message. Each alert has its own withdrawal identity.
+
+Where Windows rejects the foreground change callback for an unpackaged application, Glint subscribes to future Windows push notification delivery signals. The callback ignores event payloads and asks the permitted listener for changes. A recovery check catches missed events. Pausing or hiding Glint suspends the listener. Alerts do not activate the window. Glint leaves an active menu, window preview or text field in place. The latest waiting alert expires after 12 seconds.
+
+## Measurements on Windows 11
+
+A release-mode test copy used a 2880 × 1800 display at 200% scale. The test observed a single column of Glint’s own rendered window through Windows Graphics Capture. The starting time was the call to the dock action, after keyboard input routing. The last three columns below are medians over six normal-speed trials per row. First change is the first detectable growth of the outline. Near full is 96% of its travel. Last change is the last movement of the rounded upper edge at pixel resolution. The final easing and opacity can continue afterward.
+
+| Surface | Initial state | First change | Near full | Last change |
+| --- | --- | ---: | ---: | ---: |
+| Home | Dock visible | 31.8 ms | 178.9 ms | 215.6 ms |
+| Home | Dock hidden | 36.7 ms | 183.2 ms | 223.6 ms |
+| Today | Dock visible | 33.9 ms | 182.4 ms | 214.9 ms |
+
+The 12 Home trials together had a median first change of 34.3 ms and a median of 179.8 ms to near full. [Per-trial data](Launcher-measurements.csv) includes historical measurements made with earlier capture methods. The new rows leave the coalescing count blank because this run did not measure it. These observations include capture latency. They do not measure physical key-to-display latency or establish a system-wide frame rate.
+
+The first preview was submitted in 51.0 ms including the intentional 46 ms hover dwell. Across 120 warm preview switches, median software submission was 1.95 ms and the 95th percentile was 3.18 ms. A one-to-three window resize went through 17 measured positions. The study used native test windows owned by the test application and DWM thumbnails. The companion video uses staged data, a test wallpaper, a pointer overlay and slowed animation capture retimed to 60 frames per second. It illustrates appearance and movement only.
+
+## Verification
+
+- All 66 Rust tests passed, including the read-only laptop test. Formatting, release build and Clippy with warnings denied passed.
+- The native harness completed 84 rapid reversals, 54 launcher changes and 30 side-panel changes. It checked a window closing during a preview, the correct remaining close target, a short last page, reduced motion and timer cleanup.
+- A silent tagged Glint test notification reached the center pill with an icon and both text lines. Only that tag was removed. Its withdrawal reached Glint. Separate tests covered a second alert arriving while Today was open, a pending alert withdrawn over an app menu, the pause switch, and closing the message without closing Today.
+- Pointer tests covered the entry cursor area, typing and submitting, a drag ending over another tile, the empty bottom margin, Unpin placement, and the last Close action for single and grouped windows.
+- The backdrop was directly behind the dock in the window stack. The check verified the pass-through styles and both brush layers. A separate high-contrast test pattern verified the blur gradient with the same compositor effect.
+- All eight Quick Settings pages retained the selected pill and stayed inside their hit bounds in the sample desktop. A simulated microphone toggle and volume drag changed sample data only.
+
+## Installed build
+
+The installed 0.11.0 dock and its taskbar recovery helper were measured together with Windows process counters over one 60-second interval. The dock started and ended the check hidden. They accumulated 312.5 ms of CPU time, about 0.033% of available CPU capacity on this laptop. At the end the dock used 30.12 MiB of private memory and the helper used 1.63 MiB. Their working sets were 91.38 and 10.18 MiB respectively and may include shared pages. Compositor and other system processes are outside this measurement. These values vary with the number of apps, received messages and what the dock is drawing.
+
+A silent, tagged Windows alert woke the installed dock and its background without activating Glint. On withdrawal both returned to the hidden state. At 192 DPI the backdrop was 2880 × 316 physical pixels and shared the screen’s bottom edge with the dock. Windows listed the Glint launcher once. The installed executable, portable executable and tested release binary had identical SHA-256 hashes.
+
+## Previous releases
+
+These sections describe older builds. Use the opening sections for current behavior and measurements.
+
+### Glint 0.9.0
+
+#### One shape for the dock and the open panel
+
+Click the Windows logo and the strip of apps opens into Home. The clock and battery share an outline for Calendar and Power. The chevron and system icons share one for Desktop tools and Quick Settings. The media pill opens Today with its timers, and the activity pill opens System Activity. The clock retracts from the left while the battery stays still. Nested controls and app context menus have their own small panels.
+
+Each dock surface keeps a single vector outline. Windows Composition interpolates the edges and uses that same outline to clip the page artwork. Labels and icons keep their native scale as the view opens. Switching between pages on one surface crossfades the contents in about 106 ms. The direction can change during the animation. Choosing **Reduce motion** switches between the final positions immediately.
+
+The finish is solid graphite with a fine edge. The old blur, reflective cursor overlay and droplet renderer have been removed. When the pointer enters the app strip, its top edge rises around the enlarged icon, including the window count. The two nearest neighbors ease aside. The running indicators and click locations stay put. Lower rows use a smaller lift to leave the previous row’s indicators visible.
+
+#### Window previews in 0.9.0
+
+The previous build used a 265 ms hover timer and a second 309 ms timer before requesting live thumbnails when motion was enabled. This version waits 70 ms on first entry. That short pause avoids a flash when someone only crosses the dock. It requests the thumbnail in the same update that draws the preview frame. No panel expansion runs over a window preview.
+
+After the first preview, changing apps queues a replacement immediately. Moves within eight milliseconds of a new preview share an update. Glint samples the latest slot when it handles the request, reuses a matching drawing surface, and keeps window enumeration out of the hover path. A small invisible strip connects each preview to the dock for pointer travel. Switching to Home, leaving the dock or opening a menu cancels a pending preview.
+
+#### Checks on Windows 11 for 0.9.0
+
+The test machine had one 2880 × 1800 panel at 200% scale. The measurements below are observations from this machine.
+
+| Check | Result |
+| --- | --- |
+| First live preview | 75.4–90.6 ms over six entries |
+| Switch to a group with live windows | 3.6 ms mean over 78 changes, with a 26.0 ms maximum |
+| Switch including name-only tooltips | 3.4 ms mean across 84 changes |
+| Idle with the dock visible | 29.8 MiB average private memory and 0.41% of one logical CPU over 45.7 s |
+| Rust release | 57 tests passed, including the read-only laptop check. Formatting and Clippy with warnings denied passed. |
+| Isolated Windows UI | 342 interaction checks, 347 preview checks, 372 checks for switching pages and 813 assertions over 80 interrupted and 15 reduced-motion cycles |
+| Installed dock | Home, Calendar, Power, Quick Settings, Desktop tools, System Activity and Today all opened and closed. Each had a continuous hit region from its source. All seven app targets responded on hover. The Windows taskbar remained hidden. |
+
+Preview measurements cover two runs of a release-mode test copy with sample window groups and native Windows thumbnail registration. Timing starts when Glint schedules the hover and ends after it submits the preview artwork. Display scanout, the source application’s own refresh and input delivery before the handler are outside that interval. A live window that Windows cannot preview gets a text fallback. The idle counters cover the dock and its taskbar recovery helper. The separate Files process is excluded.
+
+The tests sampled the outline at intermediate positions with square artwork, rounded count badges, neighboring icons, end slots, long sweeps and wrapped rows. They also covered dismissal, hovering across a seven-window group, opening a panel during an interrupted close, Home and search reversals, and five simulated display layouts. The visual study used a sample desktop, a pointer overlay and threefold animation durations. It was captured at about 25 frames per second and encoded at 30 for slow playback. It is not a frame-rate benchmark.
+
+## What Glint handles
+
+Glint draws the dock, launcher, calendar, Today, Desktop tools, previews and settings cards. Clock and countdown updates are independent. The calendar follows the local day across midnight unless another date is selected.
+
+The chevron beside Wi-Fi covers commonly used [Windows taskbar destinations](https://support.microsoft.com/en-us/windows/experience/personalization/customize-the-taskbar-in-windows). Glint calls [Windows shortcuts](https://support.microsoft.com/en-us/accessibility/windows/keyboard-shortcuts-in-windows) for Task view, Notifications, Widgets, clipboard history, Cast, Search, snipping and keyboard selection. The power action opens the [Windows power dialog](https://learn.microsoft.com/en-us/windows/win32/shell/shell-shutdownwindows). Device credentials, permissions and confirmation screens stay with Windows.
+
+Choosing **Tray icons** temporarily gives Explorer the bottom edge so each application can display its genuine menu. Glint leaves the taskbar preference unchanged and checks whether the tray remains in use. Reopening the launcher ends the visit immediately. A timeout returns the dock after about 45 seconds even if focus stays in the tray.
+
+This installation keeps the Windows desktop shell and file associations intact. Windows Home lacks [Microsoft Shell Launcher](https://learn.microsoft.com/en-us/windows/configuration/shell-launcher/), the managed shell replacement feature for specific editions. Glint can cover more everyday screens using Windows’ public interfaces. Win + E, Explorer’s virtual locations, native app menus, system search and recovery controls remain available. No application was removed as a performance adjustment.
+
+Glint currently has a single dock. It can follow the pointer or stay on a chosen display. App groups show window counts. Per-app Jump Lists, unread-message badges and simultaneous docks on several displays are still missing. Windows provides notification history and manages virtual desktops. The Glint calendar is local and does not sync events. For system-wide file searches use Windows Search from Desktop tools.
+
+## Earlier motion in 0.8.1
+
+The previous release used a reflective surface and a droplet at the pointer contact. The measurements and implementation notes below are historical. The current build uses the outline described above.
+
+## Verification of 0.8.1 on Windows 11
+
+- The 64-bit GNU release passed 60 Rust tests including the read-only laptop check. Formatting, Clippy with warnings denied, and embedded icon, manifest and version checks also passed. The motion preview uses captured 0.8.0 demo frames with a pointer overlay and slow-motion close-ups. The same animation code is present in 0.8.1. The video’s 60 fps describes its encoding.
+- The demo passed 346 interface checks and moved through five simulated display layouts. The checks covered press coordinates near both caps, touchpad drift, panel switches, a retracted clock, keyboard input, extra tasks, sliders, auto-hide and hit testing. One physical display was available at 2880 × 1800 and 200% scale. Another run passed 813 assertions over 80 interrupted animations and 15 reduced-motion cycles.
+- The installed dock opened the launcher, Today, Calendar, Desktop tools and Quick Settings. A tray visit temporarily tucked the dock away. Opening the launcher restored it.
+- Temporary folders covered 12 tabs, narrow windows, long filenames, file changes, Unicode rename, invalid names, missing directories and right-click dismissal. Five bursts of 170 history inputs each ended in the expected folder. A separate model test sorted and filtered 24,000 simulated entries.
+
+## Resource use in 0.8.1
+
+These readings come from Windows process counters. Private memory includes the dock and its taskbar recovery helper. The first three rows cover comparable lengths of time.
+
+| Session | Time | Average private memory | CPU time, both processes |
+| --- | ---: | ---: | ---: |
+| 0.7.1 before the update | 24.36 s | 36.87 MiB | 46.875 ms |
+| 0.8.1 just after startup and interaction checks | 24.38 s | 49.57 MiB | 15.625 ms |
+| 0.8.1 after settling | 24.36 s | 44.52 MiB | No measurable increment |
+| 0.8.1 longer idle check | 91.40 s | 44.56 MiB | 109.375 ms |
+
+The longer run averaged about 0.12% of one logical processor. The settled 24-second sample used 7.65 MiB more private memory than the 0.7.1 sample. The working sets of the dock and helper averaged 102.09 and 10.06 MiB respectively. Working set includes shared pages and overlaps private memory. These figures should be read separately. Small CPU increments are quantized on this machine, so a short window can register zero even when the app has done some work.
+
+## Motion in 0.7.1
 
 The upper edge of the source pill stretches into the droplet. The two shapes share five poses at the neck. At full extension on the media pill, the glass rises 22.5 device-independent pixels. Smaller buttons use a shorter pull. The outline tapers toward the nearer end of the app strip when the launcher opens from the first icon.
 
@@ -28,7 +155,6 @@ The timings describe the motion curves. Actual presentation depends on the displ
 - During 30.47 seconds at idle, the app averaged 33.92 MiB of private memory and 106.95 MiB of working set. The helper averaged 1.68 and 10.00 MiB respectively. Together they used 31.25 ms of CPU time, roughly 0.10% of one logical processor. Private memory and working set overlap. These figures measure a short period on this machine and cannot establish an improvement in Windows-wide performance.
 
 ## Earlier releases
-
 
 ## From pill to card in 0.7
 
@@ -114,7 +240,6 @@ These counts describe the visible warp in a controlled menu sweep. They do not m
 - The context menu restored and hid the taskbar. Ctrl + Alt + G, normal quit and restart restored and hid it as expected. The test verified both Windows keys and a Windows shortcut.
 - All 21 Rust tests passed. Formatting and Clippy with warnings denied passed. The previous launcher timings and older resource measurements below refer to the versions named in their headings.
 
-
 ## Changes in 0.3
 
 - Glint checks pointer position every 48 ms while auto-hide is enabled. Pausing in the last 12 logical pixels of the work area under the dock triggers a reveal after two consecutive samples. The direction reverses smoothly if the pointer returns mid-transition. Dragging suspends the trigger. The gap below a raised dock is part of its active area.
@@ -122,7 +247,6 @@ These counts describe the visible warp in a controlled menu sweep. They do not m
 - While tucked away, Glint skips regular processor and clock drawing and periodic window enumeration. The system counters still sample in the background, so the next view has recent data.
 - The glass effect uses two small shared textures, one for a blue-violet reflection and one for curved glints along the edges. A radial gradient lights the rim. The reflection tightens on entry over 260 ms. The Windows compositor follows the pointer with an 82 ms easing curve. It reuses the textures and animation as the pointer moves. Labels stay at their original resolution. Reduced motion removes the easing and scaling.
 - The launcher measurements and recorded walkthrough below refer to 0.2. They have been retained for comparison.
-
 
 ### Installed 0.3 checks
 

@@ -30,7 +30,6 @@ const BATTERY: &str = "\u{e83f}";
 const GEAR: &str = "\u{e713}";
 const MUTE: &str = "\u{e74f}";
 const WINDOW_WIFI: &str = "ms-availablenetworks:";
-const NOTIFY: &str = "ms-settings:notifications";
 const NIGHT: &str = "ms-settings:nightlight";
 const PAIR: &str = "ms-settings:bluetooth";
 fn go(page: Page) -> Action {
@@ -65,59 +64,42 @@ pub fn sound_icon(q: &Controls) -> &'static str {
         .map_or(SPEAKER, |l| speaker(l.level, l.muted))
 }
 pub fn tray(c: &Canvas, q: &Controls) {
-    c.glass(17.5);
+    c.sym("\u{e70e}", b(5., 0., 26., 35.), 13, DIM);
     let radio = |v| if v == Switch::On { WHITE } else { FAINT };
-    c.sym(wifi(q), b(6., 0., 26., 35.), 16, radio(q.wireless.wifi));
-    c.sym(BT, b(36., 0., 26., 35.), 16, radio(q.wireless.bluetooth));
+    c.sym(wifi(q), b(38., 0., 26., 35.), 16, radio(q.wireless.wifi));
+    c.sym(BT, b(68., 0., 26., 35.), 16, radio(q.wireless.bluetooth));
     c.sym(
         sound_icon(q),
-        b(66., 0., 26., 35.),
+        b(98., 0., 26., 35.),
         16,
         q.sound
             .output
             .as_ref()
             .map_or(FAINT, |l| if l.muted { GOLD } else { WHITE }),
     );
-    for x in [34., 64.] {
+    for x in [32., 66., 96.] {
         c.line(x, 11., x, 24., 0x2effffff, 0.8);
     }
 }
-const SOFT: u32 = 0xffd3e3f4;
-const RULE: u32 = 0x37cfecff;
-fn orb(c: &Canvas, a: Box2, g: &str, color: u32, lit: bool) {
+const SOFT: u32 = 0xffc7ced9;
+const RULE: u32 = 0x23d3d9e5;
+fn symbol_disc(c: &Canvas, a: Box2, g: &str, color: u32, lit: bool) {
     let r = a.w * 0.5;
-    let rgb = color & 0xffffff;
-    let (top, mid, base) = if lit && color == CYAN {
-        (0xff69d9ff, 0xff1696ff, 0xff076ffc)
-    } else if lit && color == LILAC {
-        (0xff96afff, 0xff5978ff, 0xff424cef)
+    let fill = if lit {
+        color
     } else {
-        (0x61000000 | rgb, 0x31000000 | rgb, 0x43000000 | rgb)
+        (color & 0x00ff_ffff) | 0x1b00_0000
     };
-    c.reflection(
-        inset(a, -10.),
-        r + 10.,
-        (a.x + r, a.y + r + 4.),
-        (r + 10., r + 10.),
-        0xa1001129,
-    );
-    c.gradient(a, r, &[(0., top), (0.51, mid), (1., base)]);
-    c.border(
-        inset(a, 0.5),
-        r - 0.5,
-        if lit { 0x40f1faff } else { RULE },
-        0.85,
-    );
-    c.reflection(a, r, (a.x + r - 4., a.y + 0.5), (r, 6.), 0x87f6fbff);
+    c.fill(a, r, fill);
     c.sym(
         g,
         a,
         if a.w >= 40. { 21 } else { 17 },
-        if lit || color != DIM { WHITE } else { SOFT },
+        if lit { 0xff102036 } else { color },
     );
 }
 fn dot(c: &Canvas, g: &str, x: f32, y: f32, size: f32, color: u32) {
-    orb(c, b(x, y, size, size), g, color, false);
+    symbol_disc(c, b(x, y, size, size), g, color, false);
 }
 fn muted(q: &Controls, channel: Channel) -> bool {
     q.sound.line(channel).is_some_and(|l| l.muted)
@@ -283,50 +265,18 @@ impl Meter {
         );
         let (start, end, cy) = self.rail();
         let cx = start + (end - start) * n.min(100) as f32 / 100.;
-        let (high, mid, low) = if mute {
-            (0xffbbbfcc, 0xff9da4b7, 0xff8d98a7)
-        } else {
-            match ch {
-                Channel::Brightness => (0xffffebcc, 0xffffc285, 0xffffac75),
-                Channel::Mic => (0xffa3fff5, 0xff42e5cc, 0xff29c5bf),
-                _ => (0xffbcf1ff, 0xff65c4ff, 0xff409eff),
-            }
-        };
-        let depth = if large { 12. } else { 7. };
+        let color = if mute { 0xffa8b1c0 } else { accent(ch) };
+        let depth = if large { 7. } else { 5. };
         let r = depth * 0.5;
         let rail = b(start - r, cy - r, end - start + depth, depth);
-        c.gradient(
-            rail,
-            r,
-            &[(0., 0x4e071322), (0.19, 0x48aacfff), (1., 0x56bedcf2)],
-        );
-        c.border(inset(rail, 0.45), r - 0.45, 0x54e0f3ff, 0.9);
+        c.fill(rail, r, 0xff484e59);
         if n > 0 {
-            let filled = b(rail.x, rail.y, cx - start + depth, depth);
-            c.fill(inset(filled, -2.), r + 2., (mid & 0xffffff) | 0x1d000000);
-            c.gradient(filled, r, &[(0., high), (0.37, mid), (1., low)]);
-            c.border(inset(filled, 0.4), r - 0.4, 0x68ffffff, 0.8);
+            c.fill(b(rail.x, rail.y, cx - start + depth, depth), r, color);
         }
-        let thumb = if large { 10. } else { 8.5 };
+        let thumb = if large { 9. } else { 7.5 };
         let a = b(cx - thumb, cy - thumb, 2. * thumb, 2. * thumb);
-        c.reflection(
-            inset(a, -5.),
-            thumb + 5.,
-            (cx, cy + 2.),
-            (thumb + 5., thumb + 5.),
-            0xe5000a24,
-        );
-        c.gradient(
-            a,
-            thumb,
-            &[(0., 0xffffffff), (0.54, 0xfff0f7ff), (1., 0xffc9dafa)],
-        );
-        c.border(
-            inset(a, 0.72),
-            thumb - 0.72,
-            if large { 0xd5ffffff } else { mid },
-            if large { 0.9 } else { 1.45 },
-        );
+        c.fill(inset(a, -1.35), thumb + 1.35, 0xff21252d);
+        c.fill(a, thumb, WHITE);
     }
 }
 
@@ -344,7 +294,7 @@ impl Painter<'_, '_> {
     }
     fn meter(&mut self, ch: Channel, y: f32, h: f32, next: Option<Page>) {
         let area = b(16., y, W, h);
-        tile_glass(self.c, area, if next.is_some() { 20. } else { 16. });
+        tile_surface(self.c, area, if next.is_some() { 20. } else { 16. });
         let m = Meter {
             area,
             channel: ch,
@@ -383,7 +333,7 @@ impl Painter<'_, '_> {
     fn rows(&mut self, y: f32, links: &[(&str, &str, &str, Action)]) {
         let c = self.c;
         let h = if links.len() == 1 { 55. } else { 59. };
-        tile_glass(c, b(16., y, W, h * links.len() as f32), 16.);
+        tile_surface(c, b(16., y, W, h * links.len() as f32), 16.);
         for (i, &(g, title, sub, action)) in links.iter().enumerate() {
             let top = y + i as f32 * h;
             if i > 0 {
@@ -417,7 +367,7 @@ impl Painter<'_, '_> {
         let w = (W + 9.) / n - 9.;
         for (i, &(g, title, action)) in items.iter().enumerate() {
             let r = b(16. + i as f32 * (w + 9.), y, w, 72.);
-            tile_glass(self.c, r, 15.);
+            tile_surface(self.c, r, 15.);
             self.c.sym(g, b(r.x, r.y + 8., w, 30.), 22, WHITE);
             self.c
                 .mid(title, b(r.x + 3., r.y + 38., w - 6., 25.), 14, WHITE);
@@ -466,20 +416,13 @@ impl Painter<'_, '_> {
         } else {
             state.text().into()
         };
-        tile_glass(c, r, 17.);
+        tile_surface(c, r, 17.);
         if active {
-            let tint = if wifi_kind { 0x1685fa } else { 0x7169fc };
-            c.reflection(
-                r,
-                17.,
-                (r.x + 37., r.y + 20.),
-                (r.w * 0.9, r.h * 1.7),
-                tint | if compact { 0x31000000 } else { 0x63000000 },
-            );
-            c.border(inset(r, 0.46), 16.54, (col & 0xffffff) | 0x70_000000, 0.92);
+            let tint = if wifi_kind { 0x0e73b3ff } else { 0x126e70de };
+            c.fill(r, 17., tint);
         }
         if compact {
-            orb(c, b(r.x + 12., r.y + 20.5, 44., 44.), g, color, active);
+            symbol_disc(c, b(r.x + 12., r.y + 20.5, 44., 44.), g, color, active);
             c.bold(name, b(r.x + 67., r.y + 16., 100., 30.), 16, WHITE);
             c.text(&status, b(r.x + 67., r.y + 40., 97., 27.), 14, SOFT);
             c.sym(ARROW, b(r.x + 164., r.y, 21., r.h), 12, WHITE);
@@ -510,24 +453,18 @@ impl Painter<'_, '_> {
             c.text(&info, b(91., 103., 222., 24.), 13, SOFT);
             if state.available() {
                 let a = b(319., 90., 71., 29.);
-                if active {
-                    let tint = if wifi_kind { 0xff008df8 } else { 0xff525ded };
-                    c.gradient(a, 14.5, &[(0., col), (0.2, tint), (1., tint)]);
-                } else {
-                    c.fill(a, 14.5, 0x4cdef1ff);
-                }
-                c.border(inset(a, 0.45), 14., 0x56edfcff, 0.9);
+                c.fill(a, 14.5, if active { col } else { 0xff525967 });
                 let cx = if active { 375. } else { 334. };
-                c.gradient(
+                c.fill(
                     b(cx - 10., 94.5, 20., 20.),
                     10.,
-                    &[(0., 0xffffffff), (1., 0xffcee5ff)],
+                    if active { 0xff172236 } else { WHITE },
                 );
                 c.mid(
                     if active { "On" } else { "Off" },
                     b(if active { 322. } else { 345. }, 90., 41., 29.),
                     13,
-                    WHITE,
+                    if active { 0xff172236 } else { WHITE },
                 );
                 if !pending && q.changing.is_none() {
                     self.hits
@@ -549,7 +486,11 @@ impl Painter<'_, '_> {
             &[
                 (MIXER, "Mixer", go(Mixer)),
                 (DISPLAY, "Displays", go(Display)),
-                ("\u{ea8f}", "Notifications", Open(NOTIFY)),
+                (
+                    "\u{ea8f}",
+                    "Notifications",
+                    Action::Desktop(crate::desktop::Tool::Notifications),
+                ),
             ],
         );
     }
@@ -640,7 +581,7 @@ impl Painter<'_, '_> {
         }
         let count = q.networks.len().saturating_sub(q.index * 5).min(5);
         if count > 0 {
-            tile_glass(c, b(16., 62., W, count as f32 * 55.), 16.);
+            tile_surface(c, b(16., 62., W, count as f32 * 55.), 16.);
         }
         for (i, n) in q.networks.iter().enumerate().skip(q.index * 5).take(5) {
             let y = 65. + (i % 5) as f32 * 55.;
@@ -739,7 +680,7 @@ impl Painter<'_, '_> {
         }
         let count = list.len().saturating_sub(q.index * 4).min(4);
         if count > 0 {
-            tile_glass(c, b(16., 253., W, count as f32 * 39.), 14.);
+            tile_surface(c, b(16., 253., W, count as f32 * 39.), 14.);
         }
         for (i, name) in list.iter().enumerate().skip(q.index * 4).take(4) {
             let a = b(16., 253. + (i % 4) as f32 * 39., W, 36.);
@@ -810,7 +751,7 @@ impl Painter<'_, '_> {
         let c = self.c;
         let active = q.pin.is_empty();
         let follow = b(16., 62., W, 56.);
-        tile_glass(c, follow, 15.);
+        tile_surface(c, follow, 15.);
         dot(
             c,
             "\u{e962}",
@@ -838,7 +779,7 @@ impl Painter<'_, '_> {
             let y = 158. + (i % 2) as f32 * 58.;
             let a = b(16., y, W, 52.);
             let selected = m.id == q.pin;
-            tile_glass(c, a, 14.);
+            tile_surface(c, a, 14.);
             if selected {
                 c.fill(a, 14., 0x365caeff);
             }
@@ -894,7 +835,7 @@ impl Painter<'_, '_> {
     }
     fn power(&mut self, level: u8, ac: bool) {
         let c = self.c;
-        tile_glass(c, b(16., 62., W, 96.), 16.);
+        tile_surface(c, b(16., 62., W, 96.), 16.);
         let color = if ac { MINT } else { GOLD };
         dot(c, BATTERY, 29., 83., 40., color);
         let text = if level <= 100 {
@@ -952,7 +893,7 @@ impl Painter<'_, '_> {
             return;
         }
         if q.page == Main {
-            let a = b(16., 423., 184., 43.);
+            let a = b(16., 423., 128., 43.);
             if level <= 100 {
                 crate::ui::battery_cell(c, 39., 444., level, ac);
                 c.bold(&format!("{level}%"), b(62., 423., 58., 43.), 15, WHITE);
@@ -961,6 +902,11 @@ impl Painter<'_, '_> {
                 c.bold("Power", b(62., 423., 73., 43.), 15, WHITE);
             }
             self.hits.push((a, go(Power)));
+            let tools = b(151., 423., 112., 43.);
+            c.sym("\u{e80f}", b(151., 423., 30., 43.), 17, DIM);
+            c.bold("Tools", b(188., 423., 71., 43.), 14, WHITE);
+            self.hits
+                .push((tools, Action::Desktop(crate::desktop::Tool::Board)));
             let r = b(267., 423., 139., 43.);
             c.sym(GEAR, b(268., 423., 32., 43.), 19, WHITE);
             c.bold("All settings", b(308., 423., 95., 43.), 15, WHITE);

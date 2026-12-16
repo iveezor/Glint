@@ -40,9 +40,6 @@ impl App {
             return Ok(());
         }
         self.s.quick.validate_index();
-        if transition {
-            self.v.clear_lens();
-        }
         let scene = &self.v.scene;
         if let Some(f) = &mut self.v.fly {
             if transition {
@@ -296,7 +293,6 @@ impl App {
             start,
             width: a.w - 14.,
         });
-        self.v.clear_lens();
         unsafe {
             let _ = SetCapture(self.v.hwnd);
         }
@@ -311,13 +307,17 @@ impl App {
         Ok(())
     }
     pub fn end_drag(&mut self) {
-        if self.drag.take().is_some() {
+        let level = self.drag.take().is_some();
+        let selecting = std::mem::take(&mut self.selecting);
+        if level || selecting {
             unsafe {
                 if GetCapture() == self.v.hwnd {
                     let _ = ReleaseCapture();
                 }
             }
-            self.query_devices();
+            if level {
+                self.query_devices();
+            }
         }
     }
     fn nearby(&mut self) -> Result<()> {

@@ -1,8 +1,10 @@
 [package]
 name = "glint"
-version = "0.7.1"
+version = "0.11.1"
 edition = "2021"
-description = "Native Windows 11 glass dock and command palette"
+license = "MIT"
+repository = "https://github.com/iveezor/Glint"
+description = "Native Windows 11 dock, launcher and activity center"
 
 [profile.release]
 opt-level = 3
@@ -15,12 +17,14 @@ panic = "abort"
 windows-core = "=0.62.2"
 windows-numerics = "0.3.1"
 windows = { version = "=0.62.2", features = [
+  "UI_Notifications_Management", "ApplicationModel", "Foundation_Collections", "Graphics_Effects",
   "Devices_Radios", "Devices_Bluetooth", "Devices_Enumeration", "Networking_Connectivity",
   "Win32_Media_Audio_Endpoints", "Win32_Devices_FunctionDiscovery", "Win32_UI_Shell_PropertiesSystem",
   "Win32_System_Com_StructuredStorage", "Win32_System_Wmi", "Win32_System_Variant", "Win32_System_Ole",
   "Win32_NetworkManagement_Ndis", "Win32_NetworkManagement_WiFi",
   "Foundation", "Graphics_DirectX", "System", "UI_Composition_Desktop",
   "Media_Control", "Storage_Streams", "Storage_FileProperties",
+  "Win32_System_Time", "Win32_System_EventLog", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_Globalization",
   "Win32_Foundation", "Win32_Graphics_Direct2D_Common",
   "Win32_Graphics_DirectWrite", "Win32_Graphics_Direct3D11",
   "Win32_Graphics_Direct3D", "Win32_Graphics_Dxgi_Common",
@@ -29,6 +33,5 @@ windows = { version = "=0.62.2", features = [
   "Win32_System_LibraryLoader", "Win32_System_Performance", "Win32_System_Power",
   "Win32_System_Threading", "Win32_System_SystemInformation", "Win32_System_ProcessStatus",
   "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_HiDpi",
-  "Win32_UI_Shell_Common", "Win32_UI_Shell", "Win32_UI_Controls"
+  "Win32_UI_Shell", "Win32_UI_Controls"
 ] }
-

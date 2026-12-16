@@ -74,6 +74,27 @@ pub fn detail(c: &Canvas, n: &Notice, a: Box2, h: &mut ui::Hits) {
 const ARRIVE_MS: i64 = 285;
 const RETURN_MS: i64 = 340;
 impl View {
+    // Fade the greeting into the live track inside the existing clip. A real
+    // alert already animating here owns the transition and must stay visible.
+    pub fn retire_greeting(&mut self, state: &State) -> Result<()> {
+        if !self.scene.motion || self.banner.is_some() || self.outgoing_banner.is_some() {
+            return Ok(());
+        }
+        let old = self.scene.notice_layer(&self.media)?;
+        self.scene.paint(&old, |c| ui::media(c, state))?;
+        self.scene.label_motion(&old.node, true, 0)?;
+        self.scene.label_motion(&old.node, false, RETURN_MS)?;
+        self.outgoing_banner = Some(old);
+        self.timer(CLEAR, RETURN_MS as u32 + 32);
+        self.scene.label_motion(&self.media.content, false, 0)?;
+        self.media.content.SetOffset(windows_numerics::Vector3 {
+            X: 0.,
+            Y: 7.,
+            Z: 0.,
+        })?;
+        self.scene
+            .label_motion(&self.media.content, true, RETURN_MS)
+    }
     pub fn finish_banner(&mut self) -> Result<()> {
         self.cancel(CLEAR);
         if let Some(layer) = self.outgoing_banner.take() {
@@ -183,7 +204,9 @@ impl App {
         if self.hidden || !self.s.alerts || stamp.elapsed().as_secs() >= 12 {
             return Ok(());
         }
-        if self.v.fly.is_some()
+        if self.v.arrival.is_some()
+            || (self.s.welcome && unsafe { !IsWindowVisible(self.v.hwnd).as_bool() })
+            || self.v.fly.is_some()
             || self.visit.is_some()
             || self.v.peek.is_some()
             || !matches!(self.s.mode, Mode::Bar | Mode::Day)

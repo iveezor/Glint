@@ -1,11 +1,23 @@
 // v3 setup renderer. All positions share a 1600 × 900 design space.
-function setupMotion(canvas,create,plate,lake,dock){
+function setupMotion(canvas,create,plate){
     'use strict';
     const c=canvas.getContext('2d',{alpha:false});
     const clamp=(x)=>Math.min(1,Math.max(0,x)),smooth=v=>{v=clamp(v);return v*v*(3-2*v);};
     const between=(v,a,b)=>smooth((v-a)/(b-a));
     const mix=(a,b,t)=>a+(b-a)*t;
     const vW=1600,vH=900;
+    let density=1,backdrop='';
+    // Pass just the blurred color field to Composition once, before any text
+    // or controls are drawn. No screen content or desktop capture is used.
+    function retainSky(){
+        const snapshot=create(160,90),ctx=snapshot.getContext('2d');
+        ctx.drawImage(canvas,0,0,160,90);
+        const bytes=ctx.getImageData(0,0,160,90).data;
+        let binary='';
+        for(let i=0;i<bytes.length;i+=4096)binary+=String.fromCharCode(...bytes.subarray(i,i+4096));
+        backdrop=btoa(binary);
+    }
+    function skyFrame(){return backdrop;}
     const BW=160,BH=90, cloud=create(BW,BH), bc=cloud.getContext('2d');
     bc.imageSmoothingQuality='high';
     bc.drawImage(plate,0,0,BW,BH);
@@ -93,7 +105,7 @@ function setupMotion(canvas,create,plate,lake,dock){
     }
     function value(a,b,t){return 'rgb('+a.map((m,i)=>Math.round(mix(m,b[i],t))).join(',')+')';}
     function depth(blur,dy,alpha){
-        c.shadowBlur=blur*canvas.width/vW;c.shadowOffsetY=dy*canvas.width/vW;c.shadowColor='rgba(1,6,18,'+alpha+')';
+        c.shadowBlur=blur*density;c.shadowOffsetY=dy*density;c.shadowColor='rgba(1,6,18,'+alpha+')';
     }
     function toggle(key,label,v,hover){
         const [x,y,w,h]=rects[key];
@@ -132,17 +144,25 @@ function setupMotion(canvas,create,plate,lake,dock){
     // independent of the downward translation of the capsule itself.
     const shelfY=574,clipY=617,delay=.54;
     function previewGeometry(p,ui){
-        const arrive=between(p,5.09,5.92),spread=between(p,5.52,6);
+        // Let the button clear the travel path before moving the pill. The
+        // native destination is independent of the inset setup artboard.
+        const flight=ui.dock?between(p,5.12,6):0;
+        const arrive=flight*(2-flight),spread=between(p,5.035,5.56);
+        const f=ui.frame||{left:0,top:0,width:1,height:1};
+        const goal=ui.dock&&{
+            mid:(ui.dock.x-f.left)*vW/f.width,y:(ui.dock.y-f.top)*vH/f.height,
+            w:ui.dock.w*vW/f.width,h:ui.dock.h*vH/f.height,
+        };
         const intoPrefs=between(p,2.23,2.97);
         const ready=between(p,1.7,2)*mix(ui.reveal??0,1,intoPrefs);
         const typed=(p<=2.19&&ui.settled!=null?ui.settled:ui.name).trim();
         const label='Good morning'+(typed?', '+typed:'');
         const notify=ui.notify*between(p,3.68,4)*(1-between(p,4.29,4.95));
         const hide=clamp(ui.hide);
-        const width=mix(mix(nameWidth(typed),626,notify)+ui.effect*26,401,spread)-24*(1-ready);
-        const height=mix(76+28*notify,53,arrive);
-        const mid=mix(800,671.5,spread);
-        const y=shelfY+277*arrive+(1-ready)*25+hide*94;
+        const width=mix(mix(nameWidth(typed),626,notify)+ui.effect*26,goal?.w||536,arrive)-24*(1-ready);
+        const height=mix(76+28*notify,goal?.h||76,arrive);
+        const mid=mix(800,goal?.mid??800,arrive);
+        const y=mix(shelfY,goal?.y??shelfY,arrive)+(1-ready)*25+hide*94;
         const opacity=ready*(1-between(hide,.025,.985));
         return {arrive,spread,ready,typed,label,notify,hide,width,height,mid,y,opacity,clipY};
     }
@@ -150,7 +170,7 @@ function setupMotion(canvas,create,plate,lake,dock){
         const {arrive,spread,ready,label,notify,hide,width,height,mid,y,opacity}=previewGeometry(p,ui);
         if(opacity<.001)return;
         const x=mid-width/2,top=y-height/2;
-        const edge=Math.min(height/2,39);
+        const edge=height/2;
         const sm=1-between(spread,0,.42);
         c.save();
         if(hide>.00001){
@@ -163,8 +183,13 @@ function setupMotion(canvas,create,plate,lake,dock){
             g.addColorStop(1,'rgba(17,21,31,.99)');
             const rim=c.createLinearGradient(0,top,0,top+height);
             rim.addColorStop(0,'#d7e5ff58');rim.addColorStop(.50,'#c9dbff26');rim.addColorStop(1,'#bacdf532');
-            c.save();depth(24,11,.32*(1-between(hide,0,.22)));round(x,top,width,height,edge,g);c.restore();
+            c.save();depth(mix(24,height*10/42,spread),mix(11,height*3/42,spread),.32*(1-between(hide,0,.22)));
+            round(x,top,width,height,edge,g);c.restore();
             round(x+.7,top+.7,width-1.4,height-1.4,edge-.7,null,rim,1.4);
+            layer(spread,0,()=>{
+                const inset=height/84;
+                round(x+inset,top+inset,width-inset*2,height-inset*2,edge-inset,'#1b1e25','#43464e',inset*2);
+            });
             const side=114;
             layer(sm,0,()=>{
                 text('10:02',x+side/2+2,y-1,22,500,'#c1cddd');
@@ -177,7 +202,11 @@ function setupMotion(canvas,create,plate,lake,dock){
             const active=ui.effect;
             const room=mix(width-2*side-40,width-40,spread);
             layer((1-between(notify,0,.46))*(1-between(active,0,.48)),-7*notify+4*(1-ready),()=>{
-                text(label,mid,y-1,mix(26,20,arrive),600,white,'center',room);
+                const finalLabel=ui.dock?.label||label;
+                const fontSize=mix(26,height*15/42,spread);
+                const swap=finalLabel===label?0:between(spread,0,.72);
+                layer(1-swap,-3*swap,()=>text(label,mid,y-1,fontSize,600,white,'center',room));
+                layer(swap,3*(1-swap),()=>text(finalLabel,mid,y-height/84,fontSize,600,'#fafafa','center',room));
             });
             layer(between(notify,.35,1),10*(1-notify),()=>{
                 text('Maya',x+side+32,y-19,24,600,white,'left');
@@ -187,27 +216,6 @@ function setupMotion(canvas,create,plate,lake,dock){
             layer(between(active,.44,1)*(1-notify),7*(1-active),()=>{
                 text(ui.action,mid,y-1,23,500,white,'center',room);
             });
-            // Control and app icons only materialise once setup has ended.
-            if(spread>0){
-                const sy=y+3;
-                function strip(l,r,a,w,amount){
-                    const ww=w*amount;
-                    if(ww<1)return;
-                    c.save();c.beginPath();c.roundRect(a,sy-22,ww,44,Math.min(22,ww/2));c.clip();
-                    const left=a<(mid-width/2)?a+ww-w:a;
-                    c.drawImage(dock,l,4,r-l,70,left,sy-22,w,44);c.restore();
-                }
-                const near=between(spread,0,.91),far=between(spread,.25,1);
-                layer(near,6*(1-near),()=>{
-                    strip(464,724,x-10-161*near,161,near);
-                    strip(1408,2084,x+width+10,415,near);
-                });
-                layer(far,9*(1-far),()=>{
-                    strip(38,446,x-181-251*far,251,far);
-                    strip(2102,2322,x+width+435,135,far);
-                    strip(2340,2500,x+width+580,99,far);
-                });
-            }
         });
         c.restore();
     }
@@ -218,21 +226,17 @@ function setupMotion(canvas,create,plate,lake,dock){
         c.globalAlpha=1;
         sky(ui.reduced?4:t,dx,dy);
         const p=ui.step;
-        const reveal=between(p,5.22,6);
-        if(reveal>0){
-            const ww=vW+dx*2,hh=vH+dy*2;
-            const fw=Math.max(ww,hh*lake.width/lake.height),fh=lake.height*fw/lake.width;
-            layer(reveal,0,()=>c.drawImage(lake,(vW-fw)/2,(vH-fh)/2,fw,fh));
-            const g=c.createLinearGradient(0,704,0,900);
-            g.addColorStop(0,'#050c1900');g.addColorStop(1,'#050c197a');
-            layer(reveal,0,()=>{c.fillStyle=g;c.fillRect(-dx,704,vW+2*dx,196+dy);});
-        }
+        if(p>=6&&!ui.reduced&&!backdrop)retainSky();
+        const f=ui.frame||{left:dx*unit/canvas.width,top:dy*unit/canvas.height,
+            width:vW*unit/canvas.width,height:vH*unit/canvas.height};
+        density=canvas.width*f.width/vW;
+        c.setTransform(density,0,0,canvas.height*f.height/vH,canvas.width*f.left,canvas.height*f.top);
         const h=ui.hover;
         c.globalAlpha=ui.skipAlpha??1;
         const labels=['Thanks for downloading Glint','Let’s set this up real quick.','What should we call you?','Make the dock yours','See alerts in the dock?',ui.name.trim()?'You’re all set, '+ui.name.trim()+'.':'You’re all set.'];
         for(let i=0;i<labels.length;i++){
             const d=i-p;
-            const opacity=1-between(Math.abs(d),.04,.56);
+            const opacity=i===5&&p>5?1-between(p,5,5.27):1-between(Math.abs(d),.04,.56);
             const primary=i<2;
             const y=primary?447:245;
             layer(opacity*(i===0?between(ui.intro??t,0,.56):1),Math.round(24*d),()=>{
@@ -247,7 +251,7 @@ function setupMotion(canvas,create,plate,lake,dock){
         const nav=between(p,1.48,2)*(1-between(p,4.1,4.55));
         if(nav>0){
             layer(nav,0,()=>{
-                text('Skip setup',1518,65,21,450,h==='skip'?white:'#d9e4f2','right');
+                text('Skip setup',rects.skip[0]+165,rects.skip[1]+28,21,450,h==='skip'?white:'#d9e4f2','right');
                 text('Back',684.5,727,28,600,h==='back'?white:'#dae4f1');
                 button(rects.go,'',h==='go',ui.press);
                 const change=between(p,3.25,3.75);
@@ -287,8 +291,11 @@ function setupMotion(canvas,create,plate,lake,dock){
                 }
             });
         }
-        layer(1-between(Math.abs(p-5),0,.57),20*(5-p),()=>{
+        const last=1-between(Math.abs(p-5),0,.57);
+        layer(p>5?1-between(p,5,5.22):last,20*(5-p),()=>{
             text(ui.win?'Press the Windows key to open Glint.':'Click the center of the dock to open Glint.',800,403,27,400,'#e5edf8');
+        });
+        layer(p>5?1-between(p,5,5.12):last,20*(5-p),()=>{
             button(rects.finish,'Show my dock',h==='finish',ui.press);
         });
         preview(t,p,ui);
@@ -297,5 +304,5 @@ function setupMotion(canvas,create,plate,lake,dock){
     function intro(t){
         return between(t,1.88,2.61)+between(t,4.05,4.91);
     }
-    return {paint,intro,base,rects,clamp,between,smooth,nameWidth,previewGeometry,delay};
+    return {paint,intro,base,rects,clamp,between,smooth,nameWidth,previewGeometry,delay,skyFrame};
 }

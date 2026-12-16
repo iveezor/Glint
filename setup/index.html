@@ -9,7 +9,7 @@
 * { box-sizing:border-box }
 body { overflow:hidden; background:#080b13; font-family:"Segoe UI Variable","Segoe UI",system-ui,sans-serif; margin:0; color:#f9fbff; }
 canvas { position:fixed; width:100vw; height:100dvh; inset:0; pointer-events:none; }
-#stage { position:absolute; inset:0; margin:auto; width:min(100vw,177.777778dvh); aspect-ratio:16/9; container-type:inline-size; }
+#stage { position:absolute; inset:0; margin:auto; width:min(100vw,177.777778dvh,clamp(928px,min(75vw,133.333333dvh),1184px)); aspect-ratio:16/9; container-type:inline-size; }
 button,input { position:absolute; border:0; margin:0; border-radius:100vw; padding:0; background:none; color:transparent; appearance:none; touch-action:manipulation }
 button { cursor:pointer; }
 button:focus-visible { outline:.13cqw solid #fff; outline-offset:.23cqw }
@@ -45,10 +45,10 @@ button[hidden],input[hidden] { display:none }
 (async()=>{
 'use strict';
 const img=async src=>{const im=new Image();im.src=src;await im.decode();return im;};
-const [bg,lake,dock]=await Promise.all([img('DATA_BG'),img('DATA_LAKE'),img('DATA_DOCK')]);
+const bg=await img('DATA_BG');
 const make=(w,h)=>Object.assign(document.createElement('canvas'),{width:w,height:h});
 const canvas=document.querySelector('canvas'),get=id=>document.getElementById(id);
-const {paint,base,intro,rects,clamp,smooth,between,delay}=setupMotion(canvas,make,bg,lake,dock);
+const {paint,base,intro,rects,clamp,smooth,between,delay,skyFrame}=setupMotion(canvas,make,bg);
 const keys=['start','win','auto','notify'],buttons=[...keys,'go','skip','back','finish'];
 const controls=[get('name'),...buttons.map(get)],reduced=matchMedia('(prefers-reduced-motion: reduce)');
 const screens=[[],[],['name','back','go','skip'],['start','win','auto','back','go','skip'],['notify','back','go','skip'],['finish'],[]];
@@ -57,7 +57,7 @@ const now=()=>performance.now()/1000;
 const host=window.chrome.webview;
 const initial=JSON.parse(new TextDecoder().decode(Uint8Array.from(atob('DATA_INITIAL'),c=>c.charCodeAt(0))));
 const ui={...base,reduced:reduced.matches,granted:initial.granted,denied:initial.denied};
-let saving=false;
+let saving=false,boarding=false;
 let buttonsFor=-1,busy=true,seqStart=now(),lastTime=seqStart,introStart=seqStart,move=null;
 let hover='',pressAt=-10,typeAt=-10,hideAt=-10,effectAt=-10,forcedFrame=true;
 let setting={},tweens={},composing=false,pending=false,gate=null,retreat=null;
@@ -91,7 +91,15 @@ function hideAmount(t){
 const readName=()=>get('name').value.replace(/[\u0000-\u001f\u007f-\u009f\u2028-\u2029\u202a-\u202e\u2066-\u2069]/g,'');
 function size(){
   const quality=Math.min(Math.sqrt(5000000/(innerWidth*innerHeight)),devicePixelRatio||1);
-  canvas.width=Math.round(innerWidth*quality);canvas.height=Math.round(innerHeight*quality);
+  canvas.width=Math.max(1,Math.round(innerWidth*quality));canvas.height=Math.max(1,Math.round(innerHeight*quality));
+  // The DOM hit areas and canvas use the same inset artboard, even at a
+  // fractional display scale. Keep the escape action at the screen edge.
+  const r=get('stage').getBoundingClientRect();
+  ui.frame={left:r.left/innerWidth,top:r.top/innerHeight,width:r.width/innerWidth,height:r.height/innerHeight};
+  rects.skip[0]=1353+1600*r.left/r.width;
+  rects.skip[1]=37-900*r.top/r.height;
+  get('skip').style.left=rects.skip[0]/16+'%';
+  get('skip').style.top=rects.skip[1]/9+'%';
   forcedFrame=true;
 }
 size();
@@ -127,7 +135,7 @@ function showControls(i){
   if(i===3)get('status').textContent='Choose what the dock does. The preview responds to each switch.';
   if(i===4)get('status').textContent=setting.notify?'Maya. See you at 7?':'Notifications are off.';
   if(i===5)get('status').textContent=setting.win?'Press the Windows key to open Glint.':'Click the center of the dock to open Glint.';
-  if(i===6)requestAnimationFrame(()=>host.postMessage({kind:'done'}));
+  if(i===6)requestAnimationFrame(()=>host.postMessage({kind:'done',sky:ui.reduced?'':skyFrame()}));
   forcedFrame=true;
 }
 function goto(target){
@@ -135,7 +143,7 @@ function goto(target){
   if(target===1){reset(false);return;}
   const from=buttonsFor;
   busy=true;
-  move={from,target,t:now(),duration:ui.reduced?.03:target===6?1.41:.76};
+  move={from,target,t:now(),duration:ui.reduced?.03:target===6?.99:.76};
   retract(now());effectAt=-10;ui.press=0;
   if(pending&&target>2){ui.settled=ui.name;pending=false;fadeName(1,now());}
   showControls(-1);
@@ -164,8 +172,13 @@ function save(skip){
   host.postMessage(skip?{kind:'skip'}:{kind:'save',name:ui.name.trim(),...setting});
 }
 host.addEventListener('message',ev=>{
-  if(!saving)return;
   const reply=ev.data;
+  if(reply.kind==='dock'&&boarding&&buttonsFor===5){
+    boarding=false;ui.dock=reply;
+    if(!reply.motion)ui.reduced=true;
+    goto(6);return;
+  }
+  if(!saving)return;
   saving=false;
   if(reply.kind==='saved'){
     tweens={};gate=null;pending=false;
@@ -178,14 +191,18 @@ host.addEventListener('message',ev=>{
   }
 });
 function act(id){
-  if(busy||saving||buttonsFor===6)return;
+  if(busy||saving||boarding||buttonsFor===6)return;
   get('error').textContent='';
   if(id==='go'&&buttonsFor===4)return save(false);
   if(keys.includes(id))return flip(id);
   if(id==='go')goto(buttonsFor+1);
   else if(id==='back')goto(buttonsFor-1);
   else if(id==='skip')save(true);
-  else if(id==='finish')goto(6);
+  else if(id==='finish'){
+    // Keep the preview still until the native dock has resolved its live app
+    // groups, monitor and final pixel bounds. No estimated or demo position.
+    boarding=true;host.postMessage({kind:'launch'});
+  }
 }
 for(const el of controls){
    const [x,y,w,h]=rects[el.id];
@@ -220,7 +237,7 @@ get('stage').addEventListener('click',ev=>{
 function draw(ms){
   const t=ms/1000,age=t-seqStart;
   requestAnimationFrame(draw);
-  if(document.hidden||t<lastTime)return;
+  if(document.hidden||t<lastTime||buttonsFor===6)return;
   if(!forcedFrame&&!busy&&!gate&&!pending&&!retreat&&!Object.keys(tweens).length&&t-effectAt>1.7&&t-hideAt>1.45&&t-pressAt>.18){
     if(ui.reduced||t-lastTime<1/32)return;
   }
@@ -231,7 +248,8 @@ function draw(ms){
       if(move.target-move.from>1){
         if(k<.5){ui.step=move.from;ui.skipAlpha=1-smooth(k*2);}
         else{ui.step=move.target;ui.skipAlpha=smooth(k*2-1);}
-      } else ui.step=move.from+(move.target-move.from)*smooth(k);
+      } else if(move.target===6)ui.step=5+k;
+      else ui.step=move.from+(move.target-move.from)*smooth(k);
       if(k>=1){busy=false;showControls(move.target);move=null;ui.skipAlpha=1;}
     } else {
       const dt=t-introStart;

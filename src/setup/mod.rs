@@ -1,7 +1,10 @@
 //! Full-screen first run. The web surface is local, short-lived and has no file,
 //! network, shell or general-purpose native bridge. The dock remains native.
 mod preferences;
-use crate::notifications;
+use crate::{
+    notifications,
+    paint::{Box2, Picture},
+};
 use data_encoding::BASE64;
 pub use preferences::{display_name, needed};
 use preferences::{Choices, Initial, Store};
@@ -27,6 +30,9 @@ const READY: u32 = WM_APP + 1;
 const FAILED: u32 = WM_APP + 2;
 const REFIT: u32 = WM_APP + 3;
 const RESIZE: u32 = WM_APP + 4;
+const SAVED: u32 = WM_APP + 5;
+const LAUNCH: u32 = WM_APP + 6;
+const SKY_BYTES: usize = 160 * 90 * 4;
 
 const TIMEOUT: usize = 1;
 
@@ -36,7 +42,8 @@ enum Message {
     Ready,
     Save(Choices),
     Skip,
-    Done,
+    Launch,
+    Done { sky: String },
     Failed,
 }
 
@@ -49,14 +56,6 @@ fn page(initial: &Initial) -> Result<String> {
         .replace(
             "DATA_BG",
             &image("jpeg", include_bytes!("../../setup/void.jpg")),
-        )
-        .replace(
-            "DATA_LAKE",
-            &image("jpeg", include_bytes!("../../setup/lake.jpg")),
-        )
-        .replace(
-            "DATA_DOCK",
-            &image("png", include_bytes!("../../setup/dock.png")),
         );
     Ok(html)
 }
@@ -109,6 +108,8 @@ struct Session {
     ready: Cell<bool>,
     saved: Cell<bool>,
     prompt: Cell<bool>,
+    launching: Cell<bool>,
+    sky: Cell<Option<Picture>>,
 }
 impl Session {
     fn controller(&self) -> Option<ICoreWebView2Controller> {
@@ -117,11 +118,12 @@ impl Session {
         host
     }
 }
-struct Window(HWND, Rc<Session>);
+pub struct Window(HWND, Rc<Session>);
 impl Drop for Window {
     fn drop(&mut self) {
         self.1.alive.set(false);
         unsafe {
+            let _ = ShowWindow(self.0, SW_HIDE);
             if let Some(controller) = self.1.host.take() {
                 let _ = controller.Close();
             }
@@ -236,7 +238,13 @@ unsafe fn attach(
             args.WebMessageAsJson(&mut raw)?;
             let payload = CoTaskMemPWSTR::from(raw).to_string();
 
-            if payload.len() > 2048 {
+            // One final 160×90 RGBA field, never arbitrary screen pixels.
+            let limit = if s.launching.get() {
+                SKY_BYTES * 4 / 3 + 128
+            } else {
+                2048
+            };
+            if payload.len() > limit {
                 return Ok(());
             }
             let Ok(message) = serde_json::from_str::<Message>(&payload) else {
@@ -245,7 +253,13 @@ unsafe fn attach(
             match message {
                 Message::Ready if !s.ready.replace(true) => post(hwnd, READY),
                 Message::Failed => post(hwnd, FAILED),
-                Message::Done if s.saved.get() => post(hwnd, WM_APP),
+                Message::Launch if s.saved.get() && !s.launching.replace(true) => {
+                    post(hwnd, LAUNCH)
+                }
+                Message::Done { sky } if s.launching.get() => {
+                    s.sky.set(decode_sky(&sky));
+                    post(hwnd, WM_APP);
+                }
                 Message::Skip | Message::Save(_) if s.ready.get() && !s.saved.get() => {
                     let (choices, explicit) = match message {
                         Message::Save(opts) => (opts, true),
@@ -265,6 +279,10 @@ unsafe fn attach(
                         Err(message) => json!({"kind":"error", "message":message}),
                     };
                     web.PostWebMessageAsJson(&HSTRING::from(response.to_string()))?;
+                    if s.saved.get() {
+                        // Keep the last screen alive while Rust builds the real, hidden dock.
+                        post(hwnd, SAVED);
+                    }
                 }
                 _ => (),
             }
@@ -314,10 +332,60 @@ unsafe fn start(hwnd: HWND, session: Rc<Session>, store: Store, initial: Initial
     CreateCoreWebView2EnvironmentWithOptions(PCWSTR::null(), &path, None, &ready)
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+fn decode_sky(text: &str) -> Option<Picture> {
+    if text.len() != SKY_BYTES * 4 / 3 {
+        return None;
+    }
+    let mut data = BASE64.decode(text.as_bytes()).ok()?;
+    if data.len() != SKY_BYTES {
+        return None;
+    }
+    for pixel in data.as_chunks_mut::<4>().0 {
+        pixel.swap(0, 2);
+        pixel[3] = 255;
+    }
+    Some(Picture {
+        w: 160,
+        h: 90,
+        data,
+    })
+}
+
+#[derive(Default)]
 pub struct Outcome {
     pub saved: bool,
     pub prompt: bool,
+    pub window: Option<Window>,
+}
+
+#[derive(serde::Serialize)]
+pub struct Destination {
+    kind: &'static str,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    label: String,
+    motion: bool,
+}
+impl Destination {
+    // Ratios are relative to the *full* setup window. CSS pixel scaling and the
+    // inset setup artwork have no bearing on where the native pill ends.
+    pub fn new(frame: RECT, dock: RECT, k: f32, pill: Box2, label: String, motion: bool) -> Self {
+        let w = (frame.right - frame.left).max(1) as f32;
+        let h = (frame.bottom - frame.top).max(1) as f32;
+        let x = ((dock.left - frame.left) as f32 + k * (pill.x + pill.w * 0.5)) / w;
+        let y = ((dock.top - frame.top) as f32 + k * (pill.y + pill.h * 0.5)) / h;
+        Self {
+            kind: "dock",
+            x,
+            y,
+            w: k * pill.w / w,
+            h: k * pill.h / h,
+            label,
+            motion: motion && (0.0..=1.0).contains(&x) && (0.0..=1.0).contains(&y),
+        }
+    }
 }
 pub fn show() -> Outcome {
     let result = Store::current()
@@ -347,7 +415,17 @@ unsafe fn run(store: Store, initial: Initial, test: bool) -> Result<Outcome> {
     if RegisterClassW(&wc) == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS {
         return Err(Error::from_thread());
     }
-    let r = bounds(None)?;
+    let mut r = bounds(None)?;
+    if !test {
+        if let Some(pin) = crate::shell::load("display.txt")
+            .first()
+            .filter(|p| !p.is_empty())
+        {
+            if let Some(m) = crate::screens::discover().iter().find(|m| m.id == *pin) {
+                r = m.bounds;
+            }
+        }
+    }
     let (x, y, width, height, style) = if test {
         (
             -25000,
@@ -381,7 +459,18 @@ unsafe fn run(store: Store, initial: Initial, test: bool) -> Result<Outcome> {
     )?;
     let s = Rc::new(Session::default());
     s.alive.set(true);
-    let _window = Window(hwnd, s.clone());
+    let window = Window(hwnd, s.clone());
+    for flag in [
+        windows::Win32::Graphics::Dwm::DWMWA_TRANSITIONS_FORCEDISABLED,
+        windows::Win32::Graphics::Dwm::DWMWA_EXCLUDED_FROM_PEEK,
+    ] {
+        let _ = windows::Win32::Graphics::Dwm::DwmSetWindowAttribute(
+            hwnd,
+            flag,
+            (&1u32 as *const u32).cast(),
+            4,
+        );
+    }
     let _ = ShowWindow(hwnd, if test { SW_SHOWNOACTIVATE } else { SW_SHOW });
     if !test {
         let _ = SetForegroundWindow(hwnd);
@@ -396,64 +485,146 @@ unsafe fn run(store: Store, initial: Initial, test: bool) -> Result<Outcome> {
         return Err(Error::from_thread());
     }
     start(hwnd, s.clone(), store, initial)?;
-    let mut msg = MSG::default();
-    loop {
-        match GetMessageW(&mut msg, None, 0, 0).0 {
-            -1 => return Err(Error::from_thread()),
-            0 => {
-                PostQuitMessage(msg.wParam.0 as i32);
-                break;
-            }
-            _ => (),
-        }
-        if msg.hwnd == hwnd {
-            match msg.message {
-                READY => {
-                    if !test {
-                        let _ = KillTimer(Some(hwnd), TIMEOUT);
-                    }
-                    if let Some(host) = s.controller() {
-                        if !test {
-                            let _ = host.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
-                        }
-                        #[cfg(test)]
-                        if test {
-                            drive(&host)?;
-                        }
-                    }
-                }
-
-                WM_APP => break,
-                FAILED | WM_TIMER if msg.message == FAILED || msg.wParam.0 == TIMEOUT => {
-                    return Err(Error::from(E_FAIL))
-                }
-                RESIZE => {
-                    if let Some(host) = s.controller() {
-                        resize(&host, hwnd)?;
-                    }
-                }
-                REFIT if !test => {
-                    let r = bounds(Some(hwnd))?;
-                    SetWindowPos(
-                        hwnd,
-                        None,
-                        r.left,
-                        r.top,
-                        r.right - r.left,
-                        r.bottom - r.top,
-                        SWP_NOZORDER | SWP_NOACTIVATE,
-                    )?;
-                }
-                _ => (),
-            }
-        }
-        let _ = TranslateMessage(&msg);
-        DispatchMessageW(&msg);
-    }
+    let phase = window.wait(test)?;
     Ok(Outcome {
         saved: s.saved.get(),
         prompt: s.prompt.get(),
+        window: (phase == SAVED).then_some(window),
     })
+}
+
+impl Window {
+    pub fn cover_dock(&self, dock: HWND) {
+        unsafe {
+            if GetForegroundWindow() == self.0 {
+                let _ = SetWindowPos(
+                    self.0,
+                    Some(HWND_TOPMOST),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOMOVE,
+                );
+                let _ = SetWindowPos(
+                    dock,
+                    Some(self.0),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOMOVE | SWP_SHOWWINDOW,
+                );
+            }
+        }
+    }
+    pub fn frame(&self) -> Option<RECT> {
+        let mut r = RECT::default();
+        unsafe {
+            GetWindowRect(self.0, &mut r).ok()?;
+        }
+        (r.right > r.left && r.bottom > r.top).then_some(r)
+    }
+
+    // Remain on screen until the final WebView frame has reached the exact
+    // destination. The owner shows the already-painted dock before dropping us.
+    pub fn land(
+        &self,
+        resolve: impl FnOnce(RECT) -> Result<Destination>,
+    ) -> Result<Option<(RECT, Picture)>> {
+        unsafe {
+            if self.wait(false)? != LAUNCH {
+                return Ok(None);
+            }
+            let rect = self.frame().ok_or_else(|| Error::from(E_FAIL))?;
+            let target = resolve(rect)?;
+            if target.motion && GetForegroundWindow() == self.0 {
+                let _ = SetWindowPos(
+                    self.0,
+                    Some(HWND_TOPMOST),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOMOVE,
+                );
+            }
+            let controller = self.1.controller().ok_or_else(|| Error::from(E_FAIL))?;
+            controller
+                .CoreWebView2()?
+                .PostWebMessageAsJson(&HSTRING::from(json!(target).to_string()))?;
+            if SetTimer(Some(self.0), TIMEOUT, 4500, None) == 0 {
+                return Err(Error::from_thread());
+            }
+            let result = self.wait(false);
+            let _ = KillTimer(Some(self.0), TIMEOUT);
+            result?;
+            if target.motion && self.frame() == Some(rect) {
+                Ok(self.1.sky.take().map(|picture| (rect, picture)))
+            } else {
+                Ok(None)
+            }
+        }
+    }
+
+    unsafe fn wait(&self, test: bool) -> Result<u32> {
+        let Self(hwnd, s) = self;
+        let hwnd = *hwnd;
+        let mut msg = MSG::default();
+        loop {
+            match GetMessageW(&mut msg, None, 0, 0).0 {
+                -1 => return Err(Error::from_thread()),
+                0 => {
+                    PostQuitMessage(msg.wParam.0 as i32);
+                    return Ok(WM_APP);
+                }
+                _ => (),
+            }
+            if msg.hwnd == hwnd {
+                match msg.message {
+                    READY => {
+                        if !test {
+                            let _ = KillTimer(Some(hwnd), TIMEOUT);
+                        }
+                        if let Some(host) = s.controller() {
+                            if !test {
+                                let _ = host.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+                            }
+                            #[cfg(test)]
+                            if test {
+                                drive(&host)?;
+                            }
+                        }
+                    }
+
+                    SAVED | LAUNCH | WM_APP => return Ok(msg.message),
+                    FAILED | WM_TIMER if msg.message == FAILED || msg.wParam.0 == TIMEOUT => {
+                        return Err(Error::from(E_FAIL))
+                    }
+                    RESIZE => {
+                        if let Some(host) = s.controller() {
+                            resize(&host, hwnd)?;
+                        }
+                    }
+                    REFIT if !test => {
+                        let r = bounds(Some(hwnd))?;
+                        SetWindowPos(
+                            hwnd,
+                            None,
+                            r.left,
+                            r.top,
+                            r.right - r.left,
+                            r.bottom - r.top,
+                            SWP_NOZORDER | SWP_NOACTIVATE,
+                        )?;
+                    }
+                    _ => (),
+                }
+            }
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -492,6 +663,50 @@ mod tests {
     use super::*;
     use std::fs;
     #[test]
+    fn landing_preserves_actual_pill_edges_on_every_display() {
+        use crate::{
+            model::{Layout, Mode},
+            Screen,
+        };
+        for (left, top, w, h, dpi, apps) in [
+            (0, 0, 2880, 1800, 192, 12),
+            (-1122, -618, 1122, 618, 96, 8),
+            (1920, -600, 1080, 1920, 144, 29),
+            (0, 0, 3840, 1080, 120, 37),
+        ] {
+            let frame = RECT {
+                left,
+                top,
+                right: left + w,
+                bottom: top + h,
+            };
+            for raised in [false, true] {
+                let screen = Screen::fit(frame, frame.bottom, dpi, raised);
+                let r = screen.window_rect();
+                let pill = Layout::new(screen.width(), 807., Mode::Bar)
+                    .with_pins(apps)
+                    .media;
+                let k = screen.scale;
+                let dst = Destination::new(frame, r, k, pill, String::new(), true);
+                assert!(dst.motion);
+                let x = left as f32 + (dst.x - dst.w / 2.) * w as f32;
+                let bottom = top as f32 + (dst.y + dst.h / 2.) * h as f32;
+                assert!((x - (r.left as f32 + k * pill.x)).abs() < 0.005);
+                assert!((bottom - (r.top as f32 + k * (pill.y + pill.h))).abs() < 0.005);
+                assert!((dst.w * w as f32 - k * pill.w).abs() < 0.005);
+            }
+        }
+    }
+    #[test]
+    fn arrival_frame_is_a_fixed_opaque_color_field() {
+        let data = [17, 32, 88, 0].repeat(SKY_BYTES / 4);
+        let sky = decode_sky(&BASE64.encode(&data)).unwrap();
+        assert_eq!(&sky.data[..4], &[88, 32, 17, 255]);
+        assert!(decode_sky(&BASE64.encode(&data[4..])).is_none());
+        assert!(decode_sky(&"?".repeat(SKY_BYTES * 4 / 3)).is_none());
+        assert!(decode_sky("").is_none());
+    }
+    #[test]
     fn offline_document_is_bounded_and_names_are_data_only() {
         let name = "</script><b>untrusted</b>".to_string();
         let doc = page(&Initial {
@@ -515,7 +730,7 @@ mod tests {
     #[test]
     #[ignore = "needs a desktop with the WebView2 Runtime"]
     fn live_setup_in_an_isolated_profile() {
-        use windows::Win32::System::WinRT::*;
+        use windows::{core::BOOL, Win32::System::WinRT::*};
         unsafe {
             RoInitialize(RO_INIT_SINGLETHREADED).unwrap();
             let path =
@@ -525,6 +740,83 @@ mod tests {
             let initial = store.initial(notifications::Access::Ask);
             let outcome = run(store, initial, true).unwrap();
             assert!(outcome.saved && outcome.prompt);
+            let window = outcome.window.unwrap();
+            // Exercise the native DWM bridge on the same STA, with a second
+            // offscreen, non-activating window and no real taskbar changes.
+            let queue = CreateDispatcherQueueController(DispatcherQueueOptions {
+                dwSize: size_of::<DispatcherQueueOptions>() as _,
+                threadType: DQTYPE_THREAD_CURRENT,
+                apartmentType: DQTAT_COM_STA,
+            })
+            .unwrap();
+            let frame = window.frame().unwrap();
+            let dock = CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP,
+                w!("STATIC"),
+                w!("Glint setup landing test"),
+                WS_POPUP,
+                frame.left,
+                frame.top,
+                1,
+                1,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            let mut state = crate::model::State::new(true, true);
+            state.welcome = true;
+            state.name = "Sky 🌌".into();
+            let screen = crate::Screen::fit(frame, frame.bottom, 96, false);
+            let mut view = crate::View::new(dock, &state, screen).unwrap();
+            let landed = window
+                .land(|rect| {
+                    assert_eq!(rect, frame);
+                    Ok(Destination::new(
+                        rect,
+                        screen.window_rect(),
+                        screen.scale,
+                        view.layout.media,
+                        crate::ui::greeting(&state),
+                        true,
+                    ))
+                })
+                .unwrap();
+            assert!(window.1.launching.get());
+            let mut motion = TRUE;
+            let _ = SystemParametersInfoW(
+                SPI_GETCLIENTAREAANIMATION,
+                0,
+                Some((&mut motion as *mut BOOL).cast()),
+                SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+            );
+            if motion.as_bool() {
+                assert!(landed.is_some(), "missing setup sky");
+            }
+            if let Some((rect, picture)) = landed {
+                assert_eq!(picture.data.len(), SKY_BYTES);
+                let _ = ShowWindow(dock, SW_SHOWNOACTIVATE);
+                view.reveal_sides(rect, &picture);
+                assert!(
+                    view.arrival.is_some(),
+                    "the native fading surface was not created"
+                );
+                let mut actual = RECT::default();
+                GetWindowRect(dock, &mut actual).unwrap();
+                assert_eq!(actual, screen.window_rect());
+                view.cancel(crate::ARRIVED);
+                view.arrival = None;
+                view.retire_greeting(&state).unwrap();
+                assert!(view.outgoing_banner.is_some());
+                view.finish_banner().unwrap();
+                assert!(view.outgoing_banner.is_none());
+            }
+            drop(window);
+            view.scene.detach().unwrap();
+            drop(view);
+            DestroyWindow(dock).unwrap();
+            drop(queue);
             let store = Store::sandbox(path.clone());
             let saved = store.initial(notifications::Access::Ask).choices;
             assert_eq!(

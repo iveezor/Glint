@@ -145,6 +145,68 @@ impl Drop for Pane {
         }
     }
 }
+// A one-shot, click-through underlay. The setup canvas hands off just its
+// soft 160 × 90 field, so DWM can reveal the user's actual desktop beneath
+// the real dock. No wallpaper snapshot, browser window fade or polling.
+pub struct Arrival {
+    target: DesktopWindowTarget,
+    _pane: Pane,
+}
+impl Drop for Arrival {
+    fn drop(&mut self) {
+        let _ = self.target.SetRoot(None);
+        let _ = self.target.Close();
+    }
+}
+impl Arrival {
+    pub fn begin(scene: &Scene, dock: HWND, frame: RECT, sky: &Picture) -> Result<Self> {
+        if (sky.w, sky.h, sky.data.len()) != (160, 90, 160 * 90 * 4) {
+            return Err(Error::from(E_INVALIDARG));
+        }
+        let w = frame.right - frame.left;
+        let h = frame.bottom - frame.top;
+        let layer = scene.texture(b(0., 0., 160., 90.), 0., 1. / scene.scale, None)?;
+        scene.remove(&layer);
+        scene.paint(&layer, |c| c.image(sky, layer.bounds))?;
+        layer.node.SetCenterPoint(xyz(0., 0., 0.))?;
+        layer
+            .node
+            .SetScale(xyz(w as f32 / 160., h as f32 / 90., 1.))?;
+        let pane = unsafe { Pane::new(w!("Glint.Setup.Fade"), frame.left, frame.top, w, h)? };
+        let target = unsafe {
+            scene
+                .comp
+                .cast::<ICompositorDesktopInterop>()?
+                .CreateDesktopWindowTarget(pane.0, false)?
+        };
+        let result = Self {
+            target,
+            _pane: pane,
+        };
+        result.target.SetRoot(&layer.node)?;
+        let fade = scene.comp.CreateScalarKeyFrameAnimation()?;
+        let ease = scene
+            .comp
+            .CreateCubicBezierEasingFunction(v(0.22, 0.07), v(0.16, 1.))?;
+        fade.SetDuration(ms(448))?;
+        fade.InsertKeyFrame(0., 1.)?;
+        fade.InsertKeyFrame(0.085, 1.)?;
+        fade.InsertKeyFrameWithEasingFunction(1., 0., &ease)?;
+        layer.node.StartAnimation(h!("Opacity"), &fade)?;
+        unsafe {
+            SetWindowPos(
+                result._pane.0,
+                Some(dock),
+                frame.left,
+                frame.top,
+                w,
+                h,
+                SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW,
+            )?;
+        }
+        Ok(result)
+    }
+}
 pub(super) struct Veil {
     dock: HWND,
     pane: Pane,
@@ -158,10 +220,9 @@ impl Drop for Veil {
         let _ = self.target.Close();
     }
 }
-impl Veil {
-    pub(super) unsafe fn new(scene: &Scene, dock: HWND) -> Result<Self> {
+impl Pane {
+    unsafe fn new(class: PCWSTR, x: i32, y: i32, width: i32, height: i32) -> Result<Self> {
         let module = GetModuleHandleW(None)?;
-        let class = w!("Glint.Dock.Background");
         let wc = WNDCLASSW {
             lpfnWndProc: Some(pass_through),
             hInstance: module.into(),
@@ -169,10 +230,6 @@ impl Veil {
             ..Default::default()
         };
         let _ = RegisterClassW(&wc);
-        let mut r = RECT::default();
-        GetWindowRect(dock, &mut r)?;
-        let width = (r.right - r.left).max(1);
-        let height = (HEIGHT * scene.scale).ceil() as i32;
         let ex = WS_EX_TRANSPARENT
             | WS_EX_NOACTIVATE
             | WS_EX_TOOLWINDOW
@@ -183,8 +240,8 @@ impl Veil {
             class,
             PCWSTR::null(),
             WS_POPUP,
-            r.left,
-            r.bottom - height,
+            x,
+            y,
             width,
             height,
             None,
@@ -196,6 +253,22 @@ impl Veil {
         for flag in [DWMWA_TRANSITIONS_FORCEDISABLED, DWMWA_EXCLUDED_FROM_PEEK] {
             let _ = DwmSetWindowAttribute(pane.0, flag, (&1u32 as *const u32).cast(), 4);
         }
+        Ok(pane)
+    }
+}
+impl Veil {
+    pub(super) unsafe fn new(scene: &Scene, dock: HWND) -> Result<Self> {
+        let mut r = RECT::default();
+        GetWindowRect(dock, &mut r)?;
+        let width = (r.right - r.left).max(1);
+        let height = (HEIGHT * scene.scale).ceil() as i32;
+        let pane = Pane::new(
+            w!("Glint.Dock.Background"),
+            r.left,
+            r.bottom - height,
+            width,
+            height,
+        )?;
         let target = scene
             .comp
             .cast::<ICompositorDesktopInterop>()?

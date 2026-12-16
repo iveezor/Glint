@@ -1,4 +1,5 @@
 #![windows_subsystem = "windows"]
+mod arrival;
 mod audio;
 mod banner;
 mod calendar;
@@ -48,6 +49,7 @@ const REPOSITION: u32 = WM_APP + 3;
 const OPEN: u32 = WM_APP + 4;
 const INTRODUCE: u32 = WM_APP + 10;
 const WELCOME: usize = 21;
+const ARRIVED: usize = 22;
 const WELCOME_MS: u32 = 5_000;
 const SETUP: u32 = WM_APP + 12;
 const LEAVE: u32 = 0x02a3;
@@ -286,6 +288,7 @@ impl DayHover {
     }
 }
 struct View {
+    arrival: Option<Arrival>,
     scene: Scene,
     tucked: bool,
     dock_hover: [Rollover; 5],
@@ -341,6 +344,7 @@ impl View {
             Rollover::new(&scene, &desk)?,
         ];
         let mut v = Self {
+            arrival: None,
             tucked: false,
             dock_hover,
             day_hover: None,
@@ -1455,6 +1459,7 @@ impl App {
         unsafe {
             let _ = ShowWindow(hwnd, SW_HIDE);
         }
+        self.v.scene.backdrop(false, false);
         let outcome = setup::show();
         self.hidden = false;
         shell::HIDDEN.store(false, std::sync::atomic::Ordering::Relaxed);
@@ -1474,23 +1479,18 @@ impl App {
         self.s.welcome = outcome.saved;
         self.refresh_displays()?;
         self.wake(true)?;
+        if outcome.window.is_some() {
+            self.v.scene.backdrop(false, false);
+        }
         self.v.reset_grids(&self.s)?;
         self.v.draw(&self.s)?;
         self.v
             .scene
             .paint(&self.v.media, |c| ui::media(c, &self.s))?;
-        self.v.timer(POLL, 2000);
-        self.track_edges();
         self.updates()?;
         self.device_updates()?;
         self.phone_update()?;
-        self.taskbar.sync(hwnd, self.s.hide_taskbar);
-        unsafe {
-            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-        }
-        self.v.scene.backdrop(true, true);
-        self.complete_setup(outcome);
-        Ok(())
+        self.reveal_dock(outcome)
     }
     fn complete_setup(&mut self, outcome: setup::Outcome) {
         if self.s.welcome {
@@ -2519,7 +2519,16 @@ impl App {
             self.v.cancel(id);
         }
         match id {
-            WELCOME => self.finish_welcome()?,
+            WELCOME => {
+                if self.s.welcome && self.s.mode == Mode::Bar {
+                    self.v.retire_greeting(&self.s)?;
+                }
+                self.finish_welcome()?;
+            }
+            ARRIVED => {
+                self.v.cancel(ARRIVED);
+                self.v.arrival = None;
+            }
             banner::EXPIRE => self.expire_notice()?,
             banner::PENDING => self.present()?,
             banner::CLEAR => self.v.finish_banner()?,
@@ -3038,17 +3047,7 @@ unsafe fn run() -> Result<()> {
         preview_press: None,
     };
     app.query_devices();
-    app.v.timer(POLL, 2000);
-    app.track_edges();
-    app.complete_setup(outcome);
-    let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-    if !IsWindowVisible(hwnd).as_bool() {
-        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-    }
-    app.v.scene.backdrop(true, true);
-    if !demo {
-        app.taskbar.shown(hwnd, app.s.hide_taskbar);
-    }
+    app.reveal_dock(outcome)?;
     let mut msg = MSG::default();
     while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
         if msg.hwnd == hwnd {

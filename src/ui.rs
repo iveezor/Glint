@@ -528,7 +528,7 @@ fn tile(
     c.bold(label, b(a.x + 36., a.y + 5., a.w - 44., 25.), 13, DIM);
     c.bold(value, b(a.x + 14., a.y + 29., a.w - 26., 30.), 15, WHITE);
 }
-fn greeting(s: &State) -> String {
+pub(crate) fn greeting(s: &State) -> String {
     let hour = s.now.wHour;
     let part = if hour < 12 {
         "morning"

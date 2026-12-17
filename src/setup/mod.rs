@@ -278,8 +278,12 @@ unsafe fn attach(
                         }
                         Err(message) => json!({"kind":"error", "message":message}),
                     };
-                    web.PostWebMessageAsJson(&HSTRING::from(response.to_string()))?;
-                    if s.saved.get() {
+                    if web
+                        .PostWebMessageAsJson(&HSTRING::from(response.to_string()))
+                        .is_err()
+                    {
+                        post(hwnd, FAILED);
+                    } else if s.saved.get() {
                         // Keep the last screen alive while Rust builds the real, hidden dock.
                         post(hwnd, SAVED);
                     }
@@ -308,6 +312,9 @@ unsafe fn start(hwnd: HWND, session: Rc<Session>, store: Store, initial: Initial
             let controller_ready = CreateCoreWebView2ControllerCompletedHandler::create(Box::new(
                 move |status, value| {
                     if !session.alive.get() {
+                        if let Some(c) = value {
+                            let _ = c.Close();
+                        }
                         return Ok(());
                     }
                     let Some(controller) = value.filter(|_| status.is_ok()) else {
@@ -681,7 +688,7 @@ mod tests {
                 bottom: top + h,
             };
             for raised in [false, true] {
-                let screen = Screen::fit(frame, frame.bottom, dpi, raised);
+                let screen = Screen::fit(frame, frame, frame.bottom, dpi, raised);
                 let r = screen.window_rect();
                 let pill = Layout::new(screen.width(), 807., Mode::Bar)
                     .with_pins(apps)
@@ -768,7 +775,7 @@ mod tests {
             let mut state = crate::model::State::new(true, true);
             state.welcome = true;
             state.name = "Sky 🌌".into();
-            let screen = crate::Screen::fit(frame, frame.bottom, 96, false);
+            let screen = crate::Screen::fit(frame, frame, frame.bottom, 96, false);
             let mut view = crate::View::new(dock, &state, screen).unwrap();
             let landed = window
                 .land(|rect| {

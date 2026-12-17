@@ -19,8 +19,9 @@ fn tap(act: Tap) -> Action {
 fn bytes(size: u64) -> String {
     let mut n = size as f64;
     for unit in ["B", "KB", "MB", "GB", "TB"] {
-        if n < 1000. || unit == "TB" {
-            return if unit == "B" || n >= 100. {
+        let limit = if unit == "B" { 1000. } else { 999.5 };
+        if n < limit || unit == "TB" {
+            return if unit == "B" || n >= 99.95 {
                 format!("{n:.0} {unit}")
             } else {
                 format!("{n:.1} {unit}")
@@ -283,17 +284,17 @@ impl PageArt<'_, '_> {
             if frac > 0. {
                 c.fill(b(23., 183., (376. * frac).max(4.), 6.), 3., CYAN);
             }
-            c.text(
-                &format!(
+            let detail = if p.rate > 0 {
+                format!(
                     "{} of {}   ·   {}/s",
                     bytes(p.done),
                     bytes(p.size),
                     bytes(p.rate)
-                ),
-                b(23., 195., 301., 25.),
-                13,
-                DIM,
-            );
+                )
+            } else {
+                format!("{} of {}", bytes(p.done), bytes(p.size))
+            };
+            c.text(&detail, b(23., 195., 301., 25.), 13, DIM);
             c.right(
                 &format!("{:.0}%", frac * 100.),
                 b(323., 195., 76., 25.),
@@ -379,5 +380,22 @@ pub fn draw(c: &Canvas, state: &State, hits: &mut Hits) {
         Stage::Scan => art.scan(s),
         Stage::Confirm => art.confirm(s),
         Stage::Paired => art.connected(phone),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn byte_units_advance_before_rounding_to_thousand() {
+        assert_eq!(bytes(0), "0 B");
+        assert_eq!(bytes(999), "999 B");
+        assert_eq!(bytes(1_000), "1.0 KB");
+        assert_eq!(bytes(99_949), "99.9 KB");
+        assert_eq!(bytes(99_950), "100 KB");
+        assert_eq!(bytes(999_499), "999 KB");
+        assert_eq!(bytes(999_500), "1.0 MB");
+        assert_eq!(bytes(999_999), "1.0 MB");
+        assert_eq!(bytes(1_000_000), "1.0 MB");
     }
 }

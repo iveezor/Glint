@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 
 #[derive(Default)]
 pub struct Edge {
-    since: Option<Instant>,
+    since: Option<(bool, Instant)>,
 }
 #[derive(Debug, PartialEq, Eq)]
 pub enum Change {
@@ -33,9 +33,15 @@ impl Edge {
             self.reset();
             return Change::Wait;
         }
-        let since = self.since.get_or_insert(now);
+        let since = match self.since {
+            Some((was_tucked, since)) if was_tucked == tucked => since,
+            _ => {
+                self.since = Some((tucked, now));
+                now
+            }
+        };
         let delay = Duration::from_millis(if tucked { 36 } else { 410 });
-        if now.duration_since(*since) < delay {
+        if now.saturating_duration_since(since) < delay {
             return Change::Wait;
         }
         self.reset();
@@ -113,5 +119,22 @@ mod tests {
         assert_eq!(e.check(step(800), false, away), Wait);
         assert_eq!(e.check(step(920), false, away), Hide);
         assert_eq!(e.check(step(990), true, away), Wait);
+    }
+    #[test]
+    fn tucked_state_change_resets_dwell_timer() {
+        let mut e = Edge::default();
+        let t = Instant::now();
+        let step = |n| t + Duration::from_millis(n);
+        let away = Pointer {
+            in_span: false,
+            ..AT_EDGE
+        };
+        assert_eq!(e.check(t, false, away), Wait);
+        // Flipping tucked mid-dwell must restart the timer rather than firing immediately.
+        assert_eq!(e.check(step(100), true, AT_EDGE), Wait);
+        assert_eq!(e.check(step(120), true, AT_EDGE), Wait);
+        assert_eq!(e.check(step(140), true, AT_EDGE), Show);
+        // Backward timestamp must never panic.
+        assert_eq!(e.check(t, false, away), Wait);
     }
 }

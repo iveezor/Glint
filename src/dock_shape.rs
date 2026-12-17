@@ -13,7 +13,7 @@ const K: f32 = 0.552_284_8;
 pub(super) const INK: u32 = 0xff1b1e25;
 pub(super) const EDGE: u32 = 0xff43464e;
 
-pub(super) fn color(argb: u32) -> windows::UI::Color {
+pub fn color(argb: u32) -> windows::UI::Color {
     windows::UI::Color {
         A: (argb >> 24) as u8,
         R: (argb >> 16) as u8,
@@ -93,10 +93,12 @@ impl Profile {
     // A compact arch and a full page have the same cubic topology even
     // mid-reversal, so the compositor can always start at the current pose.
     fn side(self, dir: f32) -> (Vector2, [Curve; 3]) {
-        let (edge, r, top, slope, flare) = if let Some(sheet) = self.panel {
+        let (edge, mut r, top, bottom, slope, flare) = if let Some(sheet) = self.panel {
             let a = sheet.rect;
             let edge = if dir < 0. { a.x } else { a.x + a.w };
-            (edge, sheet.radius, a.y, 0., 0.)
+            let bottom = a.y + a.h;
+            let r = sheet.radius.min(a.w * 0.5).min(a.h * 0.5).max(0.);
+            (edge, r, a.y, bottom, 0., 0.)
         } else {
             let edge = if dir < 0. {
                 self.w - self.visible
@@ -104,15 +106,21 @@ impl Profile {
                 self.w
             };
             let (lift, slope) = self.arch(edge - dir * self.radius);
-            (edge, self.radius, lift, slope, -lift * 0.115)
+            let r = self
+                .radius
+                .min(self.visible * 0.5)
+                .min((self.h - lift) * 0.5)
+                .max(0.);
+            (edge, r, lift, self.h, slope, -lift * 0.115)
         };
+        r = r.min((bottom - top) * 0.5).max(0.);
         let x = edge + dir * flare;
         let knot = edge - dir * r;
-        let start = v(knot, self.h);
-        let lower = v(x, self.h - r);
+        let start = v(knot, bottom);
+        let lower = v(x, bottom - r);
         let upper = v(x, top + r);
         let lead = dir * (r + flare) * K;
-        let base = [v(knot + lead, self.h), v(x, lower.Y + K * r), lower];
+        let base = [v(knot + lead, bottom), v(x, lower.Y + K * r), lower];
         let crown = [
             v(x, upper.Y - r * K),
             v(knot + lead, top + slope * lead),
@@ -271,15 +279,18 @@ impl Pill {
     }
     fn update(&self, comp: &Compositor, next: Profile, duration: i64, resize: bool) -> Result<()> {
         let old = self.profile.replace(next);
+        let prev_view = self.viewport.get();
         if old.panel != next.panel {
             self.fit(duration > 0)?;
         }
+        let next_view = self.viewport.get();
+        let shrank = next_view.w < prev_view.w || next_view.h < prev_view.h;
         let target = next.outline().path()?;
         if duration == 0 {
-            if old.panel.is_some() && next.panel.is_none() {
-                // An immediate dismissal can interrupt an opening on the
-                // compositor thread. Its last Path value must never land on
-                // the compact visual after the viewport has shrunk.
+            if (old.panel.is_some() && next.panel.is_none()) || shrank {
+                // An immediate dismissal or shrink can interrupt an opening on
+                // the compositor thread. Its last Path value must never land on
+                // the smaller visual after the viewport has shrunk.
                 let rest = comp.CreatePathGeometry()?;
                 rest.SetPath(&target)?;
                 let clip = comp.CreateGeometricClipWithGeometry(&rest)?;
@@ -325,7 +336,11 @@ impl Pill {
             return self.compact.SetOpacity(target);
         }
         let fade = comp.CreateScalarKeyFrameAnimation()?;
-        fade.SetDuration(ms(if show { duration } else { duration * 3 / 10 }))?;
+        fade.SetDuration(ms(if show {
+            duration
+        } else {
+            (duration * 3 / 10).max(1)
+        }))?;
         let ease = if show {
             comp.CreateCubicBezierEasingFunction(v(0.60, 0.01), v(0.65, 0.45))?
         } else {
@@ -394,7 +409,7 @@ impl Layer {
         }
         a
     }
-    pub fn trim(&self) -> Result<()> {
+    pub fn trim(&self) -> Result<bool> {
         if let Some(p) = &self.skin {
             if p.path
                 .borrow()
@@ -402,9 +417,11 @@ impl Layer {
                 .is_err()
             {
                 p.fit(false)?;
+                return Ok(true);
             }
+            return Ok(false);
         }
-        Ok(())
+        Ok(true)
     }
 }
 impl Scene {
@@ -444,6 +461,13 @@ impl Scene {
     }
     pub fn expand(&self, l: &Layer, source: &Layer, duration: i64) -> Result<()> {
         let opening = source.skin.as_ref().and_then(|p| p.profile.get().panel);
+        let reversing = opening.is_none()
+            && source.skin.as_ref().is_some_and(|p| {
+                p.path
+                    .borrow()
+                    .TryGetAnimationController(h!("Path"))
+                    .is_ok()
+            });
         let start = if let Some(s) = opening {
             b(
                 s.rect.x + source.bounds.x,
@@ -460,7 +484,7 @@ impl Scene {
             return Ok(());
         }
         self.fit_page(l, start, duration, true)?;
-        if opening.is_some() {
+        if opening.is_some() || reversing {
             return self.fade(l, 0., 1., 106);
         }
         let fade = self.comp.CreateScalarKeyFrameAnimation()?;
@@ -492,7 +516,7 @@ impl Scene {
             (h!("Scale"), xyz(scale, scale, 1.), xyz(1., 1., 1.)),
             (h!("Offset"), xyz(dx, dy, 0.), xyz(0., 0., 0.)),
         ] {
-            if opening && from == to {
+            if from == to {
                 continue;
             }
             let a = self.comp.CreateVector3KeyFrameAnimation()?;

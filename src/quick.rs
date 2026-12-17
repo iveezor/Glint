@@ -69,7 +69,7 @@ impl Page {
         }
     }
 }
-pub fn alias(route: &str, q: &str) -> bool {
+pub fn alias_score(route: &str, q: &str) -> Option<u8> {
     let terms: &[&str] = match Page::route(route) {
         Some(Wifi) => &["wifi", "wi fi", "wi-fi", "internet", "network", "wireless"],
         Some(Bluetooth) => &["bt", "pair"],
@@ -111,7 +111,17 @@ pub fn alias(route: &str, q: &str) -> bool {
         Some(Main) => &["controls", "control center", "quick settings"],
         _ => &[],
     };
-    q.len() >= 2 && terms.iter().any(|s| s.starts_with(q))
+    if terms.contains(&q) {
+        Some(0)
+    } else if q.chars().count() >= 3 && terms.iter().any(|s| s.starts_with(q)) {
+        Some(2)
+    } else {
+        None
+    }
+}
+#[cfg(test)]
+pub fn alias(route: &str, q: &str) -> bool {
+    alias_score(route, q).is_some()
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Command {

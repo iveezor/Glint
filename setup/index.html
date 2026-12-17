@@ -13,10 +13,11 @@ canvas { position:fixed; width:100vw; height:100dvh; inset:0; pointer-events:non
 button,input { position:absolute; border:0; margin:0; border-radius:100vw; padding:0; background:none; color:transparent; appearance:none; touch-action:manipulation }
 button { cursor:pointer; }
 button:focus-visible { outline:.13cqw solid #fff; outline-offset:.23cqw }
-input { border:0; outline:none; color:#f9fbff; font:400 1.75cqw "Segoe UI Variable","Segoe UI",system-ui,sans-serif; padding:0 2cqw .15cqw; letter-spacing:-.018cqw; caret-color:#d9f0ff; }
+input { border:0; border-radius:0; outline:none; color:#f9fbff; font:400 1.75cqw "Segoe UI Variable","Segoe UI",system-ui,sans-serif; padding:0 2.35cqw .15cqw; letter-spacing:-.018cqw; caret-color:#d9f0ff; }
 input::placeholder { color:#cad6e7; opacity:1 }
 input::selection { background:#afd8fb; color:#132434 }
 button[hidden],input[hidden] { display:none }
+#error { margin:0 }
 .sr-only { position:absolute; overflow:hidden; white-space:nowrap; width:1px; height:1px; clip-path:inset(50%); }
 </style>
 </head>
@@ -58,9 +59,10 @@ const host=window.chrome.webview;
 const initial=JSON.parse(new TextDecoder().decode(Uint8Array.from(atob('DATA_INITIAL'),c=>c.charCodeAt(0))));
 const ui={...base,reduced:reduced.matches,granted:initial.granted,denied:initial.denied};
 let saving=false,boarding=false;
-let buttonsFor=-1,busy=true,seqStart=now(),lastTime=seqStart,introStart=seqStart,move=null;
+let buttonsFor=-1,busy=true,seqStart=now(),lastTime=-1,introStart=seqStart,move=null;
 let hover='',pressAt=-10,typeAt=-10,hideAt=-10,effectAt=-10,forcedFrame=true;
 let setting={},tweens={},composing=false,pending=false,gate=null,retreat=null;
+let doneSent=false,landTimer=0,dprMedia=null,watchedDpr=0;
 function fadeName(to,t){
   gate={from:ui.reveal,to,t,sec:ui.reduced?.001:(to?.44:.145)};
 }
@@ -88,13 +90,24 @@ function hideAmount(t){
   }
   return between(t-hideAt,0,.49)-between(t-hideAt,.87,1.41);
 }
-const readName=()=>get('name').value.replace(/[\u0000-\u001f\u007f-\u009f\u2028-\u2029\u202a-\u202e\u2066-\u2069]/g,'');
+const readName=()=>get('name').value.replace(/[\u0000-\u001f\u007f-\u009f\u061c\u200b\u200e\u200f\u2028-\u2029\u202a-\u202e\u2066-\u2069\ufeff]/g,'');
+function onDpr(){watchedDpr=0;size();}
+function watchDpr(){
+  const dpr=devicePixelRatio||1;
+  if(watchedDpr===dpr)return;
+  dprMedia?.removeEventListener('change',onDpr);
+  watchedDpr=dpr;
+  dprMedia=matchMedia(`(resolution: ${dpr}dppx)`);
+  dprMedia.addEventListener('change',onDpr,{once:true});
+}
 function size(){
+  watchDpr();
+  const r=get('stage').getBoundingClientRect();
+  if(!innerWidth||!innerHeight||!r.width||!r.height)return;
   const quality=Math.min(Math.sqrt(5000000/(innerWidth*innerHeight)),devicePixelRatio||1);
   canvas.width=Math.max(1,Math.round(innerWidth*quality));canvas.height=Math.max(1,Math.round(innerHeight*quality));
   // The DOM hit areas and canvas use the same inset artboard, even at a
   // fractional display scale. Keep the escape action at the screen edge.
-  const r=get('stage').getBoundingClientRect();
   ui.frame={left:r.left/innerWidth,top:r.top/innerHeight,width:r.width/innerWidth,height:r.height/innerHeight};
   rects.skip[0]=1353+1600*r.left/r.width;
   rects.skip[1]=37-900*r.top/r.height;
@@ -105,6 +118,26 @@ function size(){
 size();
 addEventListener('resize',size);
 reduced.addEventListener('change',e=>{ui.reduced=e.matches;forcedFrame=true;});
+function postDone(){
+  if(doneSent)return;
+  doneSent=true;
+  clearTimeout(landTimer);landTimer=0;
+  host.postMessage({kind:'done',sky:ui.reduced?'':skyFrame()});
+}
+function finishLanding(){
+  if(buttonsFor===6){postDone();return;}
+  if(move?.target!==6)return;
+  ui.step=6;ui.skipAlpha=1;ui.press=0;ui.hide=0;ui.effect=0;
+  busy=false;move=null;
+  if(!ui.reduced&&!skyFrame())paint(now()-seqStart,ui);
+  showControls(6);
+  postDone();
+}
+document.addEventListener('visibilitychange',()=>{
+  if(!document.hidden){forcedFrame=true;return;}
+  if(buttonsFor===6)postDone();
+  else if(move?.target===6&&now()-move.t>=move.duration)finishLanding();
+});
 function changedName(){
   ui.name=readName();
   typeAt=now();pending=!!ui.name.trim();forcedFrame=true;
@@ -114,11 +147,12 @@ function changedName(){
 function reset(clear){
   if(clear){
     get('name').value=ui.name=ui.settled=initial.name;ui.reveal=Number(!!ui.name);
-    gate=null;pending=composing=false;typeAt=-10;retreat=null;
+    composing=false;
     get('status').textContent='';
     for(const k of keys){setting[k]=initial[k];ui[k]=Number(initial[k]);get(k).setAttribute('aria-checked',String(setting[k]));}
     tweens={};
   }
+  pending=false;gate=null;typeAt=-10;
   move=null;introStart=now();busy=true;hideAt=effectAt=pressAt=-10;retreat=null;ui.hide=0;
   showControls(-1);
   get('title').textContent=headings[0];
@@ -135,15 +169,23 @@ function showControls(i){
   if(i===3)get('status').textContent='Choose what the dock does. The preview responds to each switch.';
   if(i===4)get('status').textContent=setting.notify?'Maya. See you at 7?':'Notifications are off.';
   if(i===5)get('status').textContent=setting.win?'Press the Windows key to open Glint.':'Click the center of the dock to open Glint.';
-  if(i===6)requestAnimationFrame(()=>host.postMessage({kind:'done',sky:ui.reduced?'':skyFrame()}));
+  if(i===6){
+    clearTimeout(landTimer);
+    landTimer=setTimeout(postDone,120);
+    requestAnimationFrame(postDone);
+  }
   forcedFrame=true;
 }
 function goto(target){
   if(busy)return;
   if(target===1){reset(false);return;}
-  const from=buttonsFor;
+  const from=buttonsFor<0?ui.step:buttonsFor;
   busy=true;
   move={from,target,t:now(),duration:ui.reduced?.03:target===6?.99:.76};
+  if(target===6){
+    clearTimeout(landTimer);
+    landTimer=setTimeout(finishLanding,Math.ceil((move.duration+.5)*1000));
+  }
   retract(now());effectAt=-10;ui.press=0;
   if(pending&&target>2){ui.settled=ui.name;pending=false;fadeName(1,now());}
   showControls(-1);
@@ -184,6 +226,7 @@ host.addEventListener('message',ev=>{
     tweens={};gate=null;pending=false;
     for(const k of keys)ui[k]=Number(setting[k]=reply[k]);
     ui.settled=ui.name=reply.name;
+    busy=false;move=null;
     goto(5);
   }else{
     get('error').textContent=reply.message||'Couldn’t save your settings. Try again.';
@@ -210,7 +253,9 @@ for(const el of controls){
    el.addEventListener('pointerenter',()=>{hover=el.id;forcedFrame=true;});
    el.addEventListener('pointerleave',()=>{if(hover===el.id)hover='';forcedFrame=true;});
    if(el.id!=='name'){
-     el.addEventListener('pointerdown',()=>{if(el.id==='go'||el.id==='finish')pressAt=now();});
+     el.addEventListener('focus',()=>{forcedFrame=true;});
+     el.addEventListener('blur',()=>{forcedFrame=true;});
+     el.addEventListener('pointerdown',()=>{if(!busy&&!saving&&!boarding&&(el.id==='go'||el.id==='finish'))pressAt=now();});
      el.addEventListener('click',()=>act(el.id));
    }
 }
@@ -222,7 +267,8 @@ get('name').addEventListener('blur',()=>{ui.focus=false;forcedFrame=true;});
 addEventListener('keydown',ev=>{
   if(ev.metaKey||ev.ctrlKey||ev.altKey||ev.repeat||ev.isComposing)return;
   if(busy){
-    if(!move&&['Enter',' '].includes(ev.key)){introStart=now()-4.07;ev.preventDefault();}
+    if(!move&&ev.key==='Escape'){ev.preventDefault();save(true);return;}
+    if(!move&&['Enter',' '].includes(ev.key)){introStart=Math.min(introStart,now()-4.07);forcedFrame=true;ev.preventDefault();}
     return;
   }
   if(ev.key==='Escape'){ev.preventDefault();act(buttonsFor===5?'finish':'skip');return;}
@@ -232,44 +278,43 @@ addEventListener('keydown',ev=>{
 });
 get('stage').addEventListener('click',ev=>{
   if(ev.target.id!=='stage')return;
-  if(busy&&!move)introStart=now()-4.07;
+  if(busy&&!move){introStart=Math.min(introStart,now()-4.07);forcedFrame=true;}
 });
-function draw(ms){
-  const t=ms/1000,age=t-seqStart;
-  requestAnimationFrame(draw);
-  if(document.hidden||t<lastTime||buttonsFor===6)return;
-  if(!forcedFrame&&!busy&&!gate&&!pending&&!retreat&&!Object.keys(tweens).length&&t-effectAt>1.7&&t-hideAt>1.45&&t-pressAt>.18){
-    if(ui.reduced||t-lastTime<1/32)return;
-  }
-  lastTime=t;forcedFrame=false;
-  if(busy){
-    if(move){
-      const k=clamp((t-move.t)/move.duration);
-      if(move.target-move.from>1){
-        if(k<.5){ui.step=move.from;ui.skipAlpha=1-smooth(k*2);}
-        else{ui.step=move.target;ui.skipAlpha=smooth(k*2-1);}
-      } else if(move.target===6)ui.step=5+k;
-      else ui.step=move.from+(move.target-move.from)*smooth(k);
-      if(k>=1){busy=false;showControls(move.target);move=null;ui.skipAlpha=1;}
-    } else {
-      const dt=t-introStart;
-      ui.step=ui.reduced?(dt>=4.15?2:dt>=1.88?1:0):intro(Math.max(0,dt));
-      if(ui.step>=1&&ui.step<2&&get('title').textContent!==headings[1])get('title').textContent=headings[1];
-      if(ui.step>=2){busy=false;showControls(2);}
+function draw(){
+  if(buttonsFor===6)return;
+  const t=now(),age=t-seqStart;
+  if(!document.hidden&&t>=lastTime&&(forcedFrame||busy||gate||pending||retreat||Object.keys(tweens).length||t-effectAt<=1.7||t-hideAt<=1.45||t-pressAt<=.18||(!ui.reduced&&t-lastTime>=1/32))){
+    lastTime=t;forcedFrame=false;
+    if(busy){
+      if(move){
+        const k=clamp((t-move.t)/move.duration);
+        if(move.target-move.from>1){
+          if(k<.5){ui.step=move.from;ui.skipAlpha=1-smooth(k*2);}
+          else{ui.step=move.target;ui.skipAlpha=smooth(k*2-1);}
+        } else if(move.target===6)ui.step=5+k;
+        else ui.step=move.from+(move.target-move.from)*smooth(k);
+        if(k>=1){busy=false;showControls(move.target);move=null;ui.skipAlpha=1;}
+      } else {
+        const dt=t-introStart;
+        ui.step=ui.reduced?(dt>=4.15?2:dt>=1.88?1:0):intro(Math.max(0,dt));
+        if(ui.step>=1&&ui.step<2&&get('title').textContent!==headings[1])get('title').textContent=headings[1];
+        if(ui.step>=2){busy=false;showControls(2);}
+      }
     }
-  }
-  for(const k of keys)if(tweens[k]){
-    const a=tweens[k],q=clamp((t-a.t)/a.dur);ui[k]=a.from+(a.to-a.from)*smooth(q);
-    if(q>=1)delete tweens[k];
-  }
-  previewName(t);
-  ui.hover=hover||(document.activeElement?.matches('button:focus-visible')?document.activeElement.id:'');
+    for(const k of keys)if(tweens[k]){
+      const a=tweens[k],q=clamp((t-a.t)/a.dur);ui[k]=a.from+(a.to-a.from)*smooth(q);
+      if(q>=1)delete tweens[k];
+    }
+    previewName(t);
+    ui.hover=hover||(document.activeElement?.matches('button:focus-visible')?document.activeElement.id:'');
 
-  ui.press=ui.reduced?0:Math.sin(Math.PI*clamp((t-pressAt)/.17));
-  ui.hide=hideAmount(t);
-  ui.effect=between(t-effectAt,0,.36)-between(t-effectAt,1.22,1.67);
-  ui.intro=Math.max(0,t-introStart);
-  paint(age,ui);
+    ui.press=ui.reduced?0:Math.sin(Math.PI*clamp((t-pressAt)/.17));
+    ui.hide=hideAmount(t);
+    ui.effect=between(t-effectAt,0,.36)-between(t-effectAt,1.22,1.67);
+    ui.intro=Math.max(0,t-introStart);
+    paint(age,ui);
+  }
+  if(buttonsFor!==6)requestAnimationFrame(draw);
 }
 reset(true);requestAnimationFrame(draw);host.postMessage({kind:'ready'});
 })().catch(()=>{window.chrome.webview.postMessage({kind:'failed'});});

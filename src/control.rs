@@ -96,22 +96,32 @@ impl App {
                     if !mixer {
                         sound.apps = std::mem::take(&mut q.sound.apps);
                     }
-                    tray |= sound.output != q.sound.output;
+                    let tray_before = (
+                        panel::sound_icon(q),
+                        q.sound.output.as_ref().map(|l| l.muted),
+                    );
+                    let output_changed = sound.output != q.sound.output;
                     let mic_changed = sound.mic != q.sound.mic;
                     let apps_changed = if !mixer {
                         false
                     } else {
                         sound.apps != q.sound.apps || !q.mixer_ready
                     };
-                    redraw |= match q.page {
-                        Sound => tray || mic_changed || !q.sound_ready,
-                        Main => tray || !q.sound_ready,
-                        Mixer => apps_changed,
-                        _ => false,
-                    };
+                    let sound_was_ready = q.sound_ready;
                     q.sound = sound;
                     q.sound_ready = true;
                     q.mixer_ready |= mixer;
+                    let tray_after = (
+                        panel::sound_icon(q),
+                        q.sound.output.as_ref().map(|l| l.muted),
+                    );
+                    tray |= tray_before != tray_after;
+                    redraw |= match q.page {
+                        Sound => output_changed || mic_changed || !sound_was_ready,
+                        Main => output_changed || !sound_was_ready,
+                        Mixer => apps_changed,
+                        _ => false,
+                    };
                 }
                 Update::Light(level, error) => {
                     note = error.or(note);
@@ -209,7 +219,11 @@ impl App {
         Ok(())
     }
     pub fn quick_page(&mut self, page: Page, origin: Box2) -> Result<()> {
-        self.end_drag();
+        if self.drag.take().is_some() {
+            unsafe {
+                let _ = ReleaseCapture();
+            }
+        }
         self.s.quick.mixer_from_sound =
             page == Mixer && self.in_controls() && self.s.quick.page == Sound;
         self.s.quick.set_page(page);
@@ -230,25 +244,37 @@ impl App {
             let Edit::Level(level) = edit else {
                 return Ok(());
             };
-            if q.light.is_none() || q.light == Some(level) {
+            let prev = q.light;
+            if prev.is_none() || prev == Some(level) {
                 return Ok(());
             }
             q.light = Some(level);
-            self.devices
+            let sent = self
+                .devices
                 .as_mut()
-                .is_none_or(|d| d.light(Some(level), streaming))
+                .is_none_or(|d| d.light(Some(level), streaming));
+            if !sent {
+                q.light = prev;
+            }
+            sent
         } else {
             if let Edit::Level(n) = edit {
                 if q.level(ch) == Some(n) {
                     return Ok(());
                 }
             }
+            let prev_sound = q.sound.clone();
             let Some(id) = q.sound.edit(ch, edit) else {
                 return Ok(());
             };
-            self.devices
+            let sent = self
+                .devices
                 .as_mut()
-                .is_none_or(|d| d.audio(true, q.page == Mixer, streaming, Some((ch, id, edit))))
+                .is_none_or(|d| d.audio(true, q.page == Mixer, streaming, Some((ch, id, edit))));
+            if !sent {
+                q.sound = prev_sound;
+            }
+            sent
         };
         if !ok {
             return self.message("Device unavailable. Try Windows settings.");

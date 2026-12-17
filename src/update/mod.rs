@@ -11,12 +11,17 @@ use std::{
     env, fs,
     path::PathBuf,
     process::{self, Child, Command},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const PERIOD: Duration = Duration::from_secs(15 * 60);
+const HANDOFF_LIMIT: Duration = Duration::from_secs(70);
 const META: &str = "windows-x64.json";
 const MSI: &str = "Glint-Windows11-x64.msi";
 const HELPER: &str = "GlintUpdate.exe";
@@ -67,6 +72,20 @@ fn report(result: Option<Manifest>) -> ! {
 struct Prepared {
     folder: PathBuf,
     child: Option<Child>,
+    spawned: Option<Instant>,
+    committed: bool,
+}
+impl Drop for Prepared {
+    fn drop(&mut self) {
+        if self.committed {
+            return;
+        }
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        install::remove_stage(&self.folder);
+    }
 }
 impl Prepared {
     fn advance(&mut self) -> Option<bool> {
@@ -74,8 +93,12 @@ impl Prepared {
             if helper.try_wait().ok()?.is_some() {
                 return None;
             }
+            if self.spawned.is_some_and(|at| at.elapsed() > HANDOFF_LIMIT) {
+                return None;
+            }
             if self.folder.join("ready").is_file() {
                 fs::File::create_new(self.folder.join("commit")).ok()?;
+                self.committed = true;
                 return Some(true);
             }
         } else {
@@ -87,37 +110,58 @@ impl Prepared {
                     .spawn()
                     .ok()?,
             );
+            self.spawned = Some(Instant::now());
         }
         Some(false)
     }
 }
-fn prepare() -> Option<Prepared> {
+fn prepare(cancel: &AtomicBool) -> Option<Prepared> {
     install::clean();
-    if !install::registered_for_updates() {
+    if cancel.load(Ordering::Acquire) || !install::registered_for_updates() {
         return None;
     }
     let feed = Feed::connect()?;
+    if cancel.load(Ordering::Acquire) {
+        return None;
+    }
     let (m, bytes) = feed.latest()?;
-    if !m.newer() || install::cooling_down(&m) {
+    if cancel.load(Ordering::Acquire) || !m.newer() || install::cooling_down(&m) {
         return None;
     }
     let msi = feed.package(&m)?;
+    if cancel.load(Ordering::Acquire) {
+        return None;
+    }
     let dir = install::new_stage()?;
-    let exe = env::current_exe().ok()?;
-    fs::write(dir.join(META), bytes).ok()?;
-    fs::write(dir.join(MSI), msi).ok()?;
-    fs::copy(&exe, dir.join(HELPER)).ok()?;
-    #[cfg(target_env = "gnu")]
-    fs::copy(exe.parent()?.join(LOADER), dir.join(LOADER)).ok()?;
-    Some(Prepared {
+    let prepared = Prepared {
         folder: dir,
         child: None,
-    })
+        spawned: None,
+        committed: false,
+    };
+    let exe = env::current_exe().ok()?;
+    fs::write(prepared.folder.join(META), bytes).ok()?;
+    fs::write(prepared.folder.join(MSI), msi).ok()?;
+    fs::copy(&exe, prepared.folder.join(HELPER)).ok()?;
+    #[cfg(target_env = "gnu")]
+    fs::copy(exe.parent()?.join(LOADER), prepared.folder.join(LOADER)).ok()?;
+    if cancel.load(Ordering::Acquire) {
+        return None;
+    }
+    Some(prepared)
+}
+
+struct RunGuard(Arc<AtomicBool>);
+impl Drop for RunGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
 }
 
 pub struct Manager {
     next: Instant,
-    job: Option<JoinHandle<Option<Prepared>>>,
+    job: Option<(JoinHandle<Option<Prepared>>, Arc<AtomicBool>)>,
+    running: Arc<AtomicBool>,
     pending: Option<Prepared>,
 }
 impl Default for Manager {
@@ -125,6 +169,7 @@ impl Default for Manager {
         Self {
             next: Instant::now() + Duration::from_secs(12),
             job: None,
+            running: Arc::new(AtomicBool::new(false)),
             pending: None,
         }
     }
@@ -132,21 +177,34 @@ impl Default for Manager {
 impl Manager {
     pub fn reset(&mut self) {
         self.pending = None;
-        self.job = None;
+        if let Some((_, cancel)) = self.job.take() {
+            cancel.store(true, Ordering::Release);
+        }
         self.next = Instant::now();
     }
     // The helper never installs unless it has received a commit from a quiet
     // dock and observed the original process exit. Cancelling leaves no commit.
     pub fn poll(&mut self, safe: bool) -> bool {
         let now = Instant::now();
-        if self.job.as_ref().is_some_and(|job| job.is_finished()) {
-            self.pending = self.job.take().and_then(|j| j.join().ok().flatten());
+        if self.job.as_ref().is_some_and(|(job, _)| job.is_finished()) {
+            let pending = self.job.take().and_then(|(j, cancel)| {
+                let result = j.join().ok().flatten();
+                if cancel.load(Ordering::Acquire) {
+                    None
+                } else {
+                    result
+                }
+            });
+            self.pending = pending;
             self.next = now + PERIOD;
         }
         if let Some(pending) = &mut self.pending {
             if safe {
                 match pending.advance() {
-                    Some(true) => return true,
+                    Some(true) => {
+                        self.pending = None;
+                        return true;
+                    }
                     None => {
                         self.pending = None;
                         self.next = now + Duration::from_secs(60);
@@ -154,12 +212,21 @@ impl Manager {
                     _ => (),
                 }
             }
-        } else if self.job.is_none() && now >= self.next {
+        } else if self.job.is_none() && !self.running.load(Ordering::Acquire) && now >= self.next {
             self.next = now + PERIOD;
-            self.job = thread::Builder::new()
+            let cancel = Arc::new(AtomicBool::new(false));
+            self.running.store(true, Ordering::Release);
+            let running = self.running.clone();
+            let cancel_worker = cancel.clone();
+            match thread::Builder::new()
                 .name("glint-updates".into())
-                .spawn(prepare)
-                .ok();
+                .spawn(move || {
+                    let _guard = RunGuard(running);
+                    prepare(&cancel_worker)
+                }) {
+                Ok(handle) => self.job = Some((handle, cancel)),
+                Err(_) => self.running.store(false, Ordering::Release),
+            }
         }
         false
     }

@@ -39,6 +39,7 @@ const TINT: &[(f32, u32)] = &[
 struct Gaussian {
     input: IGraphicsEffectSource,
     sigma: f32,
+    speed: bool,
 }
 impl IGraphicsEffectSource_Impl for Gaussian_Impl {}
 impl IGraphicsEffect_Impl for Gaussian_Impl {
@@ -65,9 +66,14 @@ impl IGraphicsEffectD2D1Interop_Impl for Gaussian_Impl {
         Ok(3)
     }
     fn GetProperty(&self, index: u32) -> Result<IPropertyValue> {
+        let mode = if self.speed {
+            D2D1_GAUSSIANBLUR_OPTIMIZATION_SPEED
+        } else {
+            D2D1_GAUSSIANBLUR_OPTIMIZATION_BALANCED
+        };
         match index {
             0 => PropertyValue::CreateSingle(self.sigma)?,
-            1 => PropertyValue::CreateUInt32(D2D1_GAUSSIANBLUR_OPTIMIZATION_BALANCED.0 as u32)?,
+            1 => PropertyValue::CreateUInt32(mode.0 as u32)?,
             2 => PropertyValue::CreateUInt32(D2D1_BORDER_MODE_HARD.0 as u32)?,
             _ => return Err(Error::from(E_INVALIDARG)),
         }
@@ -100,6 +106,7 @@ fn blur(scene: &Scene, source: &CompositionBrush) -> Result<CompositionMaskBrush
     let effect: IGraphicsEffect = Gaussian {
         input: input.cast()?,
         sigma: (9. * scene.scale).clamp(5., 24.),
+        speed: false,
     }
     .into();
     let ink = comp.CreateEffectFactory(&effect)?.CreateBrush()?;
@@ -108,6 +115,65 @@ fn blur(scene: &Scene, source: &CompositionBrush) -> Result<CompositionMaskBrush
     blend.SetSource(&ink)?;
     blend.SetMask(&gradient(scene, MASK)?)?;
     Ok(blend)
+}
+/// Full-screen GPU-composited desktop blur + tint for modal overlays.
+/// Allocates zero Direct2D bitmaps and falls back cleanly if transparency is off.
+pub unsafe fn full_blur(
+    scene: &Scene,
+    hwnd: HWND,
+    sigma: f32,
+    tint: u32,
+    fallback_tint: u32,
+) -> Result<ContainerVisual> {
+    let comp = &scene.comp;
+    let root = comp.CreateContainerVisual()?;
+    root.SetRelativeSizeAdjustment(v(1., 1.))?;
+    let host = DwmSetWindowAttribute(
+        hwnd,
+        DWMWA_USE_HOSTBACKDROPBRUSH,
+        (&1u32 as *const u32).cast(),
+        4,
+    )
+    .and_then(|_| comp.CreateHostBackdropBrush())
+    .and_then(|b| b.cast::<CompositionBrush>());
+    let blurred = if let Ok(src) = host {
+        let input = CompositionEffectSourceParameter::Create(h!("Desktop"))?;
+        let effect: IGraphicsEffect = Gaussian {
+            input: input.cast()?,
+            sigma: sigma.clamp(6., 32.),
+            speed: true,
+        }
+        .into();
+        if let Ok(brush) = comp
+            .CreateEffectFactory(&effect)
+            .and_then(|f| f.CreateBrush())
+        {
+            if brush.SetSourceParameter(h!("Desktop"), &src).is_ok() {
+                let plate = comp.CreateSpriteVisual()?;
+                plate.SetRelativeSizeAdjustment(v(1., 1.))?;
+                plate.SetBrush(&brush)?;
+                root.Children()?.InsertAtTop(&plate)?;
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    let shade = comp.CreateSpriteVisual()?;
+    shade.SetRelativeSizeAdjustment(v(1., 1.))?;
+    shade.SetBrush(
+        &comp.CreateColorBrushWithColor(dock_shape::color(if blurred {
+            tint
+        } else {
+            fallback_tint
+        }))?,
+    )?;
+    root.Children()?.InsertAtTop(&shade)?;
+    Ok(root)
 }
 fn band(
     scene: &Scene,
@@ -118,12 +184,12 @@ fn band(
     root.SetSize(size)?;
     if let Some(src) = source {
         let body = scene.comp.CreateSpriteVisual()?;
-        body.SetSize(size)?;
+        body.SetRelativeSizeAdjustment(v(1., 1.))?;
         body.SetBrush(&blur(scene, src)?)?;
         root.Children()?.InsertAtTop(&body)?;
     }
     let ink = scene.comp.CreateSpriteVisual()?;
-    ink.SetSize(size)?;
+    ink.SetRelativeSizeAdjustment(v(1., 1.))?;
     ink.SetBrush(&gradient(scene, TINT)?)?;
     root.Children()?.InsertAtTop(&ink)?;
     Ok(root)
@@ -165,6 +231,9 @@ impl Arrival {
         }
         let w = frame.right - frame.left;
         let h = frame.bottom - frame.top;
+        if w <= 0 || h <= 0 {
+            return Err(Error::from(E_INVALIDARG));
+        }
         let layer = scene.texture(b(0., 0., 160., 90.), 0., 1. / scene.scale, None)?;
         scene.remove(&layer);
         scene.paint(&layer, |c| c.image(sky, layer.bounds))?;
@@ -305,12 +374,14 @@ impl Veil {
             unsafe {
                 let mut r = RECT::default();
                 GetWindowRect(self.dock, &mut r)?;
+                let w = (r.right - r.left).max(1);
+                self.root.SetSize(v(w as f32, self.height as f32))?;
                 SetWindowPos(
                     self.pane.0,
                     Some(self.dock),
                     r.left,
                     r.bottom - self.height,
-                    r.right - r.left,
+                    w,
                     self.height,
                     SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW,
                 )?;

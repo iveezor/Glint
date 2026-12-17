@@ -236,6 +236,13 @@ pub(super) struct Pill {
     art: ShapeVisual,
     compact: SpriteVisual,
     fill: CompositionSpriteShape,
+    glow_visual: SpriteVisual,
+    glow_clip: RefCell<CompositionGeometricClip>,
+    glow_brush: CompositionRadialGradientBrush,
+    rim_visual: ShapeVisual,
+    rim_shape: CompositionSpriteShape,
+    glow_active: Cell<bool>,
+    last_cursor: Cell<Option<(f32, f32)>>,
     profile: Cell<Profile>,
     viewport: Cell<Box2>,
 }
@@ -260,15 +267,47 @@ impl Pill {
         let art = comp.CreateShapeVisual()?;
         let fill = comp.CreateSpriteShapeWithGeometry(&path)?;
         fill.SetFillBrush(&nightfall::finish(comp, false)?)?;
-        fill.SetStrokeBrush(&nightfall::finish(comp, true)?)?;
-        fill.SetStrokeThickness(0.74)?;
         art.Shapes()?.Append(&fill)?;
+
+        let glow_brush = comp.CreateRadialGradientBrush()?;
+        glow_brush.SetMappingMode(CompositionMappingMode::Absolute)?;
+        let stops = glow_brush.ColorStops()?;
+        for (pos, argb) in [
+            (0., 0x5cc4f8ff),
+            (0.4, 0x3282c2ff),
+            (0.74, 0x1ab28eff),
+            (1., 0x00ffffff),
+        ] {
+            stops.Append(&comp.CreateColorGradientStopWithOffsetAndColor(pos, color(argb))?)?;
+        }
+        let glow_clip = comp.CreateGeometricClipWithGeometry(&path)?;
+        let glow_visual = comp.CreateSpriteVisual()?;
+        glow_visual.SetClip(&glow_clip)?;
+        glow_visual.SetBrush(&glow_brush)?;
+        glow_visual.SetOpacity(0.)?;
+
+        let rim_visual = comp.CreateShapeVisual()?;
+        let rim_shape = comp.CreateSpriteShapeWithGeometry(&path)?;
+        rim_shape.SetStrokeBrush(&nightfall::finish(comp, true)?)?;
+        rim_shape.SetStrokeThickness(0.74)?;
+        rim_visual.Shapes()?.Append(&rim_shape)?;
+
+        let art_kids = art.Children()?;
+        art_kids.InsertAtTop(&glow_visual)?;
+        art_kids.InsertAtTop(&rim_visual)?;
         parent.Children()?.InsertAtBottom(&art)?;
         let pill = Self {
             path: RefCell::new(path),
             art,
             compact: compact.clone(),
             fill,
+            glow_visual,
+            glow_clip: RefCell::new(glow_clip),
+            glow_brush,
+            rim_visual,
+            rim_shape,
+            glow_active: Cell::new(false),
+            last_cursor: Cell::new(None),
             profile: Cell::new(profile),
             viewport: Cell::new(Box2::default()),
         };
@@ -302,6 +341,10 @@ impl Pill {
             self.art.SetOffset(xyz(left, top, 0.))?;
             self.art.SetSize(v(area.w, area.h))?;
             self.fill.SetOffset(v(-left, -top))?;
+            self.glow_visual.SetSize(v(area.w, area.h))?;
+            self.glow_clip.borrow().SetOffset(v(-left, -top))?;
+            self.rim_visual.SetSize(v(area.w, area.h))?;
+            self.rim_shape.SetOffset(v(-left, -top))?;
             self.viewport.set(area);
         }
         Ok(())
@@ -323,7 +366,12 @@ impl Pill {
                 let rest = comp.CreatePathGeometry()?;
                 rest.SetPath(&target)?;
                 let clip = comp.CreateGeometricClipWithGeometry(&rest)?;
+                let glow_clip = comp.CreateGeometricClipWithGeometry(&rest)?;
+                glow_clip.SetOffset(v(-next_view.x, -next_view.y))?;
                 self.fill.SetGeometry(&rest)?;
+                self.glow_visual.SetClip(&glow_clip)?;
+                self.glow_clip.replace(glow_clip);
+                self.rim_shape.SetGeometry(&rest)?;
                 self.compact.SetClip(&clip)?;
                 self.path.replace(rest);
                 return Ok(());
@@ -409,6 +457,11 @@ impl Pill {
         clip.SetOffset(v(-rect.x, -rect.y))?;
         l.node.SetClip(&clip)?;
         let p = self.profile.get();
+        if self.glow_active.replace(false) {
+            self.last_cursor.set(None);
+            self.glow_visual.StopAnimation(h!("Opacity"))?;
+            self.glow_visual.SetOpacity(0.)?;
+        }
         if p.panel.is_none() {
             self.label(comp, false, duration)?;
         }
@@ -433,8 +486,60 @@ impl Pill {
         }
         Ok(())
     }
+    pub(super) fn track_glow(&self, scene: &Scene, local: (f32, f32)) -> Result<()> {
+        let p = self.profile.get();
+        if p.panel.is_some() {
+            return self.clear_glow(scene);
+        }
+        let view = self.viewport.get();
+        let min_x = (p.w - p.visible).max(0.);
+        let lx = local.0.clamp(min_x, p.w);
+        let ly = local.1.clamp(-14., p.h);
+        if !scene.motion {
+            let cx = p.w - p.visible * 0.5 - view.x;
+            let cy = p.h * 0.5 - view.y;
+            self.glow_brush.SetEllipseCenter(v(cx, cy))?;
+            self.glow_brush.SetEllipseRadius(v(66. * 1.05, 34.))?;
+            self.glow_brush.SetGradientOriginOffset(v(0., 0.))?;
+        } else {
+            let (vx, vy) = self.last_cursor.get().map_or((0., 0.), |(px, py)| {
+                ((lx - px).clamp(-18., 18.), (ly - py).clamp(-18., 18.))
+            });
+            self.last_cursor.set(Some((lx, ly)));
+            let rx = 66. * (1.05 + vx.abs() * 0.035);
+            let ry = 34. * (1.0 + vy.abs() * 0.03);
+            self.glow_brush
+                .SetEllipseCenter(v(lx - view.x, ly - view.y))?;
+            self.glow_brush.SetEllipseRadius(v(rx, ry))?;
+            self.glow_brush
+                .SetGradientOriginOffset(v(-vx * 0.55, -vy * 0.55))?;
+        }
+        if !self.glow_active.replace(true) {
+            scene.alpha(&self.glow_visual, 1., 140)?;
+        }
+        Ok(())
+    }
+    pub(super) fn clear_glow(&self, scene: &Scene) -> Result<()> {
+        self.last_cursor.set(None);
+        if self.glow_active.replace(false) {
+            scene.alpha(&self.glow_visual, 0., 140)?;
+        }
+        Ok(())
+    }
 }
 impl Layer {
+    pub fn track_glow(&self, scene: &Scene, local: (f32, f32)) -> Result<()> {
+        if let Some(p) = &self.skin {
+            p.track_glow(scene, local)?;
+        }
+        Ok(())
+    }
+    pub fn clear_glow(&self, scene: &Scene) -> Result<()> {
+        if let Some(p) = &self.skin {
+            p.clear_glow(scene)?;
+        }
+        Ok(())
+    }
     pub fn holding_panel(&self) -> bool {
         self.skin
             .as_ref()

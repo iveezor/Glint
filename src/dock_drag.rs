@@ -194,7 +194,7 @@ impl App {
             self.preview_press = None;
             self.v.drop_peek();
             self.v.lift(None)?;
-            self.v.apps_hover.clear()?;
+            self.v.apps.clear_glow(&self.v.scene)?;
             let held = &self.v.icons[d.from];
             self.v.scene.raise(held)?;
             self.v.scene.magnify(held, 1.05, 72)?;

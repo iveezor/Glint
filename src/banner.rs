@@ -15,12 +15,16 @@ const ARRIVE_MS: i64 = 285;
 const RETURN_MS: i64 = 340;
 const STACK_MS: i64 = 280;
 const MAX_STACK: usize = 3;
-// Receding poses behind the front pill (top-center anchored so width shrinks
-// symmetrically while each card peeks cleanly above the main media capsule).
+// Receding poses behind the front pill: (uniform scale, y offset, rest opacity).
+// Uniform scaling keeps endcaps mathematically circular while sleek ~2:1 steps
+// sit at full opacity (1.0) with progressively deeper obsidian fills so desktop
+// windows never bleed through the stacked deck.
 const STACK_POSES: [(f32, f32, f32); MAX_STACK] =
-    [(0.94, -8.0, 0.86), (0.88, -15.0, 0.64), (0.82, -21.0, 0.42)];
-const MARQUEE_LEFT_FADE: f32 = 8.;
-const MARQUEE_RIGHT_FADE: f32 = 14.;
+    [(0.93, -5.5, 1.0), (0.86, -10.5, 1.0), (0.79, -15.0, 1.0)];
+const MARQUEE_APP_GAP: f32 = 6.;
+const MARQUEE_LEFT_FADE: f32 = 14.;
+const MARQUEE_RIGHT_FADE: f32 = 16.;
+const MARQUEE_RIGHT_PAD: f32 = 42.;
 const MARQUEE_GAP: f32 = 36.;
 const MARQUEE_SPEED: f32 = 42.;
 const MARQUEE_DELAY_MS: i64 = 1000;
@@ -68,29 +72,33 @@ enum StackShift {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct TitleSpan {
+    static_w: f32,
     title_x: f32,
-    inner_w: f32,
     vp_x: f32,
     vp_w: f32,
 }
 
 fn title_span(pill_w: f32, app_label_w: f32) -> TitleSpan {
     let app_width = app_label_w.ceil().clamp(21., 95.) + 2.;
-    let title_x = 52. + app_width;
-    let right_edge = (pill_w - 39.).max(title_x + 16.);
-    let inner_w = (right_edge - title_x).max(16.);
-    let vp_x = (title_x - MARQUEE_LEFT_FADE).max(44.);
-    let vp_w = (right_edge - vp_x).max(24.);
+    // Bold app text ends at `44 + app_width` (`app_width` carries +2px pad).
+    // Leave a 6px blank buffer before the 14px left dissolve begins so moving
+    // glyphs never touch the app name, while resting text starts at full opacity.
+    let static_x = 56. + app_width;
+    let vp_x = 44. + app_width + MARQUEE_APP_GAP;
+    let title_x = vp_x + MARQUEE_LEFT_FADE;
+    let right_edge = (pill_w - MARQUEE_RIGHT_PAD).max(title_x + 16.);
+    let static_w = (right_edge - static_x).max(16.);
+    let vp_w = (right_edge - vp_x).max(32.);
     TitleSpan {
+        static_w,
         title_x,
-        inner_w,
         vp_x,
         vp_w,
     }
 }
 
 fn needs_marquee(text_w: f32, span: TitleSpan) -> bool {
-    text_w > span.inner_w + 1.
+    text_w > span.static_w + 1.
 }
 
 fn is_duplicate(queue: &VecDeque<Notice>, current: Option<&Notice>, n: &Notice) -> bool {
@@ -177,10 +185,10 @@ fn compact(c: &Canvas, n: &Notice, draw_title: bool) {
     let app_width = c.label_width(&n.app, 14).ceil().clamp(21., 95.) + 2.;
     c.bold(&n.app, b(46., 0., app_width, 41.), 14, WHITE);
     if draw_title {
-        let x = 52. + app_width;
+        let x = 56. + app_width;
         c.text(
             &n.title,
-            b(x, 0., (c.w - 37. - x).max(0.), 41.),
+            b(x, 0., (c.w - MARQUEE_RIGHT_PAD - x).max(0.), 41.),
             13,
             0xffd4dae5,
         );
@@ -193,16 +201,28 @@ fn compact(c: &Canvas, n: &Notice, draw_title: bool) {
 fn paint_stack_card(c: &Canvas, n: &Notice, slot: usize) {
     let a = b(0., 0., c.w, c.h);
     let timer = n.id.is_none();
-    let (tint, rim) = match (timer, slot) {
-        (true, 0) => (0x28ffb857, 0x3adeeeff),
-        (true, 1) => (0x1affb857, 0x2cdeeeff),
-        (true, _) => (0x12ffb857, 0x20deeeff),
-        (false, 0) => (0x2674bcff, 0x3adeeeff),
-        (false, 1) => (0x1874bcff, 0x2cdeeeff),
-        (false, _) => (0x1074bcff, 0x20deeeff),
+    // 100% opaque progressively deeper Nightfall obsidian fills erase `Scene::paint`'s
+    // automatic 1px `dock_shape::EDGE` border and block background window bleed-through.
+    let (stops, rim, sheen): (&[(f32, u32)], u32, u32) = match slot {
+        0 => (
+            &[(0., 0xff151e30), (0.58, 0xff0f1522), (1., 0xff191827)],
+            0x1fdeeeff,
+            if timer { 0x18ffb857 } else { 0x1674bcff },
+        ),
+        1 => (
+            &[(0., 0xff111827), (0.58, 0xff0c111c), (1., 0xff141421)],
+            0x15deeeff,
+            if timer { 0x10ffb857 } else { 0x0e74bcff },
+        ),
+        _ => (
+            &[(0., 0xff0d121e), (0.58, 0xff090d16), (1., 0xff10101b)],
+            0x0ddeeeff,
+            if timer { 0x08ffb857 } else { 0x0874bcff },
+        ),
     };
-    c.reflection(a, 21., (c.w * 0.5, 4.), (c.w * 0.46, 19.), tint);
-    c.border(inset(a, 0.5), 20.5, rim, 1.);
+    c.gradient(a, 21., stops);
+    c.reflection(a, 21., (c.w * 0.5, 2.), (c.w * 0.42, 14.), sheen);
+    c.border(inset(a, 0.375), 20.625, rim, 0.75);
 }
 
 pub fn detail(c: &Canvas, n: &Notice, a: Box2, h: &mut ui::Hits) {
@@ -636,14 +656,14 @@ impl View {
             StackShift::PushBack if animate && !resized && self.scene.motion => {
                 // Insert the displaced front alert at slot 0 starting from the
                 // front pill's exact pose so every existing card glides backward.
-                let start_op = if visible { 0.96 } else { 0. };
+                let start_op = if visible { 1. } else { 0. };
                 let card = self.spawn_stack_card(media, 1., 0., start_op)?;
                 self.notice_stack.insert(0, card);
                 if self.notice_stack.len() > want {
                     let evicted: Vec<_> = self.notice_stack.drain(want..).collect();
                     let mut iter = evicted.into_iter();
                     if let Some(first) = iter.next() {
-                        self.retire_stack_card(first, media.x, media.y - 25.5, 0.76, visible)?;
+                        self.retire_stack_card(first, media.x, media.y - 19.5, 0.73, visible)?;
                     }
                     for old in iter {
                         self.scene.remove(&old);
@@ -663,7 +683,7 @@ impl View {
                     }
                 }
                 while self.notice_stack.len() < want {
-                    let card = self.spawn_stack_card(media, 0.76, -25.5, 0.)?;
+                    let card = self.spawn_stack_card(media, 0.73, -19.5, 0.)?;
                     self.notice_stack.push(card);
                 }
             }
@@ -1124,13 +1144,15 @@ mod tests {
 
     #[test]
     fn marquee_viewport_smoothstep_mask_and_stack_poses_stay_bounded() {
-        let span = title_span(324., 54.);
-        // Viewport starts left of title_x by MARQUEE_LEFT_FADE so static rest text is 100% opaque.
+        let span = title_span(324., 94.); // long app name e.g. "Snipping Tool"
+                                          // Marquee viewport starts with explicit blank clearance after the app label,
+                                          // and resting text starts cleanly past the 14px left dissolve so it is 100% opaque.
+        assert!(span.vp_x >= 44. + 96. + MARQUEE_APP_GAP - 0.01);
         assert!((span.title_x - span.vp_x - MARQUEE_LEFT_FADE).abs() < 0.01);
-        assert!(span.vp_x + span.vp_w <= 324. - 39. + 0.01);
-        assert!(!needs_marquee(span.inner_w - 4., span));
-        assert!(!needs_marquee(span.inner_w + 0.5, span));
-        assert!(needs_marquee(span.inner_w + 2., span));
+        assert!(span.vp_x + span.vp_w <= 324. - MARQUEE_RIGHT_PAD + 0.01);
+        assert!(!needs_marquee(span.static_w - 4., span));
+        assert!(!needs_marquee(span.static_w + 0.5, span));
+        assert!(needs_marquee(span.static_w + 2., span));
         assert!(needs_marquee(420., span));
 
         // Smoothstep horizontal alpha mask feathers cleanly at both ends and stays 1.0 in the body.
@@ -1145,24 +1167,28 @@ mod tests {
             1.
         );
         let mut prev = 0.;
-        for i in 1..=8 {
+        for i in 1..=14 {
             let v = marquee_mask_alpha(i as f32, w, lp, MARQUEE_RIGHT_FADE);
             assert!((prev..=1.).contains(&v));
             prev = v;
         }
         let mut prev_r = 1.;
-        for i in 1..=14 {
+        for i in 1..=16 {
             let x = w - MARQUEE_RIGHT_FADE + i as f32;
             let v = marquee_mask_alpha(x, w, lp, MARQUEE_RIGHT_FADE);
             assert!((0.0..=prev_r).contains(&v));
             prev_r = v;
         }
 
-        // Stack poses shrink, rise within the 24-DIP region headroom, and fade monotonically.
+        // Stack poses shrink uniformly, step up sleekly within 16 DIPs, and stay 100% opaque at rest.
+        for &(sc, dy, op) in &STACK_POSES {
+            assert_eq!(op, 1.0);
+            assert!((-16.0..0.0).contains(&dy));
+            assert!((0.75..1.0).contains(&sc));
+        }
         for pair in STACK_POSES.windows(2) {
-            assert!(pair[0].0 > pair[1].0 && pair[1].0 > 0.75);
-            assert!(pair[0].1 > pair[1].1 && pair[1].1 >= -24.);
-            assert!(pair[0].2 > pair[1].2 && pair[1].2 > 0.3);
+            assert!(pair[0].0 > pair[1].0);
+            assert!(pair[0].1 > pair[1].1);
         }
     }
 }

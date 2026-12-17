@@ -335,14 +335,10 @@ pub struct Rollover {
     target: Option<Box2>,
     last_cursor: Option<(f32, f32)>,
     quit_tint: bool,
-    show_rim: bool,
 }
 impl Rollover {
     const STROKE: f32 = 1.25;
-    fn radius_for(a: Box2, show_rim: bool) -> f32 {
-        if !show_rim {
-            return 17.5f32.min(a.w.min(a.h) * 0.5);
-        }
+    fn radius_for(a: Box2) -> f32 {
         match a.h {
             169. => 19.,
             87. => 17.5,
@@ -360,6 +356,7 @@ impl Rollover {
             39. if a.w == 40. => 19.5,
             39. => 15.5,
             34. => 17.,
+            22. | 32. if a.w == a.h => a.w * 0.5,
             30. => 9.,
             28. if a.w > 40. => 10.,
             28. | 29. | 36. => a.w.min(a.h) * 0.5,
@@ -390,17 +387,6 @@ impl Rollover {
                 &self.rim_brush,
                 &[(0., 0xe6ffb4be), (0.42, 0x68ff6884), (1., 0x0aff8090)],
             )
-        } else if !self.show_rim {
-            Self::set_stops(
-                &self.comp,
-                &self.fill_brush,
-                &[
-                    (0., 0x5cc4f8ff),
-                    (0.4, 0x3282c2ff),
-                    (0.74, 0x1ab28eff),
-                    (1., 0x00ffffff),
-                ],
-            )
         } else {
             Self::set_stops(
                 &self.comp,
@@ -425,25 +411,14 @@ impl Rollover {
         }
     }
     pub fn new(scene: &Scene, parent: &Layer) -> Result<Self> {
-        Self::attach(scene, &parent.content.Children()?, true, None)
+        Self::attach(scene, &parent.content.Children()?)
     }
     /// Attach to the pill's clipped body so the rollover stays visible even
     /// while `media.content` fades out underneath a notification banner.
     pub fn new_on_body(scene: &Scene, parent: &Layer) -> Result<Self> {
-        Self::attach(scene, &parent.content.Parent()?.Children()?, true, None)
+        Self::attach(scene, &parent.content.Parent()?.Children()?)
     }
-    /// Pill-wide Liquid Prism Warp glow (no inner border ring) mounted inside
-    /// a pill's clipped body below its painted ink (used by the App Dock pill).
-    pub fn new_pill_glow(scene: &Scene, parent: &Layer) -> Result<Self> {
-        let children = parent.content.Parent()?.Children()?;
-        Self::attach(scene, &children, false, Some(&parent.content))
-    }
-    fn attach(
-        scene: &Scene,
-        children: &VisualCollection,
-        show_rim: bool,
-        below: Option<&SpriteVisual>,
-    ) -> Result<Self> {
+    fn attach(scene: &Scene, children: &VisualCollection) -> Result<Self> {
         let comp = scene.comp.clone();
         let shape = comp.CreateRoundedRectangleGeometry()?;
         let node = comp.CreateSpriteVisual()?;
@@ -460,15 +435,10 @@ impl Rollover {
         border_shape.SetStrokeBrush(&rim_brush)?;
         let border_visual = comp.CreateShapeVisual()?;
         border_visual.Shapes()?.Append(&border_shape)?;
-        border_visual.SetIsVisible(show_rim)?;
         node.Children()?.InsertAtTop(&border_visual)?;
 
         node.SetOpacity(0.)?;
-        if let Some(anchor) = below {
-            children.InsertBelow(&node, anchor)?;
-        } else {
-            children.InsertAtTop(&node)?;
-        }
+        children.InsertAtTop(&node)?;
         let rollover = Self {
             comp,
             node,
@@ -480,7 +450,6 @@ impl Rollover {
             target: None,
             last_cursor: None,
             quit_tint: false,
-            show_rim,
         };
         rollover.apply_palette()?;
         Ok(rollover)
@@ -501,20 +470,14 @@ impl Rollover {
     fn center_spotlight(&self, a: Box2) -> Result<()> {
         let cx = a.w * 0.5;
         let cy = a.h * 0.5;
-        let r = if self.show_rim {
-            (a.w.max(a.h) * 0.72).clamp(32., 164.)
-        } else {
-            66.
-        };
-        let ry = if self.show_rim { r * 0.72 } else { 32. };
+        let r = (a.w.max(a.h) * 0.72).clamp(32., 164.);
+        let ry = r * 0.72;
         self.fill_brush.SetEllipseCenter(v(cx, cy))?;
         self.fill_brush.SetEllipseRadius(v(r * 1.05, ry))?;
         self.fill_brush.SetGradientOriginOffset(v(0., 0.))?;
-        if self.show_rim {
-            self.rim_brush.SetEllipseCenter(v(cx, cy))?;
-            self.rim_brush.SetEllipseRadius(v(r * 0.85, r * 0.85))?;
-            self.rim_brush.SetGradientOriginOffset(v(0., 0.))?;
-        }
+        self.rim_brush.SetEllipseCenter(v(cx, cy))?;
+        self.rim_brush.SetEllipseRadius(v(r * 0.85, r * 0.85))?;
+        self.rim_brush.SetGradientOriginOffset(v(0., 0.))?;
         Ok(())
     }
     pub fn track(&mut self, scene: &Scene, local: (f32, f32)) -> Result<()> {
@@ -530,27 +493,17 @@ impl Rollover {
             ((lx - px).clamp(-18., 18.), (ly - py).clamp(-18., 18.))
         });
         self.last_cursor = Some((lx, ly));
-        let r = if self.show_rim {
-            (a.w.max(a.h) * 0.72).clamp(32., 164.)
-        } else {
-            66.
-        };
+        let r = (a.w.max(a.h) * 0.72).clamp(32., 164.);
         let rx = r * (1.05 + vx.abs() * 0.035);
-        let ry = if self.show_rim {
-            r * (0.72 + vy.abs() * 0.035)
-        } else {
-            32. * (1.0 + vy.abs() * 0.03)
-        };
+        let ry = r * (0.72 + vy.abs() * 0.035);
         self.fill_brush.SetEllipseCenter(v(lx, ly))?;
         self.fill_brush.SetEllipseRadius(v(rx, ry))?;
         self.fill_brush
             .SetGradientOriginOffset(v(-vx * 0.55, -vy * 0.55))?;
-        if self.show_rim {
-            self.rim_brush.SetEllipseCenter(v(lx, ly))?;
-            self.rim_brush.SetEllipseRadius(v(r * 0.85, r * 0.85))?;
-            self.rim_brush
-                .SetGradientOriginOffset(v(-vx * 0.25, -vy * 0.25))?;
-        }
+        self.rim_brush.SetEllipseCenter(v(lx, ly))?;
+        self.rim_brush.SetEllipseRadius(v(r * 0.85, r * 0.85))?;
+        self.rim_brush
+            .SetGradientOriginOffset(v(-vx * 0.25, -vy * 0.25))?;
         Ok(())
     }
     pub fn set(&mut self, scene: &Scene, target: Option<Box2>) -> Result<()> {
@@ -559,7 +512,7 @@ impl Rollover {
         }
         self.last_cursor = None;
         if let Some(a) = target {
-            let radius = Self::radius_for(a, self.show_rim);
+            let radius = Self::radius_for(a);
             self.shape.SetSize(v(a.w, a.h))?;
             self.shape.SetCornerRadius(v(radius, radius))?;
             self.node.SetSize(v(a.w, a.h))?;

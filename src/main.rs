@@ -342,8 +342,7 @@ struct View {
     arrival: Option<Entrance>,
     scene: Scene,
     tucked: bool,
-    dock_hover: [Rollover; 5],
-    apps_hover: Rollover,
+    dock_hover: [Rollover; 4],
     magnetic_icon: Option<usize>,
     day_hover: Option<DayHover>,
     workspace_hover: Option<Rollover>,
@@ -401,17 +400,14 @@ impl View {
             Rollover::new(&scene, &date.base)?,
             Rollover::new(&scene, &status)?,
             Rollover::new_on_body(&scene, &media)?,
-            Rollover::new(&scene, &cpu)?,
             Rollover::new(&scene, &desk)?,
         ];
-        let apps_hover = Rollover::new_pill_glow(&scene, &apps)?;
         let bt_badge = panel::BluetoothBadge::new(&scene, &status.content)?;
         let mut v = Self {
             visible_pills: focus::ALL,
             arrival: None,
             tucked: false,
             dock_hover,
-            apps_hover,
             magnetic_icon: None,
             day_hover: None,
             workspace_hover: None,
@@ -602,7 +598,6 @@ impl View {
             }
             self.scene.remove(&self.apps);
             self.apps = self.scene.pill(next.apps, 17.5)?;
-            self.apps_hover = Rollover::new_pill_glow(&self.scene, &self.apps)?;
         }
         while self.icons.len() > next.slots {
             let icon = self.icons.pop().unwrap();
@@ -926,10 +921,7 @@ impl View {
         self.lift(None)?;
         let returning = self.media.bounds;
         if !same_owner {
-            self.apps_hover.clear()?;
-            for h in &mut self.dock_hover {
-                h.clear()?;
-            }
+            self.clear_dock_hover()?;
         }
         if !same_owner && s.mode != Mode::Bar {
             self.scene.raise(&self.media)?;
@@ -1051,20 +1043,23 @@ impl View {
     fn open_fly(&mut self, s: &State, owner: Owner, anchor: Box2) -> Result<()> {
         self.drop_peek();
         self.lift(None)?;
-        self.apps_hover.clear()?;
+        self.apps.clear_glow(&self.scene)?;
         let side = self.bay_for(anchor);
         if let Some(side) = side {
-            let i = match side {
-                Bay::Clock => 0,
-                Bay::Status => 1,
-                Bay::Center => 2,
-                Bay::Activity => 3,
-                Bay::Desktop => 4,
-            };
-            self.dock_hover[i].clear()?;
-            if side == Bay::Center {
-                self.pause_marquee();
-                self.show_notice_stack(false, OPEN_PANEL)?;
+            match side {
+                Bay::Clock => {
+                    self.dock_hover[0].clear()?;
+                    self.date.base.clear_glow(&self.scene)?;
+                }
+                Bay::Status => self.dock_hover[1].clear()?,
+                Bay::Center => {
+                    self.dock_hover[2].clear()?;
+                    self.media.clear_glow(&self.scene)?;
+                    self.pause_marquee();
+                    self.show_notice_stack(false, OPEN_PANEL)?;
+                }
+                Bay::Activity => self.cpu.clear_glow(&self.scene)?,
+                Bay::Desktop => self.dock_hover[3].clear()?,
             }
         }
         let anchor = if side == Some(Bay::Status) {
@@ -1267,47 +1262,94 @@ impl View {
         }
         Ok(())
     }
-    // Indicate which half of a shared pill will open. Each highlight is
-    // retained and tracks cursor motion continuously on the compositor.
+    fn clear_dock_hover(&mut self) -> Result<()> {
+        for h in &mut self.dock_hover {
+            h.clear()?;
+        }
+        for p in [&self.date.base, &self.media, &self.apps, &self.cpu] {
+            p.clear_glow(&self.scene)?;
+        }
+        Ok(())
+    }
+    // Indicate which half of a shared pill will open, and drive path-exact
+    // Liquid Prism glow inside full pills (including the rising App Dock arch).
     fn highlight_dock(&mut self, x: f32, y: f32) -> Result<()> {
         let occluded = self.fly.as_ref().is_some_and(|f| f.layer.bounds.has(x, y));
         let (x, y) = if occluded { (-1., -1.) } else { (x, y) };
         let l = self.layout;
-        let sections = [
-            (l.full_date(), l.date, 120.),
-            (l.status, l.status, 32.),
-            (l.media, l.media, 0.),
-            (l.cpu, l.cpu, 0.),
-            (l.desk, l.desk, 36.),
-        ];
-        let owners = [
-            &self.date.base,
-            &self.status,
-            &self.media,
-            &self.cpu,
-            &self.desk,
-        ];
-        for ((hint, (full, visible, split)), owner) in
-            self.dock_hover.iter_mut().zip(sections).zip(owners)
-        {
-            let rect = (!owner.holding_panel() && visible.has(x, y)).then(|| {
-                let k = if visible.w < full.w { 0. } else { split };
-                let mut part = b(visible.x - full.x, 0., visible.w, visible.h);
-                if k > 0. {
-                    if x < full.x + k {
-                        part.w = k;
-                    } else {
-                        part.x = k;
-                        part.w -= k;
-                    }
+        // Clock / Battery pill: Rollover on split halves; path-exact glow when shrunk to single battery pill.
+        let full_date = l.full_date();
+        if !self.date.base.holding_panel() && l.date.has(x, y) {
+            if l.date.w < full_date.w {
+                self.dock_hover[0].set(&self.scene, None)?;
+                self.date
+                    .base
+                    .track_glow(&self.scene, (x - full_date.x, y - full_date.y))?;
+            } else {
+                self.date.base.clear_glow(&self.scene)?;
+                let mut part = b(l.date.x - full_date.x, 0., l.date.w, l.date.h);
+                if x < full_date.x + 120. {
+                    part.w = 120.;
+                } else {
+                    part.x = 120.;
+                    part.w -= 120.;
+                }
+                self.dock_hover[0].set(&self.scene, Some(inset(part, 3.)))?;
+                self.dock_hover[0].track(&self.scene, (x - full_date.x, y - full_date.y))?;
+            }
+        } else {
+            self.dock_hover[0].set(&self.scene, None)?;
+            self.date.base.clear_glow(&self.scene)?;
+        }
+        // Status (Tools | Quick Settings) and Desktop (Exposé | Desktop) split pills.
+        for (idx, (rect, split, owner)) in [
+            (1usize, (l.status, 32., &self.status)),
+            (3usize, (l.desk, 36., &self.desk)),
+        ] {
+            let target = (!owner.holding_panel() && rect.has(x, y)).then(|| {
+                let mut part = b(0., 0., rect.w, rect.h);
+                if x < rect.x + split {
+                    part.w = split;
+                } else {
+                    part.x = split;
+                    part.w -= split;
                 }
                 inset(part, 3.)
             });
-            hint.set(&self.scene, rect)?;
-            if rect.is_some() {
-                hint.track(&self.scene, (x - full.x, y - full.y))?;
+            self.dock_hover[idx].set(&self.scene, target)?;
+            if target.is_some() {
+                self.dock_hover[idx].track(&self.scene, (x - rect.x, y - rect.y))?;
             }
         }
+        // Center / Notification pill: path-exact rimless glow on body (zero double border),
+        // circular Rollover reserved strictly for the active notification close button.
+        if !self.media.holding_panel() && self.panel.is_none() && l.media.has(x, y) {
+            let local = (x - l.media.x, y - l.media.y);
+            if self.banner.is_some()
+                && self.visible_pills == focus::ALL
+                && banner::dismiss_at(l.media).has(x, y)
+            {
+                self.media.clear_glow(&self.scene)?;
+                let close = inset(banner::dismiss_at(b(0., 0., l.media.w, l.media.h)), 5.);
+                self.dock_hover[2].set(&self.scene, Some(close))?;
+                self.dock_hover[2].track(&self.scene, local)?;
+            } else {
+                self.dock_hover[2].set(&self.scene, None)?;
+                self.media.track_glow(&self.scene, local)?;
+            }
+        } else {
+            self.dock_hover[2].set(&self.scene, None)?;
+            self.media.clear_glow(&self.scene)?;
+        }
+        // CPU / Activity pill: full-pill path-exact rimless glow (zero double border).
+        if !self.cpu.holding_panel() && l.cpu.has(x, y) {
+            self.cpu
+                .track_glow(&self.scene, (x - l.cpu.x, y - l.cpu.y))?;
+        } else {
+            self.cpu.clear_glow(&self.scene)?;
+        }
+        // App Dock pill: shares Pill's live arched CompositionPathGeometry so cursor glow
+        // floods cleanly up into the rising hover bulge with zero horizontal clip seam.
         let slot = if occluded || self.visible_pills & 4 == 0 {
             None
         } else {
@@ -1319,17 +1361,15 @@ impl View {
             && !self.apps.holding_panel()
             && (l.apps.has(x, y) || slot.is_some());
         if over_apps {
-            self.apps_hover
-                .set(&self.scene, Some(b(0., 0., l.apps.w, l.apps.h)))?;
-            self.apps_hover.track(
+            self.apps.track_glow(
                 &self.scene,
                 (
                     (x - l.apps.x).clamp(0., l.apps.w),
-                    (y - l.apps.y).clamp(0., l.apps.h),
+                    (y - l.apps.y).clamp(-14., l.apps.h),
                 ),
             )?;
         } else {
-            self.apps_hover.set(&self.scene, None)?;
+            self.apps.clear_glow(&self.scene)?;
         }
         self.track_icon_magnet(x, y, slot)?;
         Ok(())
@@ -2079,6 +2119,8 @@ impl App {
             Action::ToggleNotices => return self.toggle_notices(),
             Action::HideNotice => {
                 self.dismiss_notice()?;
+                self.v.dock_hover[2].clear()?;
+                self.v.media.clear_glow(&self.v.scene)?;
                 if self.s.mode == Mode::Bar {
                     self.restore_focus();
                 }

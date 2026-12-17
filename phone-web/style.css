@@ -1,8 +1,9 @@
 * {box-sizing:border-box}
 :root {font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,system-ui,sans-serif;color-scheme:dark;background:#090e17;color:#f8faff;--muted:#afbacc;--blue:#a1d9ff;--mint:#94ebc5;--tile:#161e2ce8;--edge:#ffffff12}
-body {margin:0;min-height:100vh;background:radial-gradient(ellipse 72% 38% at 97% -6%,#604eb546,transparent),radial-gradient(ellipse 88% 46% at -15% 25%,#2566aa35,transparent);background-attachment:fixed;-webkit-font-smoothing:antialiased}
+body {margin:0;min-height:100vh;min-height:100dvh;-webkit-font-smoothing:antialiased}
+body::before {content:"";position:fixed;inset:0;z-index:-1;pointer-events:none;background:radial-gradient(ellipse 72% 38% at 97% -6%,#604eb546,transparent),radial-gradient(ellipse 88% 46% at -15% 25%,#2566aa35,transparent)}
 [hidden],.symbols {display:none!important}
-main {max-width:560px;min-height:94vh;margin:auto;display:flex;flex-direction:column;padding:calc(18px + env(safe-area-inset-top)) max(20px,env(safe-area-inset-right)) calc(18px + env(safe-area-inset-bottom)) max(20px,env(safe-area-inset-left))}
+main {max-width:560px;min-height:94vh;min-height:94dvh;margin:auto;display:flex;flex-direction:column;padding:calc(18px + env(safe-area-inset-top)) max(20px,env(safe-area-inset-right)) calc(18px + env(safe-area-inset-bottom)) max(20px,env(safe-area-inset-left))}
 button,a {color:inherit;font:inherit;outline-offset:5px;cursor:pointer;text-decoration:none;touch-action:manipulation;-webkit-tap-highlight-color:transparent}
 button {border:0;background:none;padding:0}
 button:disabled {opacity:.65;cursor:default}
@@ -66,9 +67,9 @@ progress::-webkit-progress-bar {background:transparent}
 progress::-webkit-progress-value {background:var(--blue);border-radius:6px}
 progress::-moz-progress-bar {background:var(--blue)}
 #message {margin:18px 2px}
-footer {justify-content:center;gap:7px;color:#94a4be;font-size:13px;margin-top:auto;padding-top:34px;text-align:center}
+footer {justify-content:center;flex-wrap:wrap;gap:7px;color:#94a4be;font-size:13px;margin-top:auto;padding-top:34px;text-align:center}
 footer svg {width:17px;height:17px}
 #transfer {animation:enter .28s ease both}
 @keyframes enter {from{opacity:0;transform:translateY(6px)}}
-@media (max-width:355px){main{padding-left:14px;padding-right:14px} #send,.row{padding:14px;gap:10px}.row .glyph{width:32px;height:36px}.side{padding:0 10px}.info small{font-size:12px}}
+@media (max-width:355px){main{padding-left:14px;padding-right:14px} #send,.row{padding:14px;gap:10px}.row .glyph{width:36px;height:36px;border-radius:12px}.side{padding:0 10px}.info small{font-size:12px}}
 @media (prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}

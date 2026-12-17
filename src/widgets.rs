@@ -16,6 +16,7 @@ pub struct Prefs {
     pub tab: usize,
     message: &'static str,
     pub disk: Option<(u64, u64)>,
+    power: Option<(u8, bool)>,
 }
 fn valid(mask: u32) -> bool {
     mask < (1 << COUNT) && mask.count_ones() <= LIMIT
@@ -36,6 +37,7 @@ impl Prefs {
             tab: 0,
             message: "",
             disk: None,
+            power: None,
         }
     }
     fn preview(&self) -> u32 {
@@ -309,7 +311,12 @@ impl App {
         if self.s.widgets.enabled != 0 && self.flow.poll() && !self.widgets.editing() {
             self.arrange_icons();
         }
-        let mut dirty = 7 << 16;
+        let power = (self.s.stats.battery, self.s.stats.ac);
+        let power_changed = self.s.widgets.power.replace(power) != Some(power);
+        let mut dirty = (1 << 17) | (1 << 18);
+        if power_changed {
+            dirty |= 1 << 16;
+        }
         if clock {
             if mask & DRIVE != 0 {
                 self.s.widgets.disk(self.s.demo);
@@ -346,6 +353,7 @@ impl App {
         // Task completion and transport actions should not steal focus.
         match id {
             8 if (x - 277.).hypot(y - 31.) <= 22. => {
+                self.close_expose(false);
                 self.wake(true)?;
                 self.mode(Mode::Day)?;
                 return self.act(Action::FocusEntry);
@@ -375,6 +383,7 @@ impl App {
             }
             _ => (),
         }
+        self.close_expose(false);
         self.wake(true)?;
         if self.s.mode != Mode::Bar || self.v.fly.is_some() {
             self.mode(Mode::Bar)?;

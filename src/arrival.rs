@@ -91,6 +91,14 @@ impl App {
                 let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
             }
         }
+        let had_setup = window.is_some();
+        if had_setup {
+            // Drain worker updates before starting the side entrance animation so
+            // an incoming app list cannot recreate the app pill mid-flight.
+            self.updates()?;
+            self.device_updates()?;
+            self.phone_update()?;
+        }
         self.v.scene.backdrop(true, landing.is_none());
         if let Some((rect, sky)) = landing {
             self.v.reveal_sides(rect, &sky);
@@ -98,14 +106,7 @@ impl App {
         if !self.s.demo {
             self.taskbar.shown(hwnd, self.s.hide_taskbar);
         }
-        let had_setup = window.is_some();
         drop(window);
-        if had_setup {
-            // Pick up worker requests that arrived during the modal loop.
-            self.updates()?;
-            self.device_updates()?;
-            self.phone_update()?;
-        }
         self.v.timer(POLL, 2000);
         self.track_edges();
         self.complete_setup(outcome);

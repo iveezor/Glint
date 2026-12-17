@@ -21,16 +21,28 @@ struct Profile {
 }
 fn clean(name: &str) -> String {
     let mut units = 0;
-    name.chars()
+    name.trim()
+        .chars()
         .filter(|c| {
-            !c.is_control() && !matches!(c, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+            !c.is_control()
+                && !matches!(
+                    c,
+                    '\u{061c}'
+                        | '\u{200b}'
+                        | '\u{200e}'
+                        | '\u{200f}'
+                        | '\u{2028}'..='\u{202e}'
+                        | '\u{2066}'..='\u{2069}'
+                        | '\u{feff}'
+                )
         })
+        .skip_while(|c| c.is_whitespace())
         .take_while(|c| {
             units += c.len_utf16();
             units <= 32
         })
         .collect::<String>()
-        .trim()
+        .trim_end()
         .to_owned()
 }
 fn profile(dir: &Path) -> Option<String> {
@@ -77,6 +89,15 @@ fn failure(e: windows::core::Error) -> io::Error {
 fn link() -> io::Result<IShellLinkW> {
     unsafe { CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER) }.map_err(failure)
 }
+fn strip_verbatim(path: &str) -> std::borrow::Cow<'_, str> {
+    if let Some(unc) = path.strip_prefix(r"\\?\UNC\") {
+        std::borrow::Cow::Owned(format!(r"\\{unc}"))
+    } else if let Some(rest) = path.strip_prefix(r"\\?\") {
+        std::borrow::Cow::Borrowed(rest)
+    } else {
+        std::borrow::Cow::Borrowed(path)
+    }
+}
 impl Store {
     pub fn current() -> io::Result<Self> {
         let startup = PathBuf::from(shell::folder(&FOLDERID_Startup));
@@ -99,13 +120,14 @@ impl Store {
             let file: IPersistFile = shell.cast().map_err(failure)?;
             file.Load(&wide(&self.shortcut), STGM_READ)
                 .map_err(failure)?;
-            let mut target = [0u16; 32768];
+            let mut target = vec![0u16; 32768];
             shell
                 .GetPath(&mut target, std::ptr::null_mut(), 0)
                 .map_err(failure)?;
             let n = target.iter().position(|v| *v == 0).unwrap_or(target.len());
             let path = String::from_utf16_lossy(&target[..n]);
-            Ok(path.eq_ignore_ascii_case(&self.exe.to_string_lossy()))
+            let exe = self.exe.to_string_lossy();
+            Ok(strip_verbatim(&path).eq_ignore_ascii_case(&strip_verbatim(&exe)))
         }
     }
     fn startup(&self, enabled: bool) -> io::Result<()> {
@@ -218,8 +240,12 @@ impl Store {
 }
 
 fn replace(path: &Path, data: &[u8]) -> io::Result<()> {
-    use std::io::Write;
-    let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
+    use std::{ffi::OsString, io::Write};
+    let mut nonce = [0u8; 8];
+    getrandom::fill(&mut nonce).map_err(|_| io::Error::other("Randomness unavailable"))?;
+    let mut tmp = OsString::from(path.as_os_str());
+    tmp.push(format!(".{:016x}.tmp", u64::from_le_bytes(nonce)));
+    let tmp = PathBuf::from(tmp);
     let mut file = fs::File::create_new(&tmp)?;
     let written = file.write_all(data).and_then(|_| file.sync_all());
     drop(file);
@@ -256,6 +282,8 @@ mod test {
         assert_eq!(clean("  Sky\n\u{202d}🌌 \t"), "Sky🌌");
         assert_eq!(clean(&"🌌".repeat(18)), "🌌".repeat(16));
         assert_eq!(clean(&("z".repeat(31) + "🙂")), "z".repeat(31));
+        assert_eq!(clean(&format!("   {}   ", "a".repeat(32))), "a".repeat(32));
+        assert_eq!(clean("\u{200b}\u{feff}\u{200e}\u{200f}\u{061c}  "), "");
     }
     #[test]
     fn preferences_round_trip_preserve_other_files_and_rollback_on_failure() {

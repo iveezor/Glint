@@ -30,55 +30,62 @@ function setupMotion(canvas,create,plate){
     // A soft, slowly moving field over the dark art plate. Render the
     // broad shapes separately at low resolution, then sample at screen size.
     const xx=new Float32Array(BW),xy=new Float32Array(BW),xs=new Float32Array(BW);
-    function sky(t,dx=0,dy=0){
-        const a=t*.235,b=t*.163;
-        const colors=ambient.data;
-        const bx=.18+.20*Math.sin(a-.8),by=.64+.25*Math.cos(a*.85+.6);
-        const cx=.89-.18*Math.sin(b+.8),cy=.39+.23*Math.cos(a+.7);
-        const fx=.55+.36*Math.cos(b+1.5),fy=.76+.19*Math.sin(a-.6);
-        const qx=.28+.24*Math.cos(a*.76-.7),qy=.08+.2*Math.sin(a*.8);
-        const sa=.61+.36*Math.sin(1.1*a-.5),sb=.75+.22*Math.cos(.78*a+.45);
-        for(let i=0;i<BW;i++){
-            const x=i/BW;
-            xx[i]=.053*Math.cos(8*x-a*.8);
-            xy[i]=.12*Math.cos(6.8*x+a*.93)+.031*Math.sin(13.2*x-b);
-            xs[i]=.077*Math.sin(4*x-a);
-        }
-        let n=0;
-        const baseX=7*Math.sin(b),baseY=6*Math.cos(a*.7);
-        for(let j=0;j<BH;j++){
-            const y=j/BH;
-            const px=.097*Math.sin(6.4*y+b)+.035*Math.cos(12.3*y-a);
-            const py=.061*Math.cos(4.9*y+b);
-            const v0=.5+.5*Math.sin(7*y+a);
+    const veil=c.createRadialGradient(800,388,20,800,388,676);
+    veil.addColorStop(0,'rgba(1,2,8,.42)');veil.addColorStop(.52,'rgba(2,3,10,.19)');veil.addColorStop(1,'rgba(1,3,8,0)');
+    let reducedSkyReady=false;
+    function sky(t,dx=0,dy=0,reduced=false){
+        if(!reduced||!reducedSkyReady){
+            const a=t*.235,b=t*.163;
+            const colors=ambient.data;
+            const bx=.18+.20*Math.sin(a-.8),by=.64+.25*Math.cos(a*.85+.6);
+            const cx=.89-.18*Math.sin(b+.8),cy=.39+.23*Math.cos(a+.7);
+            const fx=.55+.36*Math.cos(b+1.5),fy=.76+.19*Math.sin(a-.6);
+            const qx=.28+.24*Math.cos(a*.76-.7),qy=.08+.2*Math.sin(a*.8);
+            const sa=.61+.36*Math.sin(1.1*a-.5),sb=.75+.22*Math.cos(.78*a+.45);
             for(let i=0;i<BW;i++){
                 const x=i/BW;
-                const u=x+px+v0*xx[i], v=y+xy[i]+py;
-                const v1=(u-bx)*3.7, v2=(v-by)*2.8;
-                const v3=(u-cx)*3.55, v4=(v-cy)*3.0;
-                const cold=sa*Math.exp(-1.3*(v1*v1+v2*v2));
-                const lilac=sb*Math.exp(-1.33*(v3*v3+v4*v4));
-                const haze=.68*Math.exp(-((u-fx)**2*8.2+(v+xs[i]-fy)**2*17));
-                const mist=.5*Math.exp(-((u-qx)**2*15+(y-qy+xs[i])**2*15));
-                const vignette=1-.58*((x-.50)**2+(y-.5)**2);
-                const still=.40*vignette;
-                const plateX=Math.min(BW-1.001,Math.max(0,i+baseX+px*30));
-                const plateY=Math.min(BH-1.001,Math.max(0,j+baseY+xy[i]*20));
-                const left=plateX|0,row=plateY|0,k=(row*BW+left)*4,k2=k+BW*4;
-                const fx2=plateX-left,fy2=plateY-row;
-                const sample=(s)=>mix(mix(src[k+s],src[k+s+4],fx2),mix(src[k2+s],src[k2+s+4],fx2),fy2);
-                colors[n]=(3+cold*27+lilac*48+haze*19+mist*14)*vignette+sample(0)*still;
-                colors[n+1]=(5+cold*61+lilac*35+haze*36+mist*25)*vignette+sample(1)*still;
-                colors[n+2]=(10+cold*95+lilac*87+haze*73+mist*54)*vignette+sample(2)*still;
-                colors[n+3]=255;
-                n+=4;
+                xx[i]=.053*Math.cos(8*x-a*.8);
+                xy[i]=.12*Math.cos(6.8*x+a*.93)+.031*Math.sin(13.2*x-b);
+                xs[i]=.077*Math.sin(4*x-a);
             }
+            let n=0;
+            const baseX=7*Math.sin(b),baseY=6*Math.cos(a*.7);
+            for(let j=0;j<BH;j++){
+                const y=j/BH;
+                const px=.097*Math.sin(6.4*y+b)+.035*Math.cos(12.3*y-a);
+                const py=.061*Math.cos(4.9*y+b);
+                const v0=.5+.5*Math.sin(7*y+a);
+                for(let i=0;i<BW;i++){
+                    const x=i/BW;
+                    const u=x+px+v0*xx[i], v=y+xy[i]+py;
+                    const v1=(u-bx)*3.7, v2=(v-by)*2.8;
+                    const v3=(u-cx)*3.55, v4=(v-cy)*3.0;
+                    const cold=sa*Math.exp(-1.3*(v1*v1+v2*v2));
+                    const lilac=sb*Math.exp(-1.33*(v3*v3+v4*v4));
+                    const haze=.68*Math.exp(-((u-fx)**2*8.2+(v+xs[i]-fy)**2*17));
+                    const mist=.5*Math.exp(-((u-qx)**2*15+(y-qy+xs[i])**2*15));
+                    const vignette=1-.58*((x-.50)**2+(y-.5)**2);
+                    const still=.40*vignette;
+                    const plateX=Math.min(BW-1.001,Math.max(0,i+baseX+px*30));
+                    const plateY=Math.min(BH-1.001,Math.max(0,j+baseY+xy[i]*20));
+                    const left=plateX|0,row=plateY|0,k=(row*BW+left)*4,k2=k+BW*4;
+                    const fx2=plateX-left,fy2=plateY-row;
+                    const ifx=1-fx2,ify=1-fy2,w00=ifx*ify,w10=fx2*ify,w01=ifx*fy2,w11=fx2*fy2;
+                    const r0=src[k]*w00+src[k+4]*w10+src[k2]*w01+src[k2+4]*w11;
+                    const g0=src[k+1]*w00+src[k+5]*w10+src[k2+1]*w01+src[k2+5]*w11;
+                    const b0=src[k+2]*w00+src[k+6]*w10+src[k2+2]*w01+src[k2+6]*w11;
+                    colors[n]=(3+cold*27+lilac*48+haze*19+mist*14)*vignette+r0*still;
+                    colors[n+1]=(5+cold*61+lilac*35+haze*36+mist*25)*vignette+g0*still;
+                    colors[n+2]=(10+cold*95+lilac*87+haze*73+mist*54)*vignette+b0*still;
+                    colors[n+3]=255;
+                    n+=4;
+                }
+            }
+            bc.putImageData(ambient,0,0);
+            reducedSkyReady=reduced;
         }
-        bc.putImageData(ambient,0,0);
         c.imageSmoothingEnabled=true;c.imageSmoothingQuality='high';
         c.drawImage(cloud,-dx,-dy,vW+dx*2,vH+dy*2);
-        const veil=c.createRadialGradient(800,388,20,800,388,676);
-        veil.addColorStop(0,'rgba(1,2,8,.42)');veil.addColorStop(.52,'rgba(2,3,10,.19)');veil.addColorStop(1,'rgba(1,3,8,0)');
         c.fillStyle=veil;c.fillRect(-dx,-dy,vW+dx*2,vH+dy*2);
     }
     function layer(alpha,dy,fn,dx=0){
@@ -94,12 +101,15 @@ function setupMotion(canvas,create,plate){
         c.font=weight+' '+size+'px '+stack;
         if('letterSpacing' in c)c.letterSpacing=(size>=50?'-1.6px':(size>20?'-0.3px':'0px'));
     }
+    const segmenter=typeof Intl!=='undefined'&&Intl.Segmenter?new Intl.Segmenter(undefined,{granularity:'grapheme'}):null;
     function text(label,x,y,size,weight=500,color=white,align='center',max=1400){
         c.save();font(size,weight);c.fillStyle=color;c.textAlign=align;c.textBaseline='middle';
         if(c.measureText(label).width>max){
-            let title=Array.from(label);
+            let title=segmenter?Array.from(segmenter.segment(label),s=>s.segment):Array.from(label);
             while(title.length>1&&c.measureText(title.join('')+'…').width>max)title.pop();
-            label=title.join('')+'…';
+            let out=title.join('');
+            if(out.split('\u2068').length>out.split('\u2069').length)out+='\u2069';
+            label=out+'…';
         }
         c.fillText(label,x,y);c.restore();
     }
@@ -138,7 +148,7 @@ function setupMotion(canvas,create,plate){
     function nameWidth(name){
         const typed=name.trim();
         font(26,600);
-        return Math.max(536,Math.min(986,c.measureText('Good morning'+(typed?', '+typed:'')).width+330));
+        return Math.max(536,Math.min(986,c.measureText('Good morning'+(typed?', \u2068'+typed+'\u2069':'')).width+330));
     }
     // One capsule for the preview. A fixed clip is in stage coordinates,
     // independent of the downward translation of the capsule itself.
@@ -158,7 +168,7 @@ function setupMotion(canvas,create,plate){
         const intoPrefs=between(p,2.23,2.97);
         const ready=between(p,1.7,2)*mix(ui.reveal??0,1,intoPrefs);
         const typed=(p<=2.19&&ui.settled!=null?ui.settled:ui.name).trim();
-        const label='Good morning'+(typed?', '+typed:'');
+        const label='Good morning'+(typed?', \u2068'+typed+'\u2069':'');
         const notify=ui.notify*between(p,3.68,4)*(1-between(p,4.29,4.95));
         const hide=clamp(ui.hide);
         const width=mix(mix(nameWidth(typed),626,notify)+ui.effect*26,goal?.w||536,arrive)-24*(1-ready);
@@ -178,9 +188,11 @@ function setupMotion(canvas,create,plate){
         const x=mid-width/2,top=y-height/2;
         const edge=height/2;
         const sm=1-between(spread,0,.42);
+        const shadowFade=1-between(hide,0,.06);
         c.save();
-        if(hide>.00001){
-            c.beginPath();c.rect(0,0,1600,clipY);c.clip();
+        if(hide>.001){
+            const clipBottom=mix(clipY+48,clipY,between(hide,0,.053));
+            c.beginPath();c.rect(0,0,1600,clipBottom);c.clip();
         }
         layer(opacity,0,()=>{
             const g=c.createLinearGradient(0,top,0,top+height);
@@ -189,12 +201,25 @@ function setupMotion(canvas,create,plate){
             g.addColorStop(1,'rgba(17,21,31,.99)');
             const rim=c.createLinearGradient(0,top,0,top+height);
             rim.addColorStop(0,'#d7e5ff58');rim.addColorStop(.50,'#c9dbff26');rim.addColorStop(1,'#bacdf532');
-            c.save();depth(mix(24,height*10/42,spread),mix(11,height*3/42,spread),.32*(1-between(hide,0,.22)));
-            round(x,top,width,height,edge,g);c.restore();
-            round(x+.7,top+.7,width-1.4,height-1.4,edge-.7,null,rim,1.4);
+            const blur=mix(24,height*10/42,spread),sdy=mix(11,height*3/42,spread),sa=mix(.32,.39,spread)*shadowFade;
+            layer(1-spread,0,()=>{
+                c.save();depth(blur,sdy,sa);
+                round(x,top,width,height,edge,g);c.restore();
+                round(x+.7,top+.7,width-1.4,height-1.4,edge-.7,null,rim,1.4);
+            });
             layer(spread,0,()=>{
-                const inset=height/84;
-                round(x+inset,top+inset,width-inset*2,height-inset*2,edge-inset,'#1b1e25','#43464e',inset*2);
+                const inset=height*.37/42;
+                const nf=c.createLinearGradient(x+width*.12,top,x+width*.85,top+height);
+                nf.addColorStop(0,'rgba(25,35,54,.988)');
+                nf.addColorStop(.58,'rgba(16,22,34,.988)');
+                nf.addColorStop(1,'rgba(32,29,42,.988)');
+                const nrim=c.createLinearGradient(x+width*.12,top,x+width*.85,top+height);
+                nrim.addColorStop(0,'rgba(222,238,255,.133)');
+                nrim.addColorStop(.53,'rgba(255,255,255,.051)');
+                nrim.addColorStop(1,'rgba(200,218,255,.012)');
+                c.save();depth(blur,sdy,sa);
+                round(x+inset,top+inset,width-inset*2,height-inset*2,edge-inset,nf);c.restore();
+                round(x+inset,top+inset,width-inset*2,height-inset*2,edge-inset,null,nrim,inset*2);
             });
             const side=114;
             layer(sm,0,()=>{
@@ -212,7 +237,7 @@ function setupMotion(canvas,create,plate){
                 const fontSize=mix(26,height*15/42,spread);
                 const swap=finalLabel===label?0:between(spread,0,.72);
                 layer(1-swap,-3*swap,()=>text(label,mid,y-1,fontSize,600,white,'center',room));
-                layer(swap,3*(1-swap),()=>text(finalLabel,mid,y-height/84,fontSize,600,'#fafafa','center',room));
+                layer(swap,3*(1-swap),()=>text(finalLabel,mid,y-height/84,fontSize,600,'#fafbfd','center',room));
             });
             layer(between(notify,.35,1),10*(1-notify),()=>{
                 text('Maya',x+side+32,y-19,24,600,white,'left');
@@ -230,7 +255,7 @@ function setupMotion(canvas,create,plate){
         const dx=(canvas.width/unit-vW)/2,dy=(canvas.height/unit-vH)/2;
         c.setTransform(unit,0,0,unit,unit*dx,unit*dy);
         c.globalAlpha=1;
-        sky(ui.reduced?4:t,dx,dy);
+        sky(ui.reduced?4:t,dx,dy,!!ui.reduced);
         const p=ui.step;
         if(p>=6&&!ui.reduced&&!backdrop)retainSky();
         const f=ui.frame||{left:dx*unit/canvas.width,top:dy*unit/canvas.height,
@@ -239,7 +264,8 @@ function setupMotion(canvas,create,plate){
         c.setTransform(density,0,0,canvas.height*f.height/vH,canvas.width*f.left,canvas.height*f.top);
         const h=ui.hover;
         c.globalAlpha=ui.skipAlpha??1;
-        const labels=['Thanks for downloading Glint','Let’s set this up real quick.','What should we call you?','Make the dock yours','See alerts in the dock?',ui.name.trim()?'You’re all set, '+ui.name.trim()+'.':'You’re all set.'];
+        const trimName=ui.name.trim();
+        const labels=['Thanks for downloading Glint','Let’s set this up real quick.','What should we call you?','Make the dock yours','See alerts in the dock?',trimName?'You’re all set, \u2068'+trimName+'\u2069.':'You’re all set.'];
         for(let i=0;i<labels.length;i++){
             const d=i-p;
             const opacity=i===5&&p>5?1-between(p,5,5.27):1-between(Math.abs(d),.04,.56);
@@ -277,7 +303,7 @@ function setupMotion(canvas,create,plate){
                     if(!ui.liveInput){
                         let label=ui.name||'Display name';
                         text(label,x+32,y+h/2-2,28,400,ui.name?white:'#cad6e7','left',w-64);
-                        if(focused&&ui.name&&Math.cos(t*6)>.05){
+                        if(ui.focus&&ui.name&&Math.cos(t*6)>.05){
                             font(28,400);let end=Math.min(x+w-31,x+35+c.measureText(ui.name).width);
                             round(end,y+21,2,32,1,cool);
                         }
@@ -289,10 +315,9 @@ function setupMotion(canvas,create,plate){
                 } else {
                     toggle('notify','Show notifications',ui.notify,h);
                     if(ui.denied)text('Access is off. You can change this in Windows Settings.',800,451,20,400,'#e1e7f2');
-                    else if(ui.granted)text(ui.notify?'Alerts will appear in the center pill.':'You can turn this on later.',800,451,20,400,'#e1e7f2');
                     else {
                         layer(1-between(ui.notify,0,.46),0,()=>text('You can turn this on later.',800,451,20,400,'#e1e7f2'));
-                        layer(between(ui.notify,.5,1),0,()=>text('Windows will ask for permission.',800,451,20,400,'#e1e7f2'));
+                        layer(between(ui.notify,.5,1),0,()=>text(ui.granted?'Alerts will appear in the center pill.':'Windows will ask for permission.',800,451,20,400,'#e1e7f2'));
                     }
                 }
             });

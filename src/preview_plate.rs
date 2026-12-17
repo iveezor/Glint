@@ -48,9 +48,10 @@ impl Plate {
             self.edge.SetOffset(xyz(a.x, a.y, 0.))?;
         }
         if a.w != old.w || a.h != old.h {
-            let inner = v(a.w - 2., a.h - 2.);
-            self.outer.SetSize(v(a.w, a.h))?;
-            self.edge.SetSize(v(a.w, a.h))?;
+            let outer = v(a.w.max(0.), a.h.max(0.));
+            let inner = v((a.w - 2.).max(0.), (a.h - 2.).max(0.));
+            self.outer.SetSize(outer)?;
+            self.edge.SetSize(outer)?;
             self.inner.SetSize(inner)?;
             self.body.SetSize(inner)?;
         }
@@ -63,7 +64,11 @@ impl Plate {
     }
     pub fn position(&self, layer: &Layer, art: Box2, opacity: f32) -> Result<()> {
         let a = self.last.get();
-        let k = art.w / layer.bounds.w;
+        let k = if layer.bounds.w > 0. {
+            art.w / layer.bounds.w
+        } else {
+            1.
+        };
         layer
             .node
             .SetOffset(xyz(art.x - a.x - 1., art.y - a.y - 1., 0.))?;

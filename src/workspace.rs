@@ -92,8 +92,8 @@ pub fn draw(c: &Canvas, s: &State, hits: &mut ui::Hits) {
     let task = b(15., 493., 137., 36.);
     c.fill(task, 18., 0x1e91caff);
     c.sym("\u{e7c4}", b(26., 493., 26., 36.), 15, 0xffaddeff);
-    c.mid("Task view", b(52., 493., 85., 36.), 14, 0xffc1e4ff);
-    hits.push((task, Action::Desktop(crate::desktop::Tool::TaskView)));
+    c.mid("Full view", b(52., 493., 85., 36.), 14, 0xffc1e4ff);
+    hits.push((task, Action::Expose));
     if !s.note.is_empty() {
         c.right(&s.note, b(155., 491., 241., 38.), 12, DIM);
     } else if count > 1 {

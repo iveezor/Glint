@@ -68,7 +68,11 @@ impl Drag {
 
 impl App {
     pub(super) fn arm_dock(&mut self, slot: usize, x: f32, y: f32) {
-        if self.s.mode != Mode::Bar || self.s.groups.len() < 2 || self.s.group(slot).is_none() {
+        if self.s.mode != Mode::Bar
+            || self.expose.is_some()
+            || self.s.groups.len() < 2
+            || self.s.group(slot).is_none()
+        {
             return;
         }
         unsafe {
@@ -153,10 +157,12 @@ impl App {
             || matches!(
                 m,
                 REPOSITION
+                    | CANCEL_DRAG
                     | SETUP
                     | OPEN
                     | INTRODUCE
                     | winkey::TOGGLE
+                    | winkey::WORKSPACE
                     | WM_HOTKEY
                     | WM_KEYDOWN
                     | WM_RBUTTONDOWN

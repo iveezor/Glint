@@ -154,17 +154,34 @@ pub fn connect(
     let mut raw = [0u8; 8192];
     let mut len = 0;
     loop {
-        if len == raw.len() || stop.load(Ordering::Relaxed) {
+        if len == raw.len() || stop.load(Ordering::Acquire) {
             return Err(bad());
         }
-        let remaining = TIMEOUT.checked_sub(start.elapsed()).ok_or_else(bad)?;
-        stream.set_read_timeout(Some(remaining))?;
-        let n = stream.read(&mut raw[len..])?;
-        if n == 0 {
-            return Err(bad());
-        }
+        let remaining = TIMEOUT
+            .checked_sub(start.elapsed())
+            .filter(|d| !d.is_zero())
+            .ok_or_else(bad)?;
+        stream.set_read_timeout(Some(remaining.min(Duration::from_millis(100))))?;
+        let n = match stream.read(&mut raw[len..]) {
+            Ok(0) => return Err(bad()),
+            Ok(n) => n,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock
+                        | io::ErrorKind::TimedOut
+                        | io::ErrorKind::Interrupted
+                ) =>
+            {
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
         len += n;
-        if raw[..len].ends_with(b"\r\n\r\n") {
+        if let Some(pos) = raw[..len].windows(4).position(|w| w == b"\r\n\r\n") {
+            if pos + 4 != len {
+                return Err(bad());
+            }
             break;
         }
     }
@@ -237,12 +254,19 @@ pub fn connect(
         .map_err(|_| bad())?;
     // Use one deadline for the whole proof, including fragmented frames.
     ws.get_ref().set_nonblocking(true)?;
+    let mut controls = 0u8;
     let first = loop {
         if start.elapsed() >= TIMEOUT || stop.load(Ordering::Acquire) {
             return Err(bad());
         }
         match ws.read() {
             Ok(Message::Binary(bytes)) => break bytes,
+            Ok(Message::Ping(_) | Message::Pong(_)) => {
+                controls += 1;
+                if controls > 16 {
+                    return Err(bad());
+                }
+            }
             Err(Error::Io(e)) if e.kind() == io::ErrorKind::WouldBlock => {
                 if !network::wait(&mut [network::poll(ws.get_ref(), false)], 100) {
                     return Err(bad());

@@ -161,9 +161,34 @@ pub struct Meter {
     pub channel: Channel,
     next: Option<Page>,
 }
+#[derive(PartialEq)]
+struct StripState {
+    level: Option<u8>,
+    muted: bool,
+    ready: bool,
+    label: String,
+}
+impl StripState {
+    fn of(spec: Meter, q: &Controls) -> Self {
+        let ch = spec.channel;
+        let ready = if ch == Channel::Brightness {
+            q.light_ready
+        } else {
+            q.sound_ready
+        };
+        let label = q.sound.line(ch).map(|l| l.name.clone()).unwrap_or_default();
+        Self {
+            level: q.level(ch),
+            muted: muted(q, ch),
+            ready,
+            label,
+        }
+    }
+}
 pub struct Strip {
     spec: Meter,
     layer: Layer,
+    drawn: std::cell::RefCell<Option<StripState>>,
 }
 impl Strip {
     pub fn sync(
@@ -179,16 +204,25 @@ impl Strip {
             }
             for spec in specs {
                 let layer = scene.texture(spec.area, 0., 1., Some(parent))?;
-                strips.push(Self { spec, layer });
+                strips.push(Self {
+                    spec,
+                    layer,
+                    drawn: Default::default(),
+                });
             }
         }
         for item in strips {
-            item.draw(scene, q)?;
+            let state = StripState::of(item.spec, q);
+            if item.drawn.borrow().as_ref() != Some(&state) {
+                item.draw(scene, q)?;
+            }
         }
         Ok(())
     }
     pub fn draw(&self, scene: &Scene, q: &Controls) -> Result<()> {
-        scene.paint(&self.layer, |c| self.spec.paint(c, q))
+        scene.paint(&self.layer, |c| self.spec.paint(c, q))?;
+        *self.drawn.borrow_mut() = Some(StripState::of(self.spec, q));
+        Ok(())
     }
     pub fn channel(&self) -> Channel {
         self.spec.channel
@@ -207,7 +241,12 @@ impl Meter {
     fn register(self, q: &Controls, h: &mut Hits) {
         let a = self.area;
         if q.level(self.channel).is_none() {
-            h.push((a, self.next.map_or(Open(q.page.windows()), go)));
+            let target = if self.channel == Channel::Brightness {
+                Open(Page::Display.windows())
+            } else {
+                Open(Page::Sound.windows())
+            };
+            h.push((a, target));
             return;
         }
         let (x, end, cy) = self.rail();
@@ -220,18 +259,18 @@ impl Meter {
             let left = if self.channel == Channel::Brightness {
                 0.
             } else {
-                49.
+                60.
             };
             if left > 0. {
                 h.push((
-                    b(a.x + 3., a.y + 2., left - 4., cy - 18.),
+                    b(a.x + 6., a.y + 2., left - 7., cy - 18.),
                     Control(Command::Mute(self.channel)),
                 ));
             }
             h.push((b(a.x + left, a.y + 2., a.w - left - 3., cy - 18.), go(page)));
         } else if self.channel != Channel::Brightness {
             h.push((
-                b(a.x + 6., a.y + (a.h - 53.) * 0.5, 56., 53.),
+                b(a.x + 9., a.y + (a.h - 53.) * 0.5, 56., 53.),
                 Control(Command::Mute(self.channel)),
             ));
         }
@@ -265,7 +304,7 @@ impl Meter {
                 "Checking audio…"
             };
             c.text(info, b(68., 36., c.w - 115., 23.), 13, SOFT);
-            c.sym(ARROW, b(c.w - 42., 0., 36., c.h), 12, WHITE);
+            c.sym(OPEN, b(c.w - 42., 0., 36., c.h), 12, WHITE);
             return;
         };
         let title_y = (c.h * if large { 0.29 } else { 0.321 }).round();
@@ -333,7 +372,7 @@ impl Painter<'_, '_> {
     }
     fn meter(&mut self, ch: Channel, y: f32, h: f32, next: Option<Page>) {
         let area = b(16., y, W, h);
-        tile_surface(self.c, area, if next.is_some() { 16. } else { 16. });
+        tile_surface(self.c, area, 16.);
         let m = Meter {
             area,
             channel: ch,
@@ -840,15 +879,17 @@ impl Painter<'_, '_> {
             }
             self.hits.push((a, Control(Command::Pin(i))));
         }
-        if q.monitors.len() < 2 {
+        let disconnected = !active && !q.monitors.iter().any(|m| m.id == q.pin);
+        if q.monitors.len() < 2 || disconnected {
             let caption = if q.monitors.is_empty() {
                 "No displays found"
-            } else if !active && !q.monitors.iter().any(|m| m.id == q.pin) {
+            } else if disconnected {
                 "Pinned display disconnected. Using the main screen."
             } else {
                 "Connect another display to move Glint between screens."
             };
-            c.text(caption, b(23., 216., 378., 47.), 13, SOFT);
+            let y = if q.monitors.len() < 2 { 216. } else { 244. };
+            c.text(caption, b(23., y, 378., 24.), 13, SOFT);
         }
         self.row(
             270.,
@@ -882,14 +923,30 @@ impl Painter<'_, '_> {
         };
         c.bold(&text, b(82., 74., 91., 40.), 24, WHITE);
         c.text(
-            if ac { "Plugged in" } else { "On battery" },
+            if level > 100 {
+                if ac {
+                    "Plugged in"
+                } else {
+                    "Desktop power"
+                }
+            } else if ac {
+                "Plugged in"
+            } else {
+                "On battery"
+            },
             b(171., 77., 200., 36.),
             14,
             color,
         );
-        c.fill(b(82., 124., 296., 6.), 3., 0x2affffff);
         if level <= 100 {
-            c.fill(b(82., 124., 296. * level as f32 / 100., 6.), 3., color);
+            c.fill(b(82., 124., 296., 6.), 3., 0x2affffff);
+            if level > 0 {
+                c.fill(
+                    b(82., 124., (296. * level as f32 / 100.).max(6.), 6.),
+                    3.,
+                    color,
+                );
+            }
         }
         self.rows(
             169.,

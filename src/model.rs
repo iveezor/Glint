@@ -36,6 +36,7 @@ pub enum Action {
     Focus(u64),
     Soundscape,
     Workspace,
+    Expose,
     WidgetTab(usize),
     Widget(usize),
     Done(usize),
@@ -320,12 +321,38 @@ impl Layout {
             cells[0].w = 90.;
         }
         if upper {
-            let mut edge = cells[3].x + cells[3].w;
+            let up_w = [5, 4]
+                .into_iter()
+                .filter(|&i| i != which)
+                .map(|i| cells[i].w)
+                .sum::<f32>()
+                + if which != 4 && which != 5 { 9. } else { 0. };
+            let mut edge = (cells[3].x + cells[3].w).min(self.width - 8.);
             let mut y = cells[3].y - 55.;
+            let hits_body = |edge: f32, y: f32| {
+                let left = edge - up_w;
+                left < body.x + body.w && edge > body.x && y < body.y + body.h && y + 35. > body.y
+            };
             if y < 10. {
                 // Exceptionally tall app grids can use the opposite wing.
+                let anchor = if which == 2 { body.x } else { cells[2].x };
                 y = bottom - 127.;
-                edge = cells[2].x - 9.;
+                edge = (anchor - 9.).min(self.width - 8.);
+                if edge - up_w < 8. || hits_body(edge, y) {
+                    y = (body.y - 44.).max(8.);
+                    edge = (body.x + body.w).min(self.width - 8.).max(up_w + 8.);
+                }
+            } else if hits_body(edge, y) {
+                let above_body = (body.y - 44.).min(cells[3].y - 44.);
+                if above_body >= 8. {
+                    y = above_body;
+                } else {
+                    let left_edge = (body.x - 9.).min(self.width - 8.);
+                    if left_edge - up_w >= 8. && !hits_body(left_edge, bottom - 127.) {
+                        edge = left_edge;
+                        y = bottom - 127.;
+                    }
+                }
             }
             for i in [5, 4] {
                 if i == which {
@@ -512,7 +539,7 @@ impl State {
             dock: (0..6).collect(),
             groups: (0..6).map(Group::installed).collect(),
             prior_dock: None,
-            ordered: vec![],
+            ordered: (0..6).collect(),
             hot: Action::None,
             query: String::new(),
             results: vec![],
@@ -557,6 +584,9 @@ impl State {
 
     pub fn index(&mut self, apps: Vec<Item>, files: Vec<Item>) {
         self.groups.clear();
+        self.results.clear();
+        self.selected = 0;
+        self.hot = Action::None;
         self.apps = apps;
         self.requested.clear();
         self.files = files;
@@ -578,6 +608,8 @@ impl State {
         self.ordered = (0..self.apps.len()).collect();
         self.ordered
             .sort_by_cached_key(|i| self.apps[*i].name.to_lowercase());
+        let max_page = self.ordered.len().saturating_sub(1) / 36;
+        self.page = (self.page.max(0) as usize).min(max_page) as i32;
         self.regroup();
     }
     pub fn pins(&self) -> Vec<usize> {
@@ -695,7 +727,8 @@ impl State {
     }
     pub fn remaining(&self) -> Option<String> {
         self.timer.map(|(until, _)| {
-            let s = until.saturating_duration_since(Instant::now()).as_secs() + 1;
+            let d = until.saturating_duration_since(Instant::now());
+            let s = d.as_secs() + u64::from(d.subsec_nanos() > 0);
             format!("{:02}:{:02}", s / 60, s % 60)
         })
     }
@@ -824,13 +857,28 @@ impl State {
     pub fn group(&self, slot: usize) -> Option<&Group> {
         self.groups.get(slot.checked_sub(1)?)
     }
+    pub fn window_item(&self, win_idx: usize) -> Option<&Item> {
+        self.groups
+            .iter()
+            .find(|g| g.wins.contains(&win_idx))
+            .map(|g| g.item(self))
+    }
+    pub fn window_catalog(&self, win_idx: usize) -> Option<usize> {
+        self.groups
+            .iter()
+            .find(|g| g.wins.contains(&win_idx))
+            .and_then(Group::catalog)
+    }
     pub fn label(&self, t: Target) -> (&str, &str) {
         match t {
             Target::App(i) => (&self.apps[i].name, "App"),
             Target::Window(i) => (&self.wins[i].name, "Open window"),
             Target::File(i) => (
                 &self.files[i].name,
-                if self.files[i].path.ends_with(".lnk") {
+                if std::path::Path::new(&self.files[i].path)
+                    .extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("lnk"))
+                {
                     "Recent item"
                 } else {
                     "Folder"
@@ -845,6 +893,11 @@ impl State {
     }
     pub fn search(&mut self) {
         let q = self.query.trim().to_lowercase();
+        if q.is_empty() {
+            self.results.clear();
+            self.selected = 0;
+            return;
+        }
         let mut hits = vec![];
         for (kind, items) in [
             self.apps.len(),
@@ -864,22 +917,30 @@ impl State {
                 };
                 let name = self.label(t).0.to_lowercase();
                 let alias = if let Target::Setting(id) = t {
-                    crate::quick::alias(SETTINGS[id].1, &q)
+                    crate::quick::alias_score(SETTINGS[id].1, &q)
                 } else {
-                    false
+                    None
                 };
-                let score = if name == q || alias {
-                    0
+                let base = if name == q {
+                    Some(0u8)
                 } else if name.starts_with(&q) {
-                    1
+                    Some(1)
                 } else if name.split_whitespace().any(|s| s.starts_with(&q)) {
-                    2
+                    Some(2)
                 } else if name.contains(&q) {
-                    3
+                    Some(3)
                 } else {
+                    None
+                };
+                let Some(score) = (match (base, alias) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (Some(a), None) => Some(a),
+                    (None, Some(b)) => Some(b),
+                    (None, None) => None,
+                }) else {
                     continue;
                 };
-                hits.push(((score, kind, name.len()), t));
+                hits.push(((score, kind, name.chars().count()), t));
             }
         }
         hits.sort_by_key(|h| h.0);
@@ -895,7 +956,7 @@ impl State {
             Mode::All => self
                 .ordered
                 .iter()
-                .skip(self.page as usize * 36)
+                .skip(self.page.max(0) as usize * 36)
                 .take(36)
                 .copied()
                 .collect(),
@@ -921,9 +982,10 @@ impl State {
         }
         let mut needed = vec![];
         for i in visible {
-            let a = &self.apps[i];
-            if a.image.w == 0 && self.requested.insert(i) {
-                needed.push(i);
+            if let Some(a) = self.apps.get(i) {
+                if a.image.w == 0 && self.requested.insert(i) {
+                    needed.push(i);
+                }
             }
         }
         if !needed.is_empty() {
@@ -933,7 +995,7 @@ impl State {
         }
     }
     pub fn trim_icons(&mut self) {
-        let mut keep = self.pins();
+        let mut keep: std::collections::HashSet<usize> = self.pins().into_iter().collect();
         keep.extend(self.groups.iter().filter_map(Group::catalog));
         for (i, a) in self.apps.iter_mut().enumerate() {
             if !keep.contains(&i) && a.image.w > 0 {
@@ -950,9 +1012,16 @@ impl State {
         }
         // Bound the cache when paging through very large libraries.
         if self.apps.iter().filter(|a| a.image.w > 0).count() > 84 {
-            let mut keep = self.pins();
+            let mut keep: std::collections::HashSet<usize> = self.pins().into_iter().collect();
             keep.extend(self.groups.iter().filter_map(Group::catalog));
-            keep.extend(self.ordered.iter().skip(self.page as usize * 36).take(36));
+            if self.mode == Mode::All {
+                keep.extend(
+                    self.ordered
+                        .iter()
+                        .skip(self.page.max(0) as usize * 36)
+                        .take(36),
+                );
+            }
             keep.extend(self.results.iter().filter_map(|t| {
                 if let Target::App(i) = t {
                     Some(*i)
@@ -961,7 +1030,7 @@ impl State {
                 }
             }));
             for (i, a) in self.apps.iter_mut().enumerate() {
-                if !keep.contains(&i) {
+                if !keep.contains(&i) && a.image.w > 0 {
                     a.image = Picture::default();
                     self.requested.remove(&i);
                 }
@@ -1388,10 +1457,84 @@ mod tests {
     #[test]
     fn fits() {
         for w in [1420., 1440., 1536., 1920., 2500.] {
-            for m in [Mode::Bar, Mode::Day, Mode::Home, Mode::All, Mode::Search] {
+            for m in [
+                Mode::Bar,
+                Mode::Day,
+                Mode::Home,
+                Mode::All,
+                Mode::Search,
+                Mode::Workspace,
+            ] {
                 let l = Layout::new(w, 803., m);
                 assert!(l.date.x > 0. && l.desk.x + l.desk.w < w && l.main.y > 0.);
             }
         }
+    }
+    #[test]
+    fn expand_never_overlaps_pills_across_widths_and_pin_counts() {
+        let overlaps = |a: Box2, b: Box2| {
+            let x = (a.x + a.w).min(b.x + b.w) - a.x.max(b.x);
+            let y = (a.y + a.h).min(b.y + b.h) - a.y.max(b.y);
+            x > 0.5 && y > 0.5
+        };
+        for w in [960., 1080., 1280., 1440., 1920., 2560.] {
+            for pins in [0, 1, 9, 15, 25, 45, 260] {
+                for mode in [Mode::Day, Mode::Home, Mode::Search, Mode::Workspace] {
+                    let l = Layout::new(w, 807., mode).with_pins(pins);
+                    let active = [l.date, l.status, l.apps, l.cpu, l.desk, l.main];
+                    for i in 0..active.len() {
+                        for j in (i + 1)..active.len() {
+                            assert!(
+                                !overlaps(active[i], active[j]),
+                                "overlap w={w} pins={pins} mode={mode:?}: {:?} vs {:?}",
+                                active[i],
+                                active[j]
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+    #[test]
+    fn search_preserves_short_app_prefixes_and_ignores_blank_queries() {
+        let mut s = State::new(true, true);
+        s.index(
+            vec![
+                Item::new("Settings", "settings"),
+                Item::new("Spotify", "spotify"),
+                Item::new("Paint", "paint"),
+                Item::new("Discord", "discord"),
+                Item::new("Visual Studio Code", "code"),
+                Item::new("Microsoft Edge", "edge"),
+                Item::new("Photos", "photos"),
+            ],
+            vec![],
+        );
+        for (q, expected) in [
+            ("se", 0),
+            ("sp", 1),
+            ("pa", 2),
+            ("di", 3),
+            ("co", 4),
+            ("mi", 5),
+            ("ph", 6),
+        ] {
+            s.query = q.into();
+            s.search();
+            assert_eq!(s.results.first(), Some(&Target::App(expected)), "query={q}");
+        }
+        s.query = "   ".into();
+        s.search();
+        assert!(s.results.is_empty());
+        // Re-indexing clears stale search results and clamps page.
+        s.query = "sp".into();
+        s.search();
+        s.page = 5;
+        s.hot = Action::Run(Target::App(1));
+        s.index(vec![Item::new("Only", "only")], vec![]);
+        assert!(s.results.is_empty());
+        assert_eq!(s.page, 0);
+        assert_eq!(s.hot, Action::None);
     }
 }

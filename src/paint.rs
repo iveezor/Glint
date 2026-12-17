@@ -1,7 +1,7 @@
 //! Retained composition surfaces. Coordinates are DIPs, textures are native pixels.
 #[path = "backdrop.rs"]
 mod backdrop;
-pub use backdrop::Arrival;
+pub use backdrop::{full_blur, Arrival};
 #[path = "entrance.rs"]
 mod entrance;
 pub use entrance::{Entrance, LEAD, SLIDE_MS};
@@ -21,7 +21,10 @@ pub use nightfall::{Detail, PANEL_RADIUS};
 #[path = "page_edges.rs"]
 mod page_edges;
 pub use clock_pill::ClockPill;
-pub use dock_shape::Crown;
+pub use dock_shape::{color as comp_color, Crown};
+pub fn nightfall_finish(comp: &Compositor, rim: bool) -> Result<CompositionBrush> {
+    nightfall::finish(comp, rim)
+}
 use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
@@ -81,21 +84,34 @@ impl Picture {
         {
             return Self::default();
         }
+        let mut has_alpha = false;
+        let mut has_rgb = false;
         let mut alpha = false;
         for p in self.data.as_chunks::<4>().0 {
-            if p[3] != 0 && p[3] < 250 && p[..3].iter().any(|&v| v > p[3].saturating_add(4)) {
-                alpha = true;
-                break;
+            if p[3] != 0 {
+                has_alpha = true;
+                if p[3] < 250 && p[..3].iter().any(|&v| v > p[3].saturating_add(4)) {
+                    alpha = true;
+                    break;
+                }
+            } else if p[0] | p[1] | p[2] != 0 {
+                has_rgb = true;
             }
         }
-        for p in self.data.as_chunks_mut::<4>().0 {
-            let a = p[3];
-            for v in &mut p[..3] {
-                *v = if alpha {
-                    ((*v as u16 * a as u16 + 127) / 255) as u8
-                } else {
-                    (*v).min(a)
-                };
+        if !has_alpha && has_rgb {
+            for p in self.data.as_chunks_mut::<4>().0 {
+                p[3] = 255;
+            }
+        } else {
+            for p in self.data.as_chunks_mut::<4>().0 {
+                let a = p[3];
+                for v in &mut p[..3] {
+                    *v = if alpha {
+                        ((*v as u16 * a as u16 + 127) / 255) as u8
+                    } else {
+                        (*v).min(a)
+                    };
+                }
             }
         }
         // Some AppsFolder providers put a small icon inside a large, almost
@@ -308,6 +324,14 @@ pub struct Rollover {
 }
 impl Rollover {
     pub fn new(scene: &Scene, parent: &Layer) -> Result<Self> {
+        Self::attach(scene, &parent.content.Children()?)
+    }
+    /// Attach to the pill's clipped body so the rollover stays visible even
+    /// while `media.content` fades out underneath a notification banner.
+    pub fn new_on_body(scene: &Scene, parent: &Layer) -> Result<Self> {
+        Self::attach(scene, &parent.content.Parent()?.Children()?)
+    }
+    fn attach(scene: &Scene, children: &VisualCollection) -> Result<Self> {
         let shape = scene.comp.CreateRoundedRectangleGeometry()?;
         let node = scene.comp.CreateSpriteVisual()?;
         node.SetClip(&scene.comp.CreateGeometricClipWithGeometry(&shape)?)?;
@@ -318,7 +342,7 @@ impl Rollover {
             A: 17,
         })?)?;
         node.SetOpacity(0.)?;
-        parent.content.Children()?.InsertAtTop(&node)?;
+        children.InsertAtTop(&node)?;
         Ok(Self {
             node,
             shape,
@@ -336,13 +360,14 @@ impl Rollover {
         }
         if let Some(a) = target {
             let radius = match a.h {
+                87. => 18.,
                 85. => 17.,
-                65. => 16.,
-                72. | 55. | 52. | 49. => 15.,
-                73. => 16.,
+                73. | 71. | 65. | 59. => 16.,
+                72. | 56. | 55. | 52. | 49. => 15.,
                 44. if a.w == 44. => 22.,
                 53. if a.w == 56. => 26.5,
-                29. | 36. => a.w.min(a.h) * 0.5,
+                39. if a.w == 40. => 19.5,
+                28. | 29. | 36. => a.w.min(a.h) * 0.5,
                 43. => 18.,
                 _ => (a.h * 0.30).min(12.),
             };
@@ -358,7 +383,7 @@ impl Rollover {
                         && (old.y - a.y).abs() < a.h + 20.
                 })
             {
-                scene.motion_on(&self.node, "Offset", None, to, 40, false)?;
+                scene.motion_on(&self.node, h!("Offset"), None, to, 40, false)?;
             } else {
                 self.node.StopAnimation(h!("Offset"))?;
                 self.node.SetOffset(to)?;
@@ -450,7 +475,7 @@ impl Scene {
         })
     }
     pub fn shelve(&self, tucked: bool, immediate: bool) -> Result<()> {
-        self.backdrop(!tucked, !immediate || !tucked);
+        self.backdrop(!tucked, !immediate);
         let pos = xyz(0., if tucked { 60. * self.scale } else { 0. }, 0.);
         let alpha = if tucked { 0. } else { 1. };
         if immediate || !self.motion {
@@ -567,6 +592,41 @@ impl Scene {
             bounds: area,
         })
     }
+    /// A minimal single-visual surface not attached to the dock root, sized
+    /// for an explicit DPI scale (used by full-screen overlays on any monitor).
+    pub fn detached_surface(&self, area: Box2, scale: f32) -> Result<Layer> {
+        let density = scale.max(0.5);
+        let (w, h) = (area.w.max(1.), area.h.max(1.));
+        let size = Size {
+            Width: (w * density).round().max(1.),
+            Height: (h * density).round().max(1.),
+        };
+        let surface = self.dev.CreateDrawingSurface(
+            size,
+            DirectXPixelFormat::B8G8R8A8UIntNormalized,
+            DirectXAlphaMode::Premultiplied,
+        )?;
+        let node = self.comp.CreateSpriteVisual()?;
+        node.SetSize(v(w, h))?;
+        node.SetOffset(xyz(area.x, area.y, 0.))?;
+        let pixels = self.comp.CreateSurfaceBrushWithSurface(&surface)?;
+        pixels.SetStretch(CompositionStretch::Fill)?;
+        pixels.SetBitmapInterpolationMode(CompositionBitmapInterpolationMode::Linear)?;
+        node.SetBrush(&pixels)?;
+        Ok(Layer {
+            join: RefCell::new(None),
+            marks: Vec::new(),
+            edge: None,
+            skin: None,
+            content: node.clone(),
+            density,
+            mask: None,
+            radius: 0.,
+            node,
+            surface,
+            bounds: area,
+        })
+    }
     pub fn attach(&self, l: &Layer) -> Result<()> {
         self.root.Children()?.InsertAtTop(&l.node)
     }
@@ -639,7 +699,7 @@ impl Scene {
     fn animate(
         &self,
         l: &Layer,
-        property: &str,
+        property: &HSTRING,
         from: Option<Vector3>,
         to: Vector3,
         duration: i64,
@@ -650,7 +710,7 @@ impl Scene {
     fn motion_on(
         &self,
         node: &SpriteVisual,
-        property: &str,
+        property: &HSTRING,
         from: Option<Vector3>,
         to: Vector3,
         duration: i64,
@@ -666,10 +726,11 @@ impl Scene {
             v(0.20, if bounce { 1.095 } else { 1. }),
         )?;
         anim.InsertKeyFrameWithEasingFunction(1., to, &curve)?;
-        node.StartAnimation(&HSTRING::from(property), &anim)
+        node.StartAnimation(property, &anim)
     }
     pub fn slide(&self, l: &mut Layer, x: f32, y: f32, duration: i64) -> Result<()> {
-        if (x, y) == (l.bounds.x, l.bounds.y) {
+        let same = (x, y) == (l.bounds.x, l.bounds.y);
+        if same && self.motion && duration > 0 {
             return Ok(());
         }
         l.bounds.x = x;
@@ -695,14 +756,15 @@ impl Scene {
         comp.CreateCubicBezierEasingFunction(a, b)
     }
     pub fn glide(&self, l: &mut Layer, x: f32, y: f32, duration: i64) -> Result<()> {
-        if (x, y) == (l.bounds.x, l.bounds.y) {
+        let same = (x, y) == (l.bounds.x, l.bounds.y);
+        if same && self.motion && duration > 0 {
             return Ok(());
         }
         l.bounds.x = x;
         l.bounds.y = y;
         let to = xyz(x, y, 0.);
-        if self.motion {
-            self.animate(l, "Offset", None, to, duration, false)
+        if self.motion && duration > 0 {
+            self.animate(l, h!("Offset"), None, to, duration, false)
         } else {
             l.node.StopAnimation(h!("Offset"))?;
             l.node.SetOffset(to)
@@ -710,8 +772,8 @@ impl Scene {
     }
     pub fn magnify(&self, l: &Layer, scale: f32, duration: i64) -> Result<()> {
         let to = xyz(scale, scale, 1.);
-        if self.motion {
-            self.animate(l, "Scale", None, to, duration, false)
+        if self.motion && duration > 0 {
+            self.animate(l, h!("Scale"), None, to, duration, false)
         } else {
             l.node.StopAnimation(h!("Scale"))?;
             l.node.SetScale(to)
@@ -727,7 +789,7 @@ impl Scene {
         if self.motion {
             self.animate(
                 l,
-                "Scale",
+                h!("Scale"),
                 None,
                 target,
                 if emphasis < 0. {
@@ -740,6 +802,7 @@ impl Scene {
                 emphasis > 0.,
             )
         } else {
+            l.node.StopAnimation(h!("Scale"))?;
             l.node.SetScale(target)
         }
     }
@@ -835,7 +898,7 @@ impl Scene {
         let dx = if back { -24. } else { 24. };
         self.animate(
             face,
-            "Offset",
+            h!("Offset"),
             Some(xyz(dx, 0., 0.)),
             xyz(0., 0., 0.),
             174,
@@ -861,18 +924,18 @@ impl Scene {
         );
         let full = xyz(a.x, a.y, 0.);
         if opening {
-            self.animate(l, "Offset", Some(start), full, ms_total, true)?;
+            self.animate(l, h!("Offset"), Some(start), full, ms_total, true)?;
             self.animate(
                 l,
-                "Scale",
+                h!("Scale"),
                 Some(xyz(k, k, 1.)),
                 xyz(1., 1., 1.),
                 ms_total,
                 true,
             )?;
         } else {
-            self.animate(l, "Offset", None, start, ms_total, false)?;
-            self.animate(l, "Scale", None, xyz(k, k, 1.), ms_total, false)?;
+            self.animate(l, h!("Offset"), None, start, ms_total, false)?;
+            self.animate(l, h!("Scale"), None, xyz(k, k, 1.), ms_total, false)?;
         }
         if let Some(mask) = &l.mask {
             let ease = self
@@ -999,16 +1062,29 @@ impl Canvas<'_> {
         }
     }
     fn stops(&self, colors: &[(f32, u32)]) -> Result<ID2D1GradientStopCollection> {
-        let stops: Vec<_> = colors
-            .iter()
-            .map(|&(position, col)| D2D1_GRADIENT_STOP {
-                position,
-                color: c(col),
-            })
-            .collect();
+        let mut stack = [D2D1_GRADIENT_STOP::default(); 8];
+        let overflow;
+        let slice = if colors.len() <= stack.len() {
+            for (dst, &(position, col)) in stack.iter_mut().zip(colors) {
+                *dst = D2D1_GRADIENT_STOP {
+                    position,
+                    color: c(col),
+                };
+            }
+            &stack[..colors.len()]
+        } else {
+            overflow = colors
+                .iter()
+                .map(|&(position, col)| D2D1_GRADIENT_STOP {
+                    position,
+                    color: c(col),
+                })
+                .collect::<Vec<_>>();
+            &overflow
+        };
         unsafe {
             self.rt
-                .CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)
+                .CreateGradientStopCollection(slice, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)
         }
     }
     pub fn gradient(&self, a: Box2, r: f32, stops: &[(f32, u32)]) {
@@ -1043,92 +1119,107 @@ impl Canvas<'_> {
             }
         }
     }
-    fn write(&self, text: &str, a: Box2, size: u8, col: u32, kind: u8, center: bool) {
+    fn format(&self, size: u8, kind: u8, center: bool) -> Option<IDWriteTextFormat> {
+        let size = size.max(1);
+        let key = (size, kind, center);
+        let mut cache = self.scene.formats.borrow_mut();
+        if let Some(fmt) = cache.get(&key) {
+            return Some(fmt.clone());
+        }
         unsafe {
-            let key = (size, kind, center);
-            let mut cache = self.scene.formats.borrow_mut();
-            let font = cache.entry(key).or_insert_with(|| {
-                let family = if kind == 2 {
-                    w!("Segoe Fluent Icons")
-                } else {
-                    w!("Segoe UI Variable Text")
-                };
-                let weight = if kind == 1 {
-                    DWRITE_FONT_WEIGHT_SEMI_BOLD
-                } else {
-                    DWRITE_FONT_WEIGHT_NORMAL
-                };
-                let fmt = self
-                    .scene
-                    .text
-                    .CreateTextFormat(
-                        family,
-                        None,
-                        weight,
-                        DWRITE_FONT_STYLE_NORMAL,
-                        DWRITE_FONT_STRETCH_NORMAL,
-                        size as f32,
-                        w!("en-US"),
-                    )
-                    .unwrap();
-                let _ = fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-                let _ = fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-                if center {
-                    let _ = fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-                } else if kind == 3 {
-                    let _ = fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
+            let family = if kind == 2 {
+                w!("Segoe Fluent Icons")
+            } else {
+                w!("Segoe UI Variable Text")
+            };
+            let weight = if kind == 1 {
+                DWRITE_FONT_WEIGHT_SEMI_BOLD
+            } else {
+                DWRITE_FONT_WEIGHT_NORMAL
+            };
+            let fmt = self
+                .scene
+                .text
+                .CreateTextFormat(
+                    family,
+                    None,
+                    weight,
+                    DWRITE_FONT_STYLE_NORMAL,
+                    DWRITE_FONT_STRETCH_NORMAL,
+                    size as f32,
+                    w!("en-US"),
+                )
+                .ok()?;
+            let _ = fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+            let _ = fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            if center {
+                let _ = fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+            } else if kind == 3 {
+                let _ = fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
+            }
+            if kind != 2 {
+                if let Ok(mark) = self.scene.text.CreateEllipsisTrimmingSign(&fmt) {
+                    let _ = fmt.SetTrimming(
+                        &DWRITE_TRIMMING {
+                            granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+                            ..Default::default()
+                        },
+                        &mark,
+                    );
                 }
-                if kind != 2 {
-                    if let Ok(mark) = self.scene.text.CreateEllipsisTrimmingSign(&fmt) {
-                        let _ = fmt.SetTrimming(
-                            &DWRITE_TRIMMING {
-                                granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
-                                ..Default::default()
-                            },
-                            &mark,
-                        );
-                    }
-                }
-                fmt
-            });
-            let utf: Vec<u16> = text.encode_utf16().collect();
+            }
+            cache.insert(key, fmt.clone());
+            Some(fmt)
+        }
+    }
+    fn with_utf16<R>(text: &str, f: impl FnOnce(&[u16]) -> R) -> R {
+        let mut stack = [0u16; 128];
+        let mut n = 0;
+        for u in text.encode_utf16() {
+            if n < stack.len() {
+                stack[n] = u;
+                n += 1;
+            } else {
+                let mut heap = Vec::with_capacity(text.len());
+                heap.extend_from_slice(&stack);
+                heap.push(u);
+                heap.extend(text.encode_utf16().skip(stack.len() + 1));
+                return f(&heap);
+            }
+        }
+        f(&stack[..n])
+    }
+    fn write(&self, text: &str, a: Box2, size: u8, col: u32, kind: u8, center: bool) {
+        let Some(font) = self.format(size, kind, center) else {
+            return;
+        };
+        Self::with_utf16(text, |utf| unsafe {
             self.rt.DrawText(
-                &utf,
-                &*font,
+                utf,
+                &font,
                 &a.rect(),
                 self.brush(col),
                 D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
                 DWRITE_MEASURING_MODE_NATURAL,
             );
-        }
+        });
     }
     pub fn text(&self, t: &str, a: Box2, size: u8, col: u32) {
         self.write(t, a, size, col, 0, false)
     }
     pub fn label_width(&self, text: &str, size: u8) -> f32 {
-        unsafe {
+        let Some(fmt) = self.format(size, 1, false) else {
+            return 76.;
+        };
+        Self::with_utf16(text, |utf| unsafe {
             let measure = || -> Result<f32> {
-                let fmt = self.scene.text.CreateTextFormat(
-                    w!("Segoe UI Variable Text"),
-                    None,
-                    DWRITE_FONT_WEIGHT_SEMI_BOLD,
-                    DWRITE_FONT_STYLE_NORMAL,
-                    DWRITE_FONT_STRETCH_NORMAL,
-                    size as f32,
-                    w!("en-US"),
-                )?;
-                let l = self.scene.text.CreateTextLayout(
-                    &text.encode_utf16().collect::<Vec<_>>(),
-                    &fmt,
-                    4096.,
-                    42.,
-                )?;
+                let l = self.scene.text.CreateTextLayout(utf, &fmt, 4096., 42.)?;
                 let mut m = DWRITE_TEXT_METRICS::default();
                 l.GetMetrics(&mut m)?;
                 Ok(m.width)
             };
             measure().unwrap_or(76.)
-        }
+        })
     }
     pub fn bold(&self, t: &str, a: Box2, size: u8, col: u32) {
         self.write(t, a, size, col, 1, false)
@@ -1150,39 +1241,42 @@ impl Canvas<'_> {
         };
         let stroke_len = points.len();
         if stroke_len >= 2 {
-            let path_points: Vec<_> = points.iter().map(|&(x, y)| v(x, y)).collect();
+            let mut stack = [v(0., 0.); 26];
+            let overflow;
+            let path_points: &[Vector2] = if stroke_len <= stack.len() {
+                for (dst, &(x, y)) in stack.iter_mut().zip(points) {
+                    *dst = v(x, y);
+                }
+                &stack[..stroke_len]
+            } else {
+                overflow = points.iter().map(|&(x, y)| v(x, y)).collect::<Vec<_>>();
+                &overflow
+            };
             unsafe {
-                let Ok(path) = self.rt.GetFactory().and_then(|f| f.CreatePathGeometry()) else {
+                let Ok(factory) = self.rt.GetFactory() else {
                     return;
                 };
-                let Ok(sink) = path.Open() else { return };
-                sink.BeginFigure(path_points[0], D2D1_FIGURE_BEGIN_HOLLOW);
-                sink.AddLines(&path_points[1..]);
-                sink.EndFigure(D2D1_FIGURE_END_OPEN);
                 if large {
-                    sink.BeginFigure(v(points[0].0, base), D2D1_FIGURE_BEGIN_FILLED);
-                    sink.AddLines(&path_points);
-                    sink.AddLine(v(end_x, base));
-                    sink.EndFigure(D2D1_FIGURE_END_CLOSED);
-                }
-                if sink.Close().is_ok() {
-                    if large {
-                        self.rt.FillGeometry(&path, self.brush(0x2073bdff), None);
-                    } else {
-                        self.rt.DrawGeometry(&path, self.brush(col), width, None);
+                    if let Ok(area) = factory.CreatePathGeometry() {
+                        if let Ok(sink) = area.Open() {
+                            sink.BeginFigure(v(points[0].0, base), D2D1_FIGURE_BEGIN_FILLED);
+                            sink.AddLines(path_points);
+                            sink.AddLine(v(end_x, base));
+                            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+                            if sink.Close().is_ok() {
+                                self.rt.FillGeometry(&area, self.brush(0x2073bdff), None);
+                            }
+                        }
                     }
                 }
-                if large {
-                    let Ok(trace) = self.rt.GetFactory().and_then(|f| f.CreatePathGeometry())
-                    else {
-                        return;
-                    };
-                    let Ok(lines) = trace.Open() else { return };
-                    lines.BeginFigure(path_points[0], D2D1_FIGURE_BEGIN_HOLLOW);
-                    lines.AddLines(&path_points[1..]);
-                    lines.EndFigure(D2D1_FIGURE_END_OPEN);
-                    if lines.Close().is_ok() {
-                        self.rt.DrawGeometry(&trace, self.brush(col), width, None);
+                if let Ok(trace) = factory.CreatePathGeometry() {
+                    if let Ok(lines) = trace.Open() {
+                        lines.BeginFigure(path_points[0], D2D1_FIGURE_BEGIN_HOLLOW);
+                        lines.AddLines(&path_points[1..]);
+                        lines.EndFigure(D2D1_FIGURE_END_OPEN);
+                        if lines.Close().is_ok() {
+                            self.rt.DrawGeometry(&trace, self.brush(col), width, None);
+                        }
                     }
                 }
             }
@@ -1222,7 +1316,7 @@ impl Canvas<'_> {
         self.rounded_image(p, a, 0.)
     }
     pub fn rounded_image(&self, p: &Picture, a: Box2, r: f32) {
-        self.image_fit(p, a, r, false);
+        self.image_fit(p, a, r, true);
     }
     pub fn cover_image(&self, p: &Picture, a: Box2, r: f32) {
         self.image_fit(p, a, r, true);
@@ -1283,8 +1377,13 @@ impl Canvas<'_> {
 impl Scene {
     pub fn detach(&self) -> Result<()> {
         self.park_backdrop();
-        self._target.SetRoot(None)?;
+        let _ = self._target.SetRoot(None);
         self._target.Close()
+    }
+}
+impl Drop for Scene {
+    fn drop(&mut self) {
+        let _ = self.detach();
     }
 }
 

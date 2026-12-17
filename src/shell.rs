@@ -61,6 +61,9 @@ impl Item {
     }
 }
 unsafe fn string(p: PWSTR) -> String {
+    if p.is_null() {
+        return String::new();
+    }
     let s = p.to_string().unwrap_or_default();
     CoTaskMemFree(Some(p.0.cast()));
     s
@@ -73,15 +76,34 @@ pub fn folder(id: &GUID) -> String {
     }
 }
 pub fn data_file(name: &str) -> PathBuf {
-    PathBuf::from(env::var_os("LOCALAPPDATA").unwrap_or_default())
-        .join("Glint")
-        .join(name)
+    let base = env::var_os("LOCALAPPDATA")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(folder(&FOLDERID_LocalAppData)));
+    base.join("Glint").join(name)
 }
 pub fn save(name: &str, v: &[String]) -> bool {
     let path = data_file(name);
-    fs::create_dir_all(path.parent().unwrap())
-        .and_then(|_| fs::write(path, v.join("\n")))
-        .is_ok()
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    if fs::create_dir_all(parent).is_err() {
+        return false;
+    }
+    let mut nonce = [0u8; 8];
+    let _ = getrandom::fill(&mut nonce);
+    let suffix = u64::from_le_bytes(nonce);
+    let tmp = parent.join(format!("{name}.{}.{suffix:016x}.tmp", std::process::id()));
+    if fs::write(&tmp, v.join("\n")).is_err() {
+        let _ = fs::remove_file(&tmp);
+        return false;
+    }
+    if fs::rename(&tmp, &path).is_ok() {
+        return true;
+    }
+    let ok = fs::write(&path, v.join("\n")).is_ok();
+    let _ = fs::remove_file(&tmp);
+    ok
 }
 pub fn load(name: &str) -> Vec<String> {
     fs::read_to_string(data_file(name))
@@ -122,22 +144,29 @@ unsafe fn icon(item: &IShellItem) -> Result<Picture> {
         };
         let mut data = vec![0u8; (w * h * 4) as usize];
         let dc = GetDC(None);
-        let lines = GetDIBits(
-            dc,
-            bmp,
-            0,
-            h as u32,
-            Some(data.as_mut_ptr().cast()),
-            &mut info,
-            DIB_RGB_COLORS,
-        );
-        ReleaseDC(None, dc);
-        if lines > 0 {
-            pic = Picture {
-                data,
-                w: w as _,
-                h: h as _,
-            };
+        if !dc.is_invalid() {
+            let lines = GetDIBits(
+                dc,
+                bmp,
+                0,
+                h as u32,
+                Some(data.as_mut_ptr().cast()),
+                &mut info,
+                DIB_RGB_COLORS,
+            );
+            ReleaseDC(None, dc);
+            if lines > 0 {
+                if bm.bmBitsPixel < 32 {
+                    for p in data.as_chunks_mut::<4>().0 {
+                        p[3] = 255;
+                    }
+                }
+                pic = Picture {
+                    data,
+                    w: w as _,
+                    h: h as _,
+                };
+            }
         }
     }
     let _ = DeleteObject(bmp.into());
@@ -332,7 +361,7 @@ pub fn workers(
     let listener = (!demo).then(|| crate::notifications::listen(h, tx.clone(), alerts));
     let apps = tx.clone();
     std::thread::spawn(move || unsafe {
-        let _ = RoInitialize(RO_INIT_SINGLETHREADED);
+        let init = RoInitialize(RO_INIT_SINGLETHREADED).is_ok();
         let mut items = Vec::new();
         // Keep the actual AppsFolder shell items in their owning COM apartment.
         // An AppUserModelID can launch successfully yet fail to resolve for icons
@@ -353,7 +382,11 @@ pub fn workers(
         }
         let mut files = recent(demo);
         for f in files.iter_mut().take(6) {
-            if !f.path.ends_with(".lnk") {
+            if !f
+                .path
+                .get(f.path.len().saturating_sub(4)..)
+                .is_some_and(|s| s.eq_ignore_ascii_case(".lnk"))
+            {
                 f.image = path_icon(&f.path);
             }
         }
@@ -377,7 +410,7 @@ pub fn workers(
                     .iter()
                     .filter_map(|&i| {
                         let picture = icon(sources.get(i)?).ok()?;
-                        Some((i, picture))
+                        (picture.w > 0).then_some((i, picture))
                     })
                     .collect::<Vec<_>>();
                 if !images.is_empty() {
@@ -389,7 +422,9 @@ pub fn workers(
             }
         }
         drop(sources);
-        RoUninitialize();
+        if init {
+            RoUninitialize();
+        }
     });
     if !demo {
         std::thread::spawn(move || unsafe {
@@ -520,15 +555,23 @@ impl Window {
 }
 // UWP windows can share the same frame process. Use the hosted app
 // identity for grouping but keep the outer HWND for activation.
+struct Hosted {
+    frame_pid: u32,
+    app_pid: u32,
+}
 unsafe extern "system" fn hosted(child: HWND, data: LPARAM) -> BOOL {
     let mut class = [0u16; 96];
     let n = GetClassNameW(child, &mut class) as usize;
     if String::from_utf16_lossy(&class[..n]) == "Windows.UI.Core.CoreWindow" {
-        GetWindowThreadProcessId(child, Some(data.0 as *mut u32));
-        FALSE
-    } else {
-        TRUE
+        let state = &mut *(data.0 as *mut Hosted);
+        let mut child_pid = 0;
+        GetWindowThreadProcessId(child, Some(&mut child_pid));
+        if child_pid != 0 && child_pid != state.frame_pid {
+            state.app_pid = child_pid;
+            return FALSE;
+        }
     }
+    TRUE
 }
 pub fn windows() -> Vec<Window> {
     unsafe {
@@ -571,15 +614,21 @@ pub fn windows() -> Vec<Window> {
             if matches!(
                 class.as_str(),
                 "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "Progman" | "WorkerW"
-            ) {
+            ) || class.starts_with("Glint.")
+            {
                 return TRUE;
             }
             if class == "ApplicationFrameWindow" {
+                let mut state = Hosted {
+                    frame_pid: pid,
+                    app_pid: pid,
+                };
                 let _ = EnumChildWindows(
                     Some(h),
                     Some(hosted),
-                    LPARAM((&mut image_pid as *mut u32) as isize),
+                    LPARAM((&mut state as *mut Hosted) as isize),
                 );
+                image_pid = state.app_pid;
             }
             if let Ok(process) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, image_pid) {
                 let mut file = [0u16; 1024];
@@ -648,6 +697,12 @@ pub fn minimize_active(dock: HWND, previous: HWND, target: HWND) -> bool {
 }
 pub fn activate(h: HWND) {
     unsafe {
+        let target = GetLastActivePopup(h);
+        let h = if !target.is_invalid() && IsWindowVisible(target).as_bool() {
+            target
+        } else {
+            h
+        };
         if IsIconic(h).as_bool() {
             let _ = ShowWindowAsync(h, SW_RESTORE);
         }
@@ -677,6 +732,13 @@ impl Thumb {
             let sz = DwmQueryThumbnailSourceSize(t.id)?;
             t.source = (sz.cx.max(1), sz.cy.max(1));
             Ok(t)
+        }
+    }
+    pub fn refresh_size(&mut self) {
+        unsafe {
+            if let Ok(sz) = DwmQueryThumbnailSourceSize(self.id) {
+                self.source = (sz.cx.max(1), sz.cy.max(1));
+            }
         }
     }
     // DWM lives outside the Composition visual tree. Apply the same native
@@ -732,14 +794,20 @@ impl Stats {
                 let f = |t: FILETIME| ((t.dwHighDateTime as u64) << 32) + t.dwLowDateTime as u64;
                 let (tick, idle) = (f(k) + f(u), f(i));
                 if let Some((pt, pi)) = self.prev {
-                    let delta = tick.saturating_sub(pt).max(1);
-                    self.cpu = (delta.saturating_sub(idle.saturating_sub(pi)) * 100 / delta) as u32;
-                }
-                let measured = self.prev.replace((tick, idle)).is_some();
-                if measured {
-                    self.history.rotate_left(1);
-                    self.history[25] = self.cpu;
-                    self.samples = (self.samples + 1).min(26);
+                    let delta = tick.saturating_sub(pt);
+                    if let Some(pct) = delta
+                        .saturating_sub(idle.saturating_sub(pi))
+                        .saturating_mul(100)
+                        .checked_div(delta)
+                    {
+                        self.cpu = pct as u32;
+                        self.prev = Some((tick, idle));
+                        self.history.rotate_left(1);
+                        self.history[25] = self.cpu;
+                        self.samples = (self.samples + 1).min(26);
+                    }
+                } else {
+                    self.prev = Some((tick, idle));
                 }
             }
             let mut ram = MEMORYSTATUSEX {
@@ -751,7 +819,10 @@ impl Stats {
                 self.total = ram.ullTotalPhys as f64 / 1073741824.;
                 self.used = self.total - ram.ullAvailPhys as f64 / 1073741824.;
             }
-            let mut p = PROCESS_MEMORY_COUNTERS::default();
+            let mut p = PROCESS_MEMORY_COUNTERS {
+                cb: size_of::<PROCESS_MEMORY_COUNTERS>() as _,
+                ..Default::default()
+            };
             if GetProcessMemoryInfo(
                 GetCurrentProcess(),
                 &mut p,

@@ -34,7 +34,7 @@ pub fn icon(c: &Canvas, it: &Item, a: Box2) {
         c.mid(
             &it.name.chars().take(1).collect::<String>(),
             a,
-            (a.h * 0.62) as u8,
+            ((a.h * 0.62) as u8).max(1),
             WHITE,
         );
     }
@@ -58,7 +58,13 @@ pub fn app_icon(c: &Canvas, s: &State, i: usize) {
         let n = group.wins.len();
         if n > 1 {
             let label = if n > 99 { "99+".into() } else { n.to_string() };
-            let w = if n > 9 { 15. } else { 11. };
+            let w = if n > 99 {
+                19.
+            } else if n > 9 {
+                15.
+            } else {
+                11.
+            };
             let chip = b(27. - w, 1., w, 11.);
             c.fill(chip, 5.5, 0xff131825);
             c.border(
@@ -67,7 +73,7 @@ pub fn app_icon(c: &Canvas, s: &State, i: usize) {
                 0xff99cbff,
                 0.85,
             );
-            c.mid(&label, chip, 8, WHITE);
+            c.mid(&label, chip, if n > 99 { 7 } else { 8 }, WHITE);
         }
     }
 }
@@ -85,7 +91,11 @@ pub fn running_at(c: &Canvas, s: &State, layout: Layout, slot_for: impl Fn(usize
         let slot = layout.icon(index);
         let x = slot.x - layout.apps.x;
         let y = slot.y - layout.apps.y + 5.;
-        if divided && !s.dock.is_empty() && index == s.dock.len() + 1 && index % layout.cols != 0 {
+        if divided
+            && !s.dock.is_empty()
+            && index == s.dock.len() + 1
+            && !index.is_multiple_of(layout.cols)
+        {
             c.line(x, y + 8., x, y + 27., 0x48ffffff, 0.7);
         }
         if !group.wins.is_empty() {
@@ -113,7 +123,7 @@ pub fn date(c: &Canvas, s: &State) {
         c.mid(&format!("{power}%"), b(x - 41., 0., 41., 34.), 13, WHITE);
         battery_cell(c, x + 14., 17., power, s.demo || s.stats.ac);
     } else {
-        c.sym("\u{e770}", b(x, 0., 29., 34.), 15, WHITE);
+        c.sym("\u{e770}", b(c.w - 84., 0., 84., 34.), 15, WHITE);
     }
 }
 pub fn battery_cell(c: &Canvas, cx: f32, cy: f32, power: u8, ac: bool) {
@@ -294,7 +304,7 @@ pub fn home(c: &Canvas, s: &State, hit: &mut Hits, all: bool) {
     let items = if all {
         s.ordered
             .iter()
-            .skip(s.page as usize * 36)
+            .skip(s.page.max(0) as usize * 36)
             .take(36)
             .copied()
             .collect()
@@ -317,9 +327,9 @@ pub fn home(c: &Canvas, s: &State, hit: &mut Hits, all: bool) {
         );
     }
     if all {
-        let pages = s.apps.len().div_ceil(36);
+        let pages = s.ordered.len().div_ceil(36).max(1);
         c.mid(
-            &format!("{}  /  {}", s.page + 1, pages),
+            &format!("{}  /  {}", s.page.max(0) + 1, pages),
             b(271., 532., 100., 34.),
             13,
             DIM,
@@ -330,8 +340,13 @@ pub fn home(c: &Canvas, s: &State, hit: &mut Hits, all: bool) {
             c.sym(g, rect, 15, WHITE);
         }
     } else {
+        let is_lnk = |p: &str| {
+            std::path::Path::new(p)
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("lnk"))
+        };
         c.bold(
-            if s.demo || s.files.first().is_none_or(|f| !f.path.ends_with(".lnk")) {
+            if s.demo || s.files.first().is_none_or(|f| !is_lnk(&f.path)) {
                 "Quick access"
             } else {
                 "Recent"
@@ -345,7 +360,7 @@ pub fn home(c: &Canvas, s: &State, hit: &mut Hits, all: bool) {
             let y = 404. + (i / 2) as f32 * 53.;
             button(c, s, hit, b(x, y, 299., 51.), Run(Target::File(i)), 10.);
             let a = b(x + 9., y + 10., 32., 32.);
-            let recent = it.path.ends_with(".lnk");
+            let recent = is_lnk(&it.path);
             if it.image.w > 0 {
                 icon(c, it, a);
             } else {
@@ -383,7 +398,7 @@ pub fn home(c: &Canvas, s: &State, hit: &mut Hits, all: bool) {
         15,
         0xff38261b,
     );
-    c.bold(account, b(74., y, 164., 51.), 14, WHITE);
+    c.bold(account, b(74., y, 154., 51.), 14, WHITE);
     let files = b(237., y + 7., 106., 37.);
     c.fill(files, 11., 0x12ffffff);
     button(
@@ -437,7 +452,7 @@ fn result_icon(c: &Canvas, s: &State, t: Target, a: Box2) {
             _ => "\u{e8a5}",
         },
         a,
-        (a.h * 0.48) as u8,
+        ((a.h * 0.48) as u8).max(1),
         WHITE,
     );
 }
@@ -576,6 +591,7 @@ fn day_progress(c: &Canvas, s: &State, card: Box2) {
 }
 
 fn track_time(secs: i64) -> String {
+    let secs = secs.max(0);
     if secs >= 3600 {
         format!("{}:{:02}:{:02}", secs / 3600, (secs / 60) % 60, secs % 60)
     } else {
@@ -871,7 +887,10 @@ pub fn system(c: &Canvas, s: &State, hit: &mut Hits) {
         WHITE,
     );
     c.fill(b(31., 211., 332., 6.), 3., HOVER);
-    c.fill(b(31., 211., 3.32 * stat.mem as f32, 6.), 3., GOLD);
+    let mem_pct = stat.mem.min(100);
+    if mem_pct > 0 {
+        c.fill(b(31., 211., (3.32 * mem_pct as f32).max(6.), 6.), 3., GOLD);
+    }
     c.bold(
         &format!("Glint    ·    {:.1} MiB working set", stat.own),
         b(23., 244., 350., 28.),
@@ -974,9 +993,9 @@ pub fn preview_card(
         w.name.clone()
     };
     c.bold(&title, b(x + 39., 10., 153., 30.), 13, WHITE);
+    let close = b(x + 197., 10., 28., 28.);
+    button(c, s, hit, close, CloseWin(i), 8.);
     if hot || windows.len() > 1 {
-        let close = b(x + 197., 10., 28., 28.);
-        button(c, s, hit, close, CloseWin(i), 8.);
         if s.hot == CloseWin(i) {
             c.fill(close, 8., 0xffbe3d4a);
         }
@@ -1000,6 +1019,9 @@ pub fn preview_footer(c: &Canvas, s: &State, hit: &mut Hits, count: usize, page:
     for (d, x, glyph) in [(-1, mid - 142., "\u{e76b}"), (1, mid + 101., "\u{e76c}")] {
         let a = b(x, 0., 41., 31.);
         tile_surface(c, a, 12.);
+        if s.hot == PreviewPage(d) {
+            c.fill(a, 12., HOVER);
+        }
         button(c, s, hit, a, PreviewPage(d), 12.);
         c.sym(glyph, a, 13, WHITE);
     }

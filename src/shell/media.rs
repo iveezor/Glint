@@ -16,7 +16,14 @@ use windows::{
     },
     Win32::{
         Foundation::{HWND, LPARAM, WPARAM},
-        UI::WindowsAndMessaging::PostMessageW,
+        UI::{
+            Input::KeyboardAndMouse::{
+                SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
+                KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_MEDIA_NEXT_TRACK, VK_MEDIA_PLAY_PAUSE,
+                VK_MEDIA_PREV_TRACK,
+            },
+            WindowsAndMessaging::PostMessageW,
+        },
     },
 };
 
@@ -63,11 +70,50 @@ enum Event {
     Control(u64, i8),
 }
 
+fn media_key(action: i8) -> VIRTUAL_KEY {
+    match action {
+        -1 => VK_MEDIA_PREV_TRACK,
+        1 => VK_MEDIA_NEXT_TRACK,
+        _ => VK_MEDIA_PLAY_PAUSE,
+    }
+}
+
+fn send_media_key(action: i8) {
+    let vk = media_key(action);
+    let key = |flags| INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: vk,
+                dwFlags: flags,
+                ..Default::default()
+            },
+        },
+    };
+    let batch = [
+        key(KEYEVENTF_EXTENDEDKEY),
+        key(KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP),
+    ];
+    unsafe {
+        let sent = SendInput(&batch, size_of::<INPUT>() as i32);
+        if sent == 1 {
+            let _ = SendInput(&batch[1..], size_of::<INPUT>() as i32);
+        }
+    }
+}
+
 pub fn control(action: i8, song: &Music) {
-    if let Some(target) = &song.remote {
-        let _ = target
-            .tx
-            .try_send(Event::Control(target.generation, action));
+    let queued = (!song.title.is_empty())
+        .then_some(song.remote.as_ref())
+        .flatten()
+        .is_some_and(|target| {
+            target
+                .tx
+                .try_send(Event::Control(target.generation, action))
+                .is_ok()
+        });
+    if !queued {
+        send_media_key(action);
     }
 }
 
@@ -315,16 +361,22 @@ pub(super) fn run(hwnd: usize, updates: mpsc::Sender<Update>) {
         if let Ok(first) = rx.recv_timeout(Duration::from_secs(secs)) {
             for event in std::iter::once(first).chain(rx.try_iter().take(16)) {
                 if let Event::Control(id, action) = event {
-                    let Some(session) = selected.as_ref().filter(|_| remote.generation == id)
-                    else {
-                        continue;
-                    };
-                    let _ = match action {
-                        -1 => session.TrySkipPreviousAsync(),
-                        1 => session.TrySkipNextAsync(),
-                        _ => session.TryTogglePlayPauseAsync(),
+                    let handled = selected
+                        .as_ref()
+                        .filter(|_| remote.generation == id)
+                        .and_then(|session| {
+                            match action {
+                                -1 => session.TrySkipPreviousAsync(),
+                                1 => session.TrySkipNextAsync(),
+                                _ => session.TryTogglePlayPauseAsync(),
+                            }
+                            .and_then(|op| op.join())
+                            .ok()
+                        })
+                        .unwrap_or(false);
+                    if !handled {
+                        send_media_key(action);
                     }
-                    .and_then(|op| op.join());
                 }
             }
         }
@@ -405,5 +457,12 @@ mod tests {
         ] {
             assert!(!eligible(status, track, true, 23, 200));
         }
+    }
+
+    #[test]
+    fn media_key_mapping_covers_prev_play_pause_next() {
+        assert_eq!(media_key(-1), VK_MEDIA_PREV_TRACK);
+        assert_eq!(media_key(0), VK_MEDIA_PLAY_PAUSE);
+        assert_eq!(media_key(1), VK_MEDIA_NEXT_TRACK);
     }
 }

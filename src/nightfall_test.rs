@@ -129,12 +129,28 @@ unsafe fn exercise(hwnd: HWND) -> Result<()> {
         state.mode = Mode::Day;
         view.transition(&state)?;
         let song = std::mem::take(&mut state.song);
-        view.draw(&state)?;
-        assert!(view
-            .hits
-            .iter()
-            .all(|(_, a)| !matches!(a, Action::Media(_) | Action::Activity)));
-        assert!(view.hits.iter().any(|h| h.1 == Action::Workspace));
+        for alert in [false, true] {
+            state.toast = alert.then(|| notifications::Notice::timer(false));
+            view.draw(&state)?;
+            assert!(view.hits.iter().all(|(_, a)| *a != Action::Activity));
+            let card = ui::player_card(alert);
+            let panel = view.layout.main;
+            for action in [-1, 0, 1].map(Action::Media) {
+                let a = view.hits.iter().find(|(_, act)| *act == action).unwrap().0;
+                assert!(
+                    a.x >= card.x
+                        && a.x + a.w <= card.x + card.w
+                        && a.y >= card.y
+                        && a.y + a.h <= card.y + card.h
+                );
+                assert_eq!(
+                    view.hit(panel.x + a.x + a.w / 2., panel.y + a.y + a.h / 2.),
+                    action
+                );
+            }
+            assert!(view.hits.iter().any(|h| h.1 == Action::Workspace));
+        }
+        state.toast = None;
         state.song = song;
         view.draw(&state)?;
         assert_eq!(

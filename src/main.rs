@@ -2475,7 +2475,7 @@ impl App {
             Action::Media(n) => {
                 if !self.s.demo {
                     shell::control(n, &self.s.song);
-                } else if n == 0 {
+                } else if n == 0 && !self.s.song.title.is_empty() {
                     self.s.song.playing = !self.s.song.playing;
                     self.repaint_widgets(1 << 12);
                     self.v

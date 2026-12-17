@@ -614,42 +614,105 @@ pub(crate) fn greeting(s: &State) -> String {
         format!("Good {part}, {}", s.name)
     }
 }
-fn day_progress(c: &Canvas, s: &State, card: Box2) {
-    let minutes = s.now.wHour * 60 + s.now.wMinute;
-    let left = 1440 - minutes;
+fn player_idle(
+    c: &Canvas,
+    s: &State,
+    card: Box2,
+    hover: Option<(Action, f32, f32)>,
+    hit: &mut Hits,
+) {
     let compact = s.toast.is_some();
-    let y = if compact { card.y + 9. } else { card.y + 8. };
-    let label = if s.finished {
-        "Time’s up".to_owned()
-    } else if left < 60 {
-        format!("{left}m left today")
+    tile_surface(c, card, 15.5);
+    c.gradient(card, 17., &[(0., 0x202d486e), (1., 0x10131c2c)]);
+    c.reflection(
+        card,
+        17.,
+        (card.x + card.w * 0.82, card.y + 8.),
+        (155., 86.),
+        0x2268b2ec,
+    );
+    c.border(inset(card, 0.45), 16.55, 0x1ee0f0ff, 0.9);
+
+    let (well_sz, well_r, well_y) = if compact {
+        (36., 10., card.y + 10.)
     } else {
-        format!("{}h {:02}m left today", left / 60, left % 60)
+        (44., 12., card.y + 12.)
     };
-    c.bold(&label, b(34., y, 244., 25.), 17, WHITE);
-    c.right(
-        &format!("{}% elapsed", u32::from(minutes) * 100 / 1440),
-        b(274., y, 108., 25.),
-        14,
+    let well = b(card.x + 14., well_y, well_sz, well_sz);
+    c.gradient(well, well_r, &[(0., 0xff394d69), (1., 0xff2a3046)]);
+    c.border(inset(well, 0.4), well_r - 0.4, 0x32d8eeff, 0.85);
+    c.sym("\u{e8d6}", well, if compact { 16 } else { 19 }, 0xffc5e4ff);
+
+    let tx = well.x + well.w + 12.;
+    let tw = 235. - tx;
+    c.bold(
+        "Not playing",
+        b(
+            tx,
+            card.y + if compact { 9. } else { 14. },
+            tw,
+            if compact { 21. } else { 23. },
+        ),
+        if compact { 15 } else { 16 },
+        0xfff2f6fc,
+    );
+    c.text(
+        "No active audio",
+        b(
+            tx,
+            card.y + if compact { 29. } else { 37. },
+            tw,
+            if compact { 18. } else { 19. },
+        ),
+        if compact { 12 } else { 13 },
         DIM,
     );
-    let top = if compact { card.y + 43. } else { card.y + 41. };
-    let height = if compact { 12. } else { 18. };
-    for hour in 0..24 {
-        let x = 34. + hour as f32 * 14.6;
-        let col = if hour < s.now.wHour {
-            BLUE
-        } else if hour == s.now.wHour {
-            GOLD
-        } else {
-            0x23ffffff
-        };
-        c.fill(b(x, top, 11.5, height), 4., col);
+
+    let controls_y = card.y + if compact { 6. } else { 11. };
+    for (i, glyph) in ["\u{e892}", "\u{e768}", "\u{e893}"].iter().enumerate() {
+        let act = Media(i as i8 - 1);
+        let a = b(241. + i as f32 * 51., controls_y, 44., 44.);
+        let (nx, ny, hot) = pull(hover, act);
+        if i == 1 {
+            let disc = inset(a, 4.);
+            c.gradient(
+                disc,
+                18.,
+                &[
+                    (0., if hot { 0x4894d8ff } else { 0x367ec8ff }),
+                    (1., if hot { 0x30589ef0 } else { 0x224c8ce0 }),
+                ],
+            );
+            c.border(
+                inset(disc, 0.5),
+                17.5,
+                if hot { 0x80c4ecff } else { 0x48a8dcff },
+                1.,
+            );
+        }
+        let col = if i == 1 || hot { WHITE } else { 0xffc6d4e8 };
+        let optical = if i == 1 { 1. } else { 0. };
+        c.sym(
+            glyph,
+            b(a.x + optical + nx * 2.6, a.y + ny * 2., a.w, a.h),
+            if i == 1 { 19 } else { 17 },
+            col,
+        );
+        button(c, s, hit, a, act, 22.);
     }
+
+    let x = card.x + 17.;
+    let width = card.w - 34.;
+    let top = card.y + if compact { 56. } else { 66. };
+    c.fill(b(x, top, width, 3.), 1.5, 0x24dce8ff);
     if !compact {
-        c.text("Midnight", b(34., top + 9. + height, 81., 24.), 12, DIM);
-        c.mid("Noon", b(156., top + 9. + height, 104., 24.), 12, DIM);
-        c.right("Midnight", b(299., top + 9. + height, 83., 24.), 12, DIM);
+        c.fill(b(x, top + 12., 5.5, 5.5), 2.75, 0x689ebce0);
+        c.text(
+            "Press Play to resume",
+            b(x + 12., top + 5., 200., 20.),
+            12,
+            FAINT,
+        );
     }
 }
 
@@ -784,8 +847,7 @@ fn day(c: &Canvas, s: &State, hover: Option<(Action, f32, f32)>, hit: &mut Hits)
     let compact = s.toast.is_some();
     let card = player_card(compact);
     if s.song.title.is_empty() {
-        tile_surface(c, card, 17.);
-        day_progress(c, s, card);
+        player_idle(c, s, card, hover, hit);
     } else {
         player(c, s, card, hover, hit);
     }

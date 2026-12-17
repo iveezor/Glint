@@ -380,32 +380,51 @@ impl Rollover {
             Self::set_stops(
                 &self.comp,
                 &self.fill_brush,
-                &[(0., 0x52ff9cac), (0.48, 0x24ff6288), (1., 0x04ffffff)],
-            )?;
-            Self::set_stops(
-                &self.comp,
-                &self.rim_brush,
-                &[(0., 0xe6ffb4be), (0.42, 0x68ff6884), (1., 0x0aff8090)],
-            )
-        } else {
-            Self::set_stops(
-                &self.comp,
-                &self.fill_brush,
                 &[
-                    (0., 0x42bef8ff),
-                    (0.38, 0x247cb8ff),
-                    (0.72, 0x16a884ff),
-                    (1., 0x04ffffff),
+                    (0.00, 0x4cff9cac),
+                    (0.22, 0x36ff7e98),
+                    (0.44, 0x20ff688a),
+                    (0.64, 0x0eff6288),
+                    (0.80, 0x05ff6288),
+                    (0.92, 0x01ff6288),
+                    (1.00, 0x00ff6288),
                 ],
             )?;
             Self::set_stops(
                 &self.comp,
                 &self.rim_brush,
                 &[
-                    (0., 0xe0cdfaff),
-                    (0.35, 0x608cc0ff),
-                    (0.68, 0x2ec294ff),
-                    (1., 0x08ffffff),
+                    (0.00, 0xe6ffb4be),
+                    (0.28, 0x92ff889c),
+                    (0.56, 0x42ff6c88),
+                    (0.80, 0x18ff6288),
+                    (1.00, 0x08ff6288),
+                ],
+            )
+        } else {
+            Self::set_stops(
+                &self.comp,
+                &self.fill_brush,
+                &[
+                    (0.00, 0x3ebcf6ff),
+                    (0.20, 0x2c86caff),
+                    (0.40, 0x1a72a4f6),
+                    (0.60, 0x0c787ce6),
+                    (0.76, 0x05787ce6),
+                    (0.90, 0x02787ce6),
+                    (1.00, 0x00787ce6),
+                ],
+            )?;
+            Self::set_stops(
+                &self.comp,
+                &self.rim_brush,
+                &[
+                    (0.00, 0xe0cdfaff),
+                    (0.24, 0x90a0d2ff),
+                    (0.48, 0x4e88b8ff),
+                    (0.70, 0x249e96f5),
+                    (0.86, 0x0e848ce8),
+                    (1.00, 0x06787ce6),
                 ],
             )
         }
@@ -470,13 +489,13 @@ impl Rollover {
     fn center_spotlight(&self, a: Box2) -> Result<()> {
         let cx = a.w * 0.5;
         let cy = a.h * 0.5;
-        let r = (a.w.max(a.h) * 0.72).clamp(32., 164.);
-        let ry = r * 0.72;
+        let r = (a.w.max(a.h) * 0.92).clamp(64., 220.);
+        let ry = r * 0.78;
         self.fill_brush.SetEllipseCenter(v(cx, cy))?;
-        self.fill_brush.SetEllipseRadius(v(r * 1.05, ry))?;
+        self.fill_brush.SetEllipseRadius(v(r, ry))?;
         self.fill_brush.SetGradientOriginOffset(v(0., 0.))?;
         self.rim_brush.SetEllipseCenter(v(cx, cy))?;
-        self.rim_brush.SetEllipseRadius(v(r * 0.85, r * 0.85))?;
+        self.rim_brush.SetEllipseRadius(v(r * 0.78, r * 0.78))?;
         self.rim_brush.SetGradientOriginOffset(v(0., 0.))?;
         Ok(())
     }
@@ -493,15 +512,17 @@ impl Rollover {
             ((lx - px).clamp(-18., 18.), (ly - py).clamp(-18., 18.))
         });
         self.last_cursor = Some((lx, ly));
-        let r = (a.w.max(a.h) * 0.72).clamp(32., 164.);
-        let rx = r * (1.05 + vx.abs() * 0.035);
-        let ry = r * (0.72 + vy.abs() * 0.035);
+        let r = (a.w.max(a.h) * 0.92).clamp(64., 220.);
+        let rx = r * (1. + vx.abs() * 0.025);
+        let ry = r * (0.78 + vy.abs() * 0.02);
         self.fill_brush.SetEllipseCenter(v(lx, ly))?;
         self.fill_brush.SetEllipseRadius(v(rx, ry))?;
-        self.fill_brush
-            .SetGradientOriginOffset(v(-vx * 0.55, -vy * 0.55))?;
+        self.fill_brush.SetGradientOriginOffset(v(
+            (-vx * 0.45).clamp(-10., 10.),
+            (-vy * 0.45).clamp(-8., 8.),
+        ))?;
         self.rim_brush.SetEllipseCenter(v(lx, ly))?;
-        self.rim_brush.SetEllipseRadius(v(r * 0.85, r * 0.85))?;
+        self.rim_brush.SetEllipseRadius(v(r * 0.78, r * 0.78))?;
         self.rim_brush
             .SetGradientOriginOffset(v(-vx * 0.25, -vy * 0.25))?;
         Ok(())

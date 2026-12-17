@@ -273,10 +273,13 @@ impl Pill {
         glow_brush.SetMappingMode(CompositionMappingMode::Absolute)?;
         let stops = glow_brush.ColorStops()?;
         for (pos, argb) in [
-            (0., 0x5cc4f8ff),
-            (0.4, 0x3282c2ff),
-            (0.74, 0x1ab28eff),
-            (1., 0x00ffffff),
+            (0.00, 0x44b8f2ff),
+            (0.20, 0x3086caff),
+            (0.40, 0x1c72a4f6),
+            (0.60, 0x0c787ce6),
+            (0.76, 0x04787ce6),
+            (0.90, 0x01787ce6),
+            (1.00, 0x00787ce6),
         ] {
             stops.Append(&comp.CreateColorGradientStopWithOffsetAndColor(pos, color(argb))?)?;
         }
@@ -499,20 +502,22 @@ impl Pill {
             let cx = p.w - p.visible * 0.5 - view.x;
             let cy = p.h * 0.5 - view.y;
             self.glow_brush.SetEllipseCenter(v(cx, cy))?;
-            self.glow_brush.SetEllipseRadius(v(66. * 1.05, 34.))?;
+            self.glow_brush.SetEllipseRadius(v(114., 66.))?;
             self.glow_brush.SetGradientOriginOffset(v(0., 0.))?;
         } else {
             let (vx, vy) = self.last_cursor.get().map_or((0., 0.), |(px, py)| {
                 ((lx - px).clamp(-18., 18.), (ly - py).clamp(-18., 18.))
             });
             self.last_cursor.set(Some((lx, ly)));
-            let rx = 66. * (1.05 + vx.abs() * 0.035);
-            let ry = 34. * (1.0 + vy.abs() * 0.03);
+            let rx = 114. * (1. + vx.abs() * 0.025);
+            let ry = 66. * (1. + vy.abs() * 0.02);
             self.glow_brush
                 .SetEllipseCenter(v(lx - view.x, ly - view.y))?;
             self.glow_brush.SetEllipseRadius(v(rx, ry))?;
-            self.glow_brush
-                .SetGradientOriginOffset(v(-vx * 0.55, -vy * 0.55))?;
+            self.glow_brush.SetGradientOriginOffset(v(
+                (-vx * 0.45).clamp(-10., 10.),
+                (-vy * 0.45).clamp(-8., 8.),
+            ))?;
         }
         if !self.glow_active.replace(true) {
             scene.alpha(&self.glow_visual, 1., 140)?;

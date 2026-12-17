@@ -154,7 +154,7 @@ pub fn read(detail: bool) -> Wireless {
         bluetooth: status(&list, Kind::Bluetooth),
         ..Default::default()
     };
-    if !matches!(out.wifi, Switch::Off | Switch::Locked) {
+    if out.wifi == Switch::On {
         let _ = read_profiles(&mut out);
     }
     if detail && out.bluetooth == Switch::On {
@@ -166,8 +166,14 @@ pub type Permission = Box<dyn FnOnce() -> bool + Send>;
 // Called on the foreground UI thread in response to a user's click. Only
 // the worker waits on the Windows permission dialog.
 pub fn request() -> Permission {
-    let pending = Radio::RequestAccessAsync();
-    Box::new(move || pending.and_then(|op| op.join()).ok() == Some(RadioAccessStatus::Allowed))
+    let pending = Radio::RequestAccessAsync().and_then(|op| AgileReference::new(&op));
+    Box::new(move || {
+        pending
+            .and_then(|agile| agile.resolve())
+            .and_then(|op| op.join())
+            .ok()
+            == Some(RadioAccessStatus::Allowed)
+    })
 }
 pub fn toggle(kind: Kind, on: bool, permission: Permission) -> Option<&'static str> {
     if !permission() {

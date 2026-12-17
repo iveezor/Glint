@@ -11,7 +11,12 @@ fn main() {
     // Keep its own endfile flags except that automatic manifest. The
     // resource we link below declares layered child window support.
     if !msvc {
-        if let Ok(output) = Command::new("gcc").arg("-dumpspecs").output() {
+        let gcc = if cfg!(windows) {
+            "gcc"
+        } else {
+            "x86_64-w64-mingw32-gcc"
+        };
+        if let Ok(output) = Command::new(gcc).arg("-dumpspecs").output() {
             let specs = String::from_utf8_lossy(&output.stdout);
             let auto = "%{!shared:%:if-exists(default-manifest.o%s)}";
             if let Some(end) = specs
@@ -34,10 +39,19 @@ fn main() {
             .arg("glint.rc")
             .status()
     } else {
-        Command::new("windres")
-            .args(["-i", "glint.rc", "-O", "coff", "-o"])
-            .arg(&path)
-            .status()
+        let run = |tool: &str| {
+            Command::new(tool)
+                .args(["-i", "glint.rc", "-O", "coff", "-o"])
+                .arg(&path)
+                .status()
+        };
+        run("windres").or_else(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                run("x86_64-w64-mingw32-windres")
+            } else {
+                Err(e)
+            }
+        })
     };
     if result.is_ok_and(|v| v.success()) {
         println!("cargo:rustc-link-arg={}", path.display());

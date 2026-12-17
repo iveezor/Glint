@@ -72,19 +72,20 @@ unsafe fn string(p: PWSTR) -> Result<String> {
     CoTaskMemFree(Some(p.0.cast()));
     text
 }
-unsafe fn device(flow: EDataFlow) -> Result<IMMDevice> {
-    let devices: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
-    devices.GetDefaultAudioEndpoint(flow, eMultimedia)
+pub(crate) fn enumerator() -> Result<IMMDeviceEnumerator> {
+    unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }
 }
-unsafe fn endpoint(flow: EDataFlow) -> Result<Line> {
-    let dev = device(flow)?;
+unsafe fn endpoint(devices: &IMMDeviceEnumerator, flow: EDataFlow) -> Result<Line> {
+    let dev = devices.GetDefaultAudioEndpoint(flow, eMultimedia)?;
     let volume: IAudioEndpointVolume = dev.Activate(CLSCTX_ALL, None)?;
     let name = dev
         .OpenPropertyStore(STGM_READ)
         .and_then(|p| p.GetValue(&PKEY_Device_FriendlyName))
         .and_then(|v| BSTR::try_from(&v))
         .map(|s| s.to_string())
-        .unwrap_or_else(|_| {
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
             if flow == eRender {
                 "Speakers"
             } else {
@@ -109,6 +110,9 @@ unsafe fn app_name(ctrl: &IAudioSessionControl2) -> String {
         }
     }
     let pid = ctrl.GetProcessId().unwrap_or(0);
+    if pid == 0 {
+        return "System audio".into();
+    }
     if let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
         let mut buf = [0u16; 1024];
         let mut n = buf.len() as u32;
@@ -127,8 +131,12 @@ unsafe fn app_name(ctrl: &IAudioSessionControl2) -> String {
     }
     format!("Application {pid}")
 }
-unsafe fn sessions() -> Result<Vec<(String, IAudioSessionControl2, ISimpleAudioVolume)>> {
-    let manager: IAudioSessionManager2 = device(eRender)?.Activate(CLSCTX_ALL, None)?;
+unsafe fn sessions(
+    devices: &IMMDeviceEnumerator,
+) -> Result<Vec<(String, IAudioSessionControl2, ISimpleAudioVolume)>> {
+    let manager: IAudioSessionManager2 = devices
+        .GetDefaultAudioEndpoint(eRender, eMultimedia)?
+        .Activate(CLSCTX_ALL, None)?;
     let list = manager.GetSessionEnumerator()?;
     let mut out = Vec::new();
     for i in 0..list.GetCount()? {
@@ -147,15 +155,19 @@ unsafe fn sessions() -> Result<Vec<(String, IAudioSessionControl2, ISimpleAudioV
     }
     Ok(out)
 }
-pub fn read(full: bool, mixer: bool) -> Sound {
+pub(crate) fn read_with(devices: &IMMDeviceEnumerator, full: bool, mixer: bool) -> Sound {
     unsafe {
         let mut s = Sound {
-            output: endpoint(eRender).ok(),
-            mic: if full { endpoint(eCapture).ok() } else { None },
+            output: endpoint(devices, eRender).ok(),
+            mic: if full {
+                endpoint(devices, eCapture).ok()
+            } else {
+                None
+            },
             apps: vec![],
         };
         if mixer {
-            for (id, ctrl, v) in sessions().unwrap_or_default() {
+            for (id, ctrl, v) in sessions(devices).unwrap_or_default() {
                 if let (Ok(level), Ok(mute)) = (v.GetMasterVolume(), v.GetMute()) {
                     s.apps.push(Line {
                         id,
@@ -165,9 +177,16 @@ pub fn read(full: bool, mixer: bool) -> Sound {
                     });
                 }
             }
-            s.apps
-                .sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
-            for group in s.apps.chunk_by_mut(|a, b| a.name == b.name) {
+            s.apps.sort_by(|a, b| {
+                a.name
+                    .to_lowercase()
+                    .cmp(&b.name.to_lowercase())
+                    .then_with(|| a.id.cmp(&b.id))
+            });
+            for group in s
+                .apps
+                .chunk_by_mut(|a, b| a.name.to_lowercase() == b.name.to_lowercase())
+            {
                 if group.len() > 1 {
                     for (index, line) in group.iter_mut().enumerate() {
                         line.name.push_str(&format!(" · {}", index + 1));
@@ -178,12 +197,23 @@ pub fn read(full: bool, mixer: bool) -> Sound {
         s
     }
 }
+#[allow(dead_code)]
+pub fn read(full: bool, mixer: bool) -> Sound {
+    enumerator()
+        .map(|devices| read_with(&devices, full, mixer))
+        .unwrap_or_default()
+}
 // Never apply a delayed drag to a new default device or to the session
 // that happens to have taken a closed application's position in the list.
-pub fn apply(channel: Channel, id: &str, edit: Edit) -> Result<()> {
+pub(crate) fn apply_with(
+    devices: &IMMDeviceEnumerator,
+    channel: Channel,
+    id: &str,
+    edit: Edit,
+) -> Result<()> {
     unsafe {
         if matches!(channel, Channel::App(_)) {
-            let (_, _, v) = sessions()?
+            let (_, _, v) = sessions(devices)?
                 .into_iter()
                 .find(|(key, _, _)| key == id)
                 .ok_or(E_FAIL)?;
@@ -197,7 +227,7 @@ pub fn apply(channel: Channel, id: &str, edit: Edit) -> Result<()> {
             Channel::Mic => eCapture,
             _ => return Err(E_FAIL.into()),
         };
-        let d = device(flow)?;
+        let d = devices.GetDefaultAudioEndpoint(flow, eMultimedia)?;
         if string(d.GetId()?)? != id {
             return Err(E_FAIL.into());
         }
@@ -207,4 +237,8 @@ pub fn apply(channel: Channel, id: &str, edit: Edit) -> Result<()> {
             Edit::Mute(m) => v.SetMute(m, null()),
         }
     }
+}
+#[allow(dead_code)]
+pub fn apply(channel: Channel, id: &str, edit: Edit) -> Result<()> {
+    apply_with(&enumerator()?, channel, id, edit)
 }

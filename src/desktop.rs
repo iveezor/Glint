@@ -220,13 +220,37 @@ impl TrayVisit {
                 return true;
             }
             let mut p = POINT::default();
-            let mut rect = RECT::default();
-            GetCursorPos(&mut p).is_ok()
-                && GetWindowRect(bar, &mut rect).is_ok()
-                && p.x >= rect.left
-                && p.x < rect.right
-                && p.y >= rect.top - 32
-                && p.y <= rect.bottom + 4
+            if GetCursorPos(&mut p).is_err() {
+                return false;
+            }
+            let mut bars = taskbar::taskbars();
+            if bars.is_empty() && !bar.is_invalid() {
+                bars.push(bar);
+            }
+            bars.into_iter().any(|b| {
+                let mut rect = RECT::default();
+                if !IsWindowVisible(b).as_bool() || GetWindowRect(b, &mut rect).is_err() {
+                    return false;
+                }
+                let mut dpi = 0;
+                let mut dy = 0;
+                let mon = MonitorFromWindow(b, MONITOR_DEFAULTTONEAREST);
+                if mon.is_invalid()
+                    || GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dpi, &mut dy).is_err()
+                    || dpi == 0
+                {
+                    dpi = GetDpiForWindow(b);
+                }
+                if dpi == 0 {
+                    dpi = GetDpiForSystem().max(96);
+                }
+                let margin = (32 * dpi as i32) / 96;
+                let slack = (4 * dpi as i32) / 96;
+                p.x >= rect.left
+                    && p.x < rect.right
+                    && p.y >= rect.top - margin
+                    && p.y <= rect.bottom + slack
+            })
         }
     }
 }
@@ -246,7 +270,7 @@ impl App {
         let visible = !bar.is_invalid() && unsafe { IsWindowVisible(bar).as_bool() };
         let ms = t.start.elapsed().as_millis();
         if let Some(end) = t.returning {
-            if !visible || end.elapsed().as_millis() > 1100 {
+            if !self.s.hide_taskbar || !visible || end.elapsed().as_millis() > 1100 {
                 self.return_tray();
                 if !self.s.auto_hide {
                     self.wake(true)?;
@@ -268,7 +292,7 @@ impl App {
                 || ms > 45000
             {
                 t.returning = Some(Instant::now());
-                self.taskbar.sync(self.v.hwnd, true);
+                self.taskbar.sync(self.v.hwnd, self.s.hide_taskbar);
             }
         }
         if self.visit.is_some() {
@@ -283,11 +307,15 @@ impl App {
                 self.s.calendar = self.s.now.into();
                 return self.fly(Owner::Calendar, origin);
             }
+            TaskView if unsafe { GetKeyState(VK_SHIFT.0 as i32) >= 0 } => {
+                return self.toggle_workspace();
+            }
             _ => (),
         }
+        self.close_workspace(false);
         self.mode(Mode::Bar)?;
-        self.restore_focus();
         if self.s.demo {
+            self.restore_focus();
             return Ok(());
         }
         if tool == Tray && self.s.hide_taskbar {
@@ -301,8 +329,10 @@ impl App {
             return Ok(());
         }
         let opened = if tool == Explorer {
+            self.restore_focus();
             shell::launch("explorer.exe")
         } else if tool == Power {
+            self.restore_focus();
             // Windows owns the choice and confirmation. No shutdown command.
             unsafe {
                 CoCreateInstance::<_, IShellDispatch4>(&Shell, None, CLSCTX_ALL)
@@ -310,12 +340,22 @@ impl App {
                     .is_ok()
             }
         } else {
+            // Only restore focus for Keyboard (Win+Space switches the previous
+            // app's input layout). Keep Glint foreground for global shortcuts
+            // so UIPI does not drop SendInput when PREVIOUS is elevated.
+            if tool == Keyboard {
+                self.restore_focus();
+            }
             tool.chord()
                 .is_some_and(|(key, shift)| winkey::shell_shortcut(key, shift))
         };
         if !opened {
             self.mode(Mode::Home)?;
-            self.note("Couldn’t open that control. Release modifier keys and try again.")?;
+            self.note(match tool {
+                Explorer => "Couldn’t open File Explorer.",
+                Power => "Couldn’t open Windows power options.",
+                _ => "Couldn’t open that control. Release modifier keys and try again.",
+            })?;
         }
         Ok(())
     }

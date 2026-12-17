@@ -123,16 +123,24 @@ impl View {
     }
     pub fn show_banner(&mut self, n: &Notice) -> Result<()> {
         let layer = self.scene.notice_layer(&self.media)?;
-        self.scene.paint(&layer, |c| compact(c, n))?;
-        // A new notice during the return can reuse the retiring label's
-        // remaining fade while the track reverses direction.
-        if self.banner.is_some() {
-            self.retire_banner(ARRIVE_MS)?;
-        } else {
-            self.scene
-                .label_motion(&self.media.content, false, ARRIVE_MS)?;
+        let res = (|| -> Result<()> {
+            self.scene.paint(&layer, |c| compact(c, n))?;
+            // A new notice during the return can reuse the retiring label's
+            // remaining fade while the track reverses direction.
+            if self.banner.is_some() {
+                self.retire_banner(ARRIVE_MS)?;
+            } else {
+                self.scene
+                    .label_motion(&self.media.content, false, ARRIVE_MS)?;
+            }
+            self.scene.label_motion(&layer.node, true, ARRIVE_MS)
+        })();
+        if let Err(err) = res {
+            if let Ok(parent) = layer.node.Parent() {
+                let _ = parent.Children().and_then(|c| c.Remove(&layer.node));
+            }
+            return Err(err);
         }
-        self.scene.label_motion(&layer.node, true, ARRIVE_MS)?;
         self.banner = Some(layer);
         Ok(())
     }
@@ -158,9 +166,13 @@ impl App {
             c.switch(self.s.alerts);
         }
         if !self.s.alerts {
-            self.pending = None;
-            self.v.cancel(PENDING);
-            self.dismiss_notice()?;
+            if self.pending.as_ref().is_some_and(|(_, n)| n.id.is_some()) {
+                self.pending = None;
+                self.v.cancel(PENDING);
+            }
+            if self.s.toast.as_ref().is_some_and(|n| n.id.is_some()) {
+                self.dismiss_notice()?;
+            }
         }
         Ok(())
     }
@@ -190,7 +202,11 @@ impl App {
             || matches!(self.s.hot, Action::Show(Mode::Day) | Action::HideNotice)
     }
     pub fn receive(&mut self, n: Notice) -> Result<()> {
-        if !self.s.alerts || self.hidden || self.visit.is_some() {
+        let local = n.id.is_none();
+        if self.hidden || (!local && !self.s.alerts) {
+            if local {
+                self.s.finished = false;
+            }
             return Ok(());
         }
         self.pending = Some((Instant::now(), n));
@@ -201,7 +217,12 @@ impl App {
         let Some((stamp, mut n)) = self.pending.take() else {
             return Ok(());
         };
-        if self.hidden || !self.s.alerts || stamp.elapsed().as_secs() >= 12 {
+        let local = n.id.is_none();
+        if self.hidden || (!local && !self.s.alerts) || (!local && stamp.elapsed().as_secs() >= 12)
+        {
+            if local {
+                self.s.finished = false;
+            }
             return Ok(());
         }
         if self.v.arrival.is_some()
@@ -217,7 +238,7 @@ impl App {
             self.v.timer(PENDING, 310);
             return Ok(());
         }
-        if !self.s.demo && !notifications::accepting() {
+        if !local && !self.s.demo && !notifications::accepting() {
             return Ok(());
         }
         if self.v.tucked {
@@ -242,10 +263,14 @@ impl App {
         Ok(())
     }
     pub fn expire_notice(&mut self) -> Result<()> {
-        if self.s.toast.is_none() {
+        let Some(toast) = &self.s.toast else {
             return Ok(());
-        }
-        if !self.hidden && self.hold_notice() && (self.s.demo || notifications::accepting()) {
+        };
+        let local = toast.id.is_none();
+        if !self.hidden
+            && self.hold_notice()
+            && (local || self.s.demo || notifications::accepting())
+        {
             self.v.timer(EXPIRE, 650);
             return Ok(());
         }
@@ -254,9 +279,13 @@ impl App {
     pub fn withdraw(&mut self, id: notifications::Stamp) -> Result<()> {
         if self.pending.as_ref().is_some_and(|(_, n)| n.id == Some(id)) {
             self.pending = None;
+            self.v.cancel(PENDING);
         }
         if self.s.toast.as_ref().is_some_and(|n| n.id == Some(id)) {
             self.dismiss_notice()?;
+            if self.pending.is_some() {
+                self.present()?;
+            }
         }
         Ok(())
     }

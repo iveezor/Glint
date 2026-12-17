@@ -5,13 +5,16 @@ use std::{
     ffi::OsString,
     fs::{self, File, OpenOptions},
     io::{self, Write},
-    os::windows::fs::OpenOptionsExt,
+    os::windows::{ffi::OsStrExt, fs::OpenOptionsExt, io::AsRawHandle},
     path::{Path, PathBuf},
 };
 use windows::{
     core::HSTRING,
     Win32::{
-        Foundation::{ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS},
+        Foundation::{
+            ERROR_ALREADY_EXISTS, ERROR_BAD_PATHNAME, ERROR_DISK_FULL, ERROR_FILE_EXISTS,
+            ERROR_INVALID_NAME, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED, HANDLE,
+        },
         Storage::FileSystem::*,
     },
 };
@@ -21,16 +24,11 @@ const TOO_LARGE: &str = "Not enough space in Downloads.";
 const WRITE_FAILED: &str = "Can't save this file in Downloads.";
 const BAD_NAME: &str = "Choose a different file name.";
 const MAX_SIZE: u64 = (1 << 53) - 1; // exact byte offsets in the browser
+const FREE_HEADROOM: u64 = 64 * 1024 * 1024;
+const FILE_NAMED_STREAMS: u32 = 0x0004_0000;
 
-// Names arriving from other operating systems need not be valid on Windows.
-fn clean_name(name: &str) -> Result<String, &'static str> {
-    let name = name.trim().trim_end_matches(['.', ' ']);
-    if name.is_empty() || name.contains(['\\', '/', ':']) ||
-        name.chars().any(|c| c.is_control() || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{200e}' | '\u{200f}')) {
-        return Err(BAD_NAME);
-    }
-    let mut safe = name.replace(['?', '*', '"', '<', '>', '|'], "_");
-    let base = safe
+fn is_reserved(name: &str) -> bool {
+    let base = name
         .split('.')
         .next()
         .unwrap_or_default()
@@ -48,18 +46,86 @@ fn clean_name(name: &str) -> Result<String, &'static str> {
                 "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
             )
         });
-    if device
+    device
         || matches!(
-            safe.to_ascii_lowercase().as_str(),
+            name.to_ascii_lowercase().as_str(),
             "desktop.ini" | "autorun.inf" | "thumbs.db"
         )
+}
+
+// Names arriving from other operating systems need not be valid on Windows.
+fn clean_name(name: &str) -> Result<String, &'static str> {
+    let name = name.trim().trim_end_matches(['.', ' ']);
+    if name.is_empty()
+        || name.contains(['\\', '/', ':'])
+        || name.chars().any(|c| {
+            c.is_control()
+                || matches!(
+                    c,
+                    '\u{061c}'
+                        | '\u{200e}'
+                        | '\u{200f}'
+                        | '\u{202a}'..='\u{202e}'
+                        | '\u{2066}'..='\u{2069}'
+                )
+        })
     {
+        return Err(BAD_NAME);
+    }
+    let mut safe = name.replace(['?', '*', '"', '<', '>', '|'], "_");
+    if is_reserved(&safe) {
         safe.insert(0, '_');
     }
     if safe.encode_utf16().count() > 255 {
         return Err(BAD_NAME);
     }
     Ok(safe)
+}
+
+fn clamp_name(name: &str, max_utf16: usize) -> String {
+    if name.encode_utf16().count() <= max_utf16 {
+        return name.to_owned();
+    }
+    let (mut stem, mut ext) = name
+        .rfind('.')
+        .filter(|&i| i > 0 && name.len() - i < 40)
+        .map_or((name, ""), |i| name.split_at(i));
+    let mut ext_units = ext.encode_utf16().count();
+    if ext_units + 1 > max_utf16 {
+        stem = name;
+        ext = "";
+        ext_units = 0;
+    }
+    let stem_max = max_utf16 - ext_units;
+    while stem.encode_utf16().count() > stem_max {
+        if let Some((i, _)) = stem.char_indices().next_back() {
+            stem = &stem[..i];
+        } else {
+            break;
+        }
+    }
+    if ext.is_empty() {
+        stem = stem.trim_end_matches(['.', ' ']);
+    }
+    let mut out = if stem.is_empty() {
+        format!("_{ext}")
+    } else {
+        format!("{stem}{ext}")
+    };
+    if is_reserved(&out) {
+        if out.encode_utf16().count() >= max_utf16 && !stem.is_empty() {
+            if let Some((i, _)) = stem.char_indices().next_back() {
+                stem = &stem[..i];
+                if ext.is_empty() {
+                    stem = stem.trim_end_matches(['.', ' ']);
+                }
+            }
+            out = format!("_{stem}{ext}");
+        } else {
+            out.insert(0, '_');
+        }
+    }
+    out
 }
 
 fn numbered(name: &str, n: u32) -> String {
@@ -75,9 +141,46 @@ fn numbered(name: &str, n: u32) -> String {
     while stem.encode_utf16().count() > max {
         if let Some((i, _)) = stem.char_indices().next_back() {
             stem = &stem[..i];
+        } else {
+            break;
         }
     }
     format!("{stem}{suffix}")
+}
+
+fn write_error(e: io::Error) -> &'static str {
+    if e.raw_os_error() == Some(ERROR_DISK_FULL.0 as i32) {
+        TOO_LARGE
+    } else {
+        WRITE_FAILED
+    }
+}
+
+fn supports_named_streams(file: &File) -> Option<bool> {
+    let mut flags = 0u32;
+    unsafe {
+        GetVolumeInformationByHandleW(
+            HANDLE(file.as_raw_handle()),
+            None,
+            None,
+            None,
+            Some(&mut flags),
+            None,
+        )
+        .ok()?;
+    }
+    Some(flags & FILE_NAMED_STREAMS != 0)
+}
+
+fn ads_unsupported_error(e: &io::Error) -> bool {
+    matches!(
+        e.raw_os_error(),
+        Some(code)
+            if code == ERROR_INVALID_NAME.0 as i32
+                || code == ERROR_NOT_SUPPORTED.0 as i32
+                || code == ERROR_INVALID_PARAMETER.0 as i32
+                || code == ERROR_BAD_PATHNAME.0 as i32
+    )
 }
 
 pub struct Incoming {
@@ -94,12 +197,15 @@ impl Incoming {
         if !dir.is_absolute() || !dir.is_dir() {
             return Err(WRITE_FAILED);
         }
+        let dir_utf16_len = dir.as_os_str().encode_wide().count();
+        let budget = 240usize.saturating_sub(dir_utf16_len + 10).max(32);
+        let name = clamp_name(&name, budget);
         let mut available = 0;
         unsafe {
             GetDiskFreeSpaceExW(&HSTRING::from(dir), Some(&mut available), None, None)
                 .map_err(|_| WRITE_FAILED)?;
         }
-        if size > MAX_SIZE || size > available.saturating_sub(1024 * 1024) {
+        if size > MAX_SIZE || size > available.saturating_sub(FREE_HEADROOM) {
             return Err(TOO_LARGE);
         }
         let token = u128::from_le_bytes(random().map_err(|_| WRITE_FAILED)?);
@@ -128,7 +234,7 @@ impl Incoming {
             .as_mut()
             .ok_or(WRITE_FAILED)?
             .write_all(data)
-            .map_err(|_| WRITE_FAILED)?;
+            .map_err(write_error)?;
         self.written += data.len() as u64;
         Ok(())
     }
@@ -136,15 +242,18 @@ impl Incoming {
         if self.written != self.size {
             return Err("Incomplete transfer.");
         }
-        self.file
-            .take()
-            .ok_or(WRITE_FAILED)?
-            .sync_data()
-            .map_err(|_| WRITE_FAILED)?;
+        let file = self.file.take().ok_or(WRITE_FAILED)?;
+        file.sync_data().map_err(write_error)?;
+        let named_streams = supports_named_streams(&file);
+        drop(file);
         // Retain Windows' normal downloaded-file protections, including for archives.
         let mut stream = OsString::from(self.path.as_os_str());
         stream.push(":Zone.Identifier");
-        fs::write(stream, b"[ZoneTransfer]\r\nZoneId=3\r\n").map_err(|_| WRITE_FAILED)?;
+        if let Err(e) = fs::write(stream, b"[ZoneTransfer]\r\nZoneId=3\r\n") {
+            if named_streams != Some(false) || !ads_unsupported_error(&e) {
+                return Err(write_error(e));
+            }
+        }
         let source = HSTRING::from(self.path.as_path());
         for i in 1..=10_000 {
             let name = numbered(&self.name, i);
@@ -226,6 +335,7 @@ mod tests {
             "abc:payload",
             "x\0y",
             "pic\u{202e}txt.exe",
+            "pic\u{061c}txt.exe",
         ] {
             assert!(clean_name(name).is_err(), "{name}");
         }
@@ -243,6 +353,8 @@ mod tests {
         assert_eq!(clean_name("a?b*.txt.. ").unwrap(), "a_b_.txt");
         assert_eq!(numbered(".env", 2), ".env (2)");
         assert!(numbered(&"a".repeat(255), 10000).encode_utf16().count() <= 255);
+        let clamped = clamp_name(&format!("{}.mp4", "a".repeat(240)), 64);
+        assert!(clamped.ends_with(".mp4") && clamped.encode_utf16().count() == 64);
     }
     #[test]
     fn files_are_complete_unique_marked_and_cleaned() {

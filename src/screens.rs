@@ -42,12 +42,38 @@ impl Monitor {
 fn wide(buf: &[u16]) -> String {
     String::from_utf16_lossy(&buf[..buf.iter().position(|v| *v == 0).unwrap_or(buf.len())])
 }
+fn disambiguate(items: &mut [(Monitor, String)]) {
+    let mut used = std::collections::HashSet::with_capacity(items.len());
+    for (index, (monitor, device)) in items.iter_mut().enumerate() {
+        if used.insert(monitor.id.clone()) {
+            continue;
+        }
+        let base = monitor.id.clone();
+        let candidate = if !device.is_empty() && *device != base {
+            format!("{base}#{device}")
+        } else {
+            format!("{base}#{index}")
+        };
+        monitor.id = if used.insert(candidate.clone()) {
+            candidate
+        } else {
+            let mut suffix = index;
+            loop {
+                let alt = format!("{base}#{suffix}");
+                if used.insert(alt.clone()) {
+                    break alt;
+                }
+                suffix += 1;
+            }
+        };
+    }
+}
 pub fn discover() -> Vec<Monitor> {
     unsafe extern "system" fn visit(m: HMONITOR, _: HDC, _: *mut RECT, data: LPARAM) -> BOOL {
-        let out = &mut *(data.0 as *mut Vec<Monitor>);
+        let out = &mut *(data.0 as *mut Vec<(Monitor, String)>);
         let mut info = MONITORINFOEXW::default();
         info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as _;
-        if !GetMonitorInfoW(m, &mut info.monitorInfo).as_bool() {
+        if !GetMonitorInfoW(m, std::ptr::addr_of_mut!(info).cast::<MONITORINFO>()).as_bool() {
             return BOOL(1);
         }
         let display = PCWSTR(info.szDevice.as_ptr());
@@ -61,38 +87,56 @@ pub fn discover() -> Vec<Monitor> {
             ..Default::default()
         };
         let _ = EnumDisplaySettingsW(display, ENUM_CURRENT_SETTINGS, &mut mode);
-        let mut d = DISPLAY_DEVICEW {
-            cb: size_of::<DISPLAY_DEVICEW>() as _,
-            ..Default::default()
-        };
-        let _ = EnumDisplayDevicesW(display, 0, &mut d, 1);
+        let mut chosen: Option<DISPLAY_DEVICEW> = None;
+        for i in 0..64u32 {
+            let mut cand = DISPLAY_DEVICEW {
+                cb: size_of::<DISPLAY_DEVICEW>() as _,
+                ..Default::default()
+            };
+            if !EnumDisplayDevicesW(display, i, &mut cand, 1).as_bool() {
+                break;
+            }
+            if cand.StateFlags.0 & DISPLAY_DEVICE_ACTIVE.0 != 0 {
+                chosen = Some(cand);
+                break;
+            }
+            if chosen.is_none() {
+                chosen = Some(cand);
+            }
+        }
+        let d = chosen.unwrap_or_default();
+        let device = wide(&info.szDevice);
         let mut id = wide(&d.DeviceID);
         if id.is_empty() {
-            id = wide(&info.szDevice);
+            id = device.clone();
         }
         let name = wide(&d.DeviceString);
-        out.push(Monitor {
-            id,
-            name,
-            bounds: info.monitorInfo.rcMonitor,
-            work: info.monitorInfo.rcWork,
-            dpi: dx,
-            hz: mode.dmDisplayFrequency,
-            primary: info.monitorInfo.dwFlags & 1 != 0,
-        });
+        out.push((
+            Monitor {
+                id,
+                name,
+                bounds: info.monitorInfo.rcMonitor,
+                work: info.monitorInfo.rcWork,
+                dpi: dx,
+                hz: mode.dmDisplayFrequency,
+                primary: info.monitorInfo.dwFlags & 1 != 0,
+            },
+            device,
+        ));
         BOOL(1)
     }
-    let mut out: Vec<Monitor> = vec![];
+    let mut out: Vec<(Monitor, String)> = vec![];
     unsafe {
         let _ = EnumDisplayMonitors(
             None,
             None,
             Some(visit),
-            LPARAM((&mut out as *mut Vec<Monitor>) as isize),
+            LPARAM((&mut out as *mut Vec<(Monitor, String)>) as isize),
         );
     }
-    out.sort_by_key(|d| (!d.primary, d.bounds.left, d.bounds.top));
-    out
+    out.sort_by_key(|(d, _)| (!d.primary, d.bounds.left, d.bounds.top));
+    disambiguate(&mut out);
+    out.into_iter().map(|(m, _)| m).collect()
 }
 
 pub fn preferred(list: &[Monitor], pin: &str, last: &str) -> usize {
@@ -135,6 +179,16 @@ mod tests {
         assert_eq!(preferred(&v, "c", "b"), 2);
         assert_eq!(preferred(&v[..2], "c", "b"), 0);
         assert_eq!(v[1].detail(), "1920 × 1080   ·   125%   ·   120 Hz");
+
+        let mut dup = vec![
+            (monitor("same", 0, 0, 96), r"\\.\DISPLAY1".into()),
+            (monitor("same", 1920, 0, 96), r"\\.\DISPLAY2".into()),
+            (monitor("same", 3840, 0, 96), String::new()),
+        ];
+        disambiguate(&mut dup);
+        assert_eq!(dup[0].0.id, "same");
+        assert_eq!(dup[1].0.id, r"same#\\.\DISPLAY2");
+        assert_eq!(dup[2].0.id, "same#2");
     }
 
     #[test]

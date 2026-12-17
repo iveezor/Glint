@@ -42,6 +42,23 @@ impl Feed {
                 PCWSTR::null(),
                 0,
             ))?;
+            let protocols =
+                WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2 | WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3;
+            if WinHttpSetOption(
+                Some(session.0),
+                WINHTTP_OPTION_SECURE_PROTOCOLS,
+                Some(&protocols.to_ne_bytes()),
+            )
+            .is_err()
+            {
+                let tls12 = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2;
+                WinHttpSetOption(
+                    Some(session.0),
+                    WINHTTP_OPTION_SECURE_PROTOCOLS,
+                    Some(&tls12.to_ne_bytes()),
+                )
+                .ok()?;
+            }
             WinHttpSetTimeouts(session.0, 6000, 8000, 8000, 12000).ok()?;
             let connection = Http::open(WinHttpConnect(session.0, HOST, 443, 0))?;
             Some(Self {
@@ -50,7 +67,7 @@ impl Feed {
             })
         }
     }
-    fn get(&self, path: PCWSTR, limit: usize) -> Option<Vec<u8>> {
+    fn get(&self, path: PCWSTR, limit: usize, exact: bool) -> Option<Vec<u8>> {
         unsafe {
             let start = Instant::now();
             let req = Http::open(WinHttpOpenRequest(
@@ -87,7 +104,27 @@ impl Feed {
             if status != 200 {
                 return None;
             }
-            let mut bytes = Vec::with_capacity(limit);
+            let mut content_length = 0u64;
+            let mut cl_len = size_of::<u64>() as u32;
+            let capacity = if WinHttpQueryHeaders(
+                req.0,
+                WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER64,
+                PCWSTR::null(),
+                Some(ptr::addr_of_mut!(content_length).cast()),
+                &mut cl_len,
+                ptr::null_mut(),
+            )
+            .is_ok()
+            {
+                let announced = usize::try_from(content_length).ok()?;
+                if announced > limit || (exact && announced != limit) {
+                    return None;
+                }
+                announced.min(64 * 1024)
+            } else {
+                limit.min(64 * 1024)
+            };
+            let mut bytes = Vec::with_capacity(capacity);
             let mut chunk = [0; 32768];
             loop {
                 let mut read = 0u32;
@@ -110,11 +147,11 @@ impl Feed {
         }
     }
     pub fn latest(&self) -> Option<(Manifest, Vec<u8>)> {
-        let bytes = self.get(MANIFEST, MAX_METADATA)?;
+        let bytes = self.get(MANIFEST, MAX_METADATA, false)?;
         Some((Manifest::read(&bytes)?, bytes))
     }
     pub fn package(&self, manifest: &Manifest) -> Option<Vec<u8>> {
-        let body = self.get(MSI, manifest.size)?;
+        let body = self.get(MSI, manifest.size, true)?;
         manifest.matches(&body).then_some(body)
     }
 }

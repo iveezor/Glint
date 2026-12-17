@@ -18,12 +18,16 @@ const svg=name=>{
 };
 const fmt=n=>{
   let i=0;
-  while(n>=1000&&i<4){n/=1000;i++;}
+  while(n>=999.5&&i<4){n/=1000;i++;}
   return n.toFixed(!i||n>=100?0:1)+' '+['B','KB','MB','GB','TB'][i];
 };
 function type(name){return /\.(png|webp|jpg|jpeg|heic|gif|avif|bmp)$/i.test(name)?'image':'file';}
-let worker, paired=false, ended=false, offers=[], queue=[], recent=[];
+let worker, paired=false, ended=false, session=null, offers=[], queue=[], recent=[];
 const send=(op,detail={})=>worker?.postMessage({op,...detail});
+function touchSession(){
+  if(!session)return;
+  try{sessionStorage.setItem('glint-session',JSON.stringify({...session,expiry:Date.now()+900000}));}catch{}
+}
 function showMessage(message){text('message',message);hide('message',!message);}
 function gate(title,body){
   text('gate-title',title);text('gate-text',body);hide('gate',false);hide('transfer');hide('disconnect');
@@ -31,6 +35,7 @@ function gate(title,body){
 function disconnected(message){
   if(ended)return;
   ended=true;
+  session=null;
   worker?.terminate();worker=null;
   try{sessionStorage.removeItem('glint-session');}catch{}
   hide('code-box');hide('leave');showMessage('');
@@ -75,10 +80,12 @@ function renderQueue(){
   const list=byId('active');list.replaceChildren();hide('activity',!queue.length);
   text('queued',queue.length>1?(queue.length-1)+' queued':'');
   for(const [i,j] of queue.entries()){
-    const {el,info,description}=row(j.name,i?'Queued · '+fmt(j.size):'Starting…',j.up?'up':'down');
+    const active=!i&&(j.done||j.rate);
+    const desc=i?'Queued · '+fmt(j.size):active?fmt(j.done)+' / '+fmt(j.size)+(j.rate?' · '+fmt(j.rate)+'/s':''):'Starting…';
+    const {el,info,description}=row(j.name,desc,j.up?'up':'down');
     if(!i){
       description.id='detail';
-      const p=node('progress');p.id='progress';p.max=j.size||1;p.value=0;
+      const p=node('progress');p.id='progress';p.max=j.size||1;p.value=j.done||0;
       p.setAttribute('aria-label',j.name);info.append(p);
     }
     el.append(action('Cancel '+j.name,()=>send('cancel',{id:j.id}),'close'));list.append(el);
@@ -87,6 +94,7 @@ function renderQueue(){
 }
 function updateProgress({id,done,total,rate}){
   if(queue[0]?.id!==id)return;
+  queue[0].done=done;queue[0].rate=rate;
   text('detail',fmt(done)+' / '+fmt(total)+(rate?' · '+fmt(rate)+'/s':''));
   byId('progress').value=done;
 }
@@ -108,12 +116,26 @@ function clearHistory(){
   recent=[];renderRecent();
   if(ended)gate('Session ended','Open Glint on your PC to start another session.');
 }
+function trimBlobs(){
+  let count=0,bytes=0;
+  for(const r of recent)if(r.url){count++;bytes+=r.size||0;}
+  for(let i=recent.length-1;i>0&&(count>16||bytes>268435456);i--){
+    const r=recent[i];
+    if(!r.url)continue;
+    URL.revokeObjectURL(r.url);
+    delete r.url;
+    r.info='Removed from memory';
+    count--;bytes-=r.size||0;
+  }
+}
 function complete(p){
+  touchSession();
   if(p.blob){
     p.url=URL.createObjectURL(p.blob);
     delete p.blob;
   }
   recent.unshift(p);
+  trimBlobs();
   // Keep explicit Save links available even on mobile browsers that require
   // a fresh tap to download. Never auto-open a received file.
   if(recent.length>40){
@@ -135,7 +157,7 @@ function event({data:p}){
       text('code',p.code.slice(0,3)+' '+p.code.slice(3));
       hide('code-box',false);hide('leave',false);break;
     case 'ready':
-      paired=true;hide('gate');hide('disconnect',false);hide('transfer',false);
+      paired=true;touchSession();hide('gate');hide('disconnect',false);hide('transfer',false);
       text('status','Connected to your PC');
       byId('status').classList.remove('paused');byId('send').disabled=false;showMessage('');break;
     case 'list':offers=p.files;renderOffers();break;
@@ -169,10 +191,9 @@ function start(){
     return;
   }
   if(!client)client=tab();
-  try{
-    sessionStorage.setItem('glint-session',JSON.stringify({secret,client,expiry:Date.now()+900000}));
-    history.replaceState(null,'','/');
-  }catch{}
+  session={secret,client};
+  touchSession();
+  try{history.replaceState(null,'','/');}catch{}
   const device=/iPhone|iPod/.test(navigator.userAgent)?'iPhone':
     (/iPad/.test(navigator.userAgent)||(navigator.platform==='MacIntel'&&navigator.maxTouchPoints>1))?'iPad':
     /Android/.test(navigator.userAgent)?'Android':'Phone';

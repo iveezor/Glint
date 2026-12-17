@@ -27,6 +27,7 @@ use std::{
 };
 use windows::{
     core::*,
+    Foundation::{IReference, PropertyValue},
     Win32::{
         Foundation::*,
         Graphics::Dwm::*,
@@ -56,9 +57,9 @@ const WM_MOUSELEAVE: u32 = 0x02a3;
 const BACKDROP_TINT: u32 = 0xb8090e1a;
 const BACKDROP_FALLBACK: u32 = 0xea0c1220;
 const WELL_BG: u32 = 0xff0b101b;
-const PILL_EDGE: u32 = 0x2cdeeeff;
-const FOCUS_GLOW: u32 = 0xff62a8ff;
-const FOCUS_RIM: u32 = 0xffb1dfff;
+const PILL_EDGE: u32 = 0x32deeeff;
+const FOCUS_GLOW: u32 = 0xff5ba4ff;
+const FOCUS_CASTER: u32 = 0xd8121b2e;
 const CLOSE_HOT: u32 = 0xffc2404e;
 const ACTIVE_CHIP_BG: u32 = 0x364da6e4;
 const ACTIVE_CHIP_RIM: u32 = 0x8884cbff;
@@ -66,7 +67,13 @@ const ACTIVE_CHIP_INK: u32 = 0xffe8f5ff;
 const HEADER_H: f32 = 38.;
 const CARD_RADIUS: f32 = 22.;
 const WELL_RADIUS: f32 = 12.;
-const ANIM_MS: f32 = 165.;
+const RING_OUTSET: f32 = 1.;
+const RING_PAD: f32 = 4.;
+const GLOW_INSET: f32 = 2.;
+const ANIM_MS: f32 = 225.;
+const OPEN_FADE_MS: i64 = 200;
+const SPRING_PERIOD_MS: i64 = 200;
+const SPRING_DAMPING: f32 = 0.94;
 const CAPSULE_GRADIENT: &[(f32, u32)] = &[(0., 0xf2192336), (0.58, 0xf2101622), (1., 0xf2201d2a)];
 
 fn search_badge_w(search_w: f32) -> f32 {
@@ -674,6 +681,85 @@ fn lerp_box(a: Box2, z: Box2, k: f32) -> Box2 {
     let m = |x: f32, y: f32| x + (y - x) * k;
     b(m(a.x, z.x), m(a.y, z.y), m(a.w, z.w), m(a.h, z.h))
 }
+/// Critically-damped normalized spring curve (`f(0)=0`, `f'(0)=0`, `f(1)=1`,
+/// zero overshoot) matching the compositor's `SpringScalarNaturalMotionAnimation`
+/// motion signature so card entrance/reflow and focus highlight share one feel.
+fn spring_ease(t: f32) -> f32 {
+    let t = t.clamp(0., 1.);
+    if t <= 0. {
+        return 0.;
+    }
+    if t >= 1. {
+        return 1.;
+    }
+    const LAMBDA: f32 = 6.2;
+    let raw = |u: f32| 1. - (1. + LAMBDA * u) * (-LAMBDA * u).exp();
+    (raw(t) / raw(1.)).clamp(0., 1.)
+}
+fn center_scale(rect: Box2, sc: f32) -> Box2 {
+    if (sc - 1.).abs() <= 0.0005 {
+        return rect;
+    }
+    let cx = rect.x + rect.w * 0.5;
+    let cy = rect.y + rect.h * 0.5;
+    let sw = rect.w * sc;
+    let sh = rect.h * sc;
+    b(cx - sw * 0.5, cy - sh * 0.5, sw, sh)
+}
+fn gradient_brush(
+    comp: &Compositor,
+    start: Vector2,
+    end: Vector2,
+    stops: &[(f32, u32)],
+) -> Result<CompositionBrush> {
+    let g = comp.CreateLinearGradientBrush()?;
+    g.SetStartPoint(start)?;
+    g.SetEndPoint(end)?;
+    for &(offset, argb) in stops {
+        g.ColorStops()?
+            .Append(&comp.CreateColorGradientStopWithOffsetAndColor(offset, comp_color(argb))?)?;
+    }
+    g.cast()
+}
+fn capsule_shadow(comp: &Compositor, visual: &SpriteVisual) -> Result<()> {
+    let shadow = comp.CreateDropShadow()?;
+    shadow.SetBlurRadius(20.)?;
+    shadow.SetOpacity(0.36)?;
+    shadow.SetOffset(v3(0., 6., 0.))?;
+    shadow.SetSourcePolicy(CompositionDropShadowSourcePolicy::InheritFromVisualContent)?;
+    visual.SetShadow(&shadow)
+}
+/// Geometry helper used by both `FocusRing` expressions and unit tests:
+/// returns `(rim_visual_bounds, rim_stroke_rect, rim_radius, glow_rect, glow_radius)`.
+#[cfg(test)]
+fn ring_geometry(card: Box2) -> (Box2, Box2, f32, Box2, f32) {
+    let total_pad = RING_OUTSET + RING_PAD;
+    let rim_vis = b(
+        card.x - total_pad,
+        card.y - total_pad,
+        card.w + total_pad * 2.,
+        card.h + total_pad * 2.,
+    );
+    let rim_stroke = b(
+        card.x - RING_OUTSET,
+        card.y - RING_OUTSET,
+        card.w + RING_OUTSET * 2.,
+        card.h + RING_OUTSET * 2.,
+    );
+    let glow = b(
+        card.x + GLOW_INSET,
+        card.y + GLOW_INSET,
+        (card.w - GLOW_INSET * 2.).max(1.),
+        (card.h - GLOW_INSET * 2.).max(1.),
+    );
+    (
+        rim_vis,
+        rim_stroke,
+        CARD_RADIUS + RING_OUTSET,
+        glow,
+        (CARD_RADIUS - GLOW_INSET).max(1.),
+    )
+}
 
 unsafe extern "system" fn ws_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     match m {
@@ -693,58 +779,194 @@ struct CardBrushes {
 
 impl CardBrushes {
     fn new(comp: &Compositor) -> Result<Self> {
+        // Subtle Nightfall diagonal specular hairline tuned for full-screen blur
+        // so dark terminal/browser cards remain clearly delineated without competing
+        // with the luminous active FocusRing.
+        let rim = gradient_brush(
+            comp,
+            v2(0.10, 0.),
+            v2(0.88, 1.),
+            &[(0., 0x36deeeff), (0.52, 0x16ffffff), (1., 0x0bc8daff)],
+        )?;
         Ok(Self {
             fill: nightfall_finish(comp, false)?,
-            rim: nightfall_finish(comp, true)?,
+            rim,
             well: comp.CreateColorBrushWithColor(comp_color(WELL_BG))?,
         })
     }
 }
 
-/// GPU-composited luminous focus & hover frame (0 bytes bitmap, 0 CPU repaints).
-/// The opaque glow caster sits behind the card stack so the ice-blue aura
-/// radiates outward without tinting the live window thumbnail; the 2px rim
-/// sits in front.
+/// GPU-composited Nightfall focus & hover frame (0 bytes bitmap, 0 CPU repaints).
+///
+/// One `CompositionPropertySet` (`x`, `y`, `w`, `h`) drives BOTH the ambient
+/// Glacier-azure glow caster behind `cards_root` and the sleek 1.5px concentric
+/// diagonal-gradient specular rim in front via `ExpressionAnimation`s. Moving
+/// between windows runs true velocity-preserving `SpringScalarNaturalMotionAnimation`s
+/// on the Windows Composition thread at native display refresh rate, so rapid
+/// mouse sweeps and arrow navigation curve seamlessly with zero mid-flight snaps
+/// and zero stroke clipping during resize reflows.
 struct FocusRing {
+    state: CompositionPropertySet,
     glow_root: SpriteVisual,
-    glow_geo: CompositionRoundedRectangleGeometry,
     rim_root: ShapeVisual,
-    rim_geo: CompositionRoundedRectangleGeometry,
     bounds: Option<Box2>,
+    springs_active: bool,
 }
 
 impl FocusRing {
+    fn bind_expr(
+        comp: &Compositor,
+        state: &CompositionPropertySet,
+        expr: &HSTRING,
+    ) -> Result<ExpressionAnimation> {
+        let anim = comp.CreateExpressionAnimationWithExpression(expr)?;
+        anim.SetReferenceParameter(h!("s"), state)?;
+        Ok(anim)
+    }
+
     fn new(comp: &Compositor) -> Result<Self> {
+        let state = comp.CreatePropertySet()?;
+        state.InsertScalar(h!("x"), 0.)?;
+        state.InsertScalar(h!("y"), 0.)?;
+        state.InsertScalar(h!("w"), 100.)?;
+        state.InsertScalar(h!("h"), 100.)?;
+
+        // Deep Nightfall navy caster (not bright opaque blue!) so the wide azure
+        // drop shadow radiates softly outward without flashing a solid blue block
+        // across inter-card gaps while gliding between windows.
         let glow_geo = comp.CreateRoundedRectangleGeometry()?;
-        glow_geo.SetCornerRadius(v2(CARD_RADIUS, CARD_RADIUS))?;
+        glow_geo.SetCornerRadius(v2(CARD_RADIUS - GLOW_INSET, CARD_RADIUS - GLOW_INSET))?;
         let glow_root = comp.CreateSpriteVisual()?;
         glow_root.SetClip(&comp.CreateGeometricClipWithGeometry(&glow_geo)?)?;
-        glow_root.SetBrush(&comp.CreateColorBrushWithColor(comp_color(FOCUS_GLOW))?)?;
+        glow_root.SetBrush(&comp.CreateColorBrushWithColor(comp_color(FOCUS_CASTER))?)?;
         glow_root.SetOpacity(0.)?;
         let shadow = comp.CreateDropShadow()?;
         shadow.SetColor(comp_color(FOCUS_GLOW))?;
-        shadow.SetBlurRadius(28.)?;
-        shadow.SetOpacity(0.62)?;
-        shadow.SetOffset(v3(0., 0., 0.))?;
+        shadow.SetBlurRadius(36.)?;
+        shadow.SetOpacity(0.64)?;
+        shadow.SetOffset(v3(0., 4., 0.))?;
         shadow.SetSourcePolicy(CompositionDropShadowSourcePolicy::InheritFromVisualContent)?;
         glow_root.SetShadow(&shadow)?;
 
+        // Concentric 1.5px Nightfall diagonal-gradient specular rim padded by
+        // `RING_PAD` inside `rim_root` so anti-aliased edges are never clipped.
         let rim_geo = comp.CreateRoundedRectangleGeometry()?;
-        rim_geo.SetCornerRadius(v2(CARD_RADIUS + 0.5, CARD_RADIUS + 0.5))?;
+        rim_geo.SetCornerRadius(v2(CARD_RADIUS + RING_OUTSET, CARD_RADIUS + RING_OUTSET))?;
+        let rim_brush = gradient_brush(
+            comp,
+            v2(0.06, 0.),
+            v2(0.94, 1.),
+            &[(0., 0xffe2f3ff), (0.48, 0xe096cbff), (1., 0xa864a4f2)],
+        )?;
         let shape = comp.CreateSpriteShapeWithGeometry(&rim_geo)?;
-        shape.SetStrokeBrush(&comp.CreateColorBrushWithColor(comp_color(FOCUS_RIM))?)?;
-        shape.SetStrokeThickness(2.)?;
+        shape.SetOffset(v2(RING_PAD, RING_PAD))?;
+        shape.SetStrokeBrush(&rim_brush)?;
+        shape.SetStrokeThickness(1.5)?;
         let rim_root = comp.CreateShapeVisual()?;
         rim_root.SetOpacity(0.)?;
         rim_root.Shapes()?.Append(&shape)?;
 
+        // Bind both visuals and both geometries permanently to `state` so glow
+        // and rim are mathematically locked on every GPU vblank frame.
+        glow_root.StartAnimation(
+            h!("Offset"),
+            &Self::bind_expr(comp, &state, h!("Vector3(s.x + 2.0, s.y + 2.0, 0.0)"))?,
+        )?;
+        glow_root.StartAnimation(
+            h!("Size"),
+            &Self::bind_expr(comp, &state, h!("Vector2(s.w - 4.0, s.h - 4.0)"))?,
+        )?;
+        glow_geo.StartAnimation(
+            h!("Size"),
+            &Self::bind_expr(comp, &state, h!("Vector2(s.w - 4.0, s.h - 4.0)"))?,
+        )?;
+
+        rim_root.StartAnimation(
+            h!("Offset"),
+            &Self::bind_expr(comp, &state, h!("Vector3(s.x - 5.0, s.y - 5.0, 0.0)"))?,
+        )?;
+        rim_root.StartAnimation(
+            h!("Size"),
+            &Self::bind_expr(comp, &state, h!("Vector2(s.w + 10.0, s.h + 10.0)"))?,
+        )?;
+        rim_geo.StartAnimation(
+            h!("Size"),
+            &Self::bind_expr(comp, &state, h!("Vector2(s.w + 2.0, s.h + 2.0)"))?,
+        )?;
+
         Ok(Self {
+            state,
             glow_root,
-            glow_geo,
             rim_root,
-            rim_geo,
             bounds: None,
+            springs_active: false,
         })
+    }
+
+    fn write_state(&mut self, a: Box2) -> Result<()> {
+        if self.springs_active {
+            for prop in [h!("x"), h!("y"), h!("w"), h!("h")] {
+                self.state.StopAnimation(prop)?;
+            }
+            self.springs_active = false;
+        }
+        self.state.InsertScalar(h!("x"), a.x)?;
+        self.state.InsertScalar(h!("y"), a.y)?;
+        self.state.InsertScalar(h!("w"), a.w.max(12.))?;
+        self.state.InsertScalar(h!("h"), a.h.max(12.))?;
+        Ok(())
+    }
+
+    fn spring_to(&mut self, comp: &Compositor, a: Box2) -> Result<()> {
+        let targets = [
+            (h!("x"), a.x),
+            (h!("y"), a.y),
+            (h!("w"), a.w.max(12.)),
+            (h!("h"), a.h.max(12.)),
+        ];
+        // Prefer true velocity-preserving Spring Natural Motion (omitting initial
+        // value & velocity lets Composition inherit live presentation state).
+        let spring_ok = (|| -> Result<()> {
+            for &(prop, val) in &targets {
+                let spring = comp.CreateSpringScalarAnimation()?;
+                spring.SetDampingRatio(SPRING_DAMPING)?;
+                spring.SetPeriod(dur(SPRING_PERIOD_MS))?;
+                let boxed: IReference<f32> = PropertyValue::CreateSingle(val)?.cast()?;
+                spring.SetFinalValue(&boxed)?;
+                self.state.StartAnimation(prop, &spring)?;
+            }
+            Ok(())
+        })();
+        if spring_ok.is_err() {
+            // Fallback: implicit-start Nightfall deceleration curve (still omits
+            // keyframe 0.0 so mid-flight redirects never teleport).
+            let ease = comp.CreateCubicBezierEasingFunction(v2(0.16, 1.), v2(0.30, 1.))?;
+            for &(prop, val) in &targets {
+                let anim = comp.CreateScalarKeyFrameAnimation()?;
+                anim.SetDuration(dur(220))?;
+                anim.InsertKeyFrameWithEasingFunction(1., val, &ease)?;
+                self.state.StartAnimation(prop, &anim)?;
+            }
+        }
+        self.springs_active = true;
+        Ok(())
+    }
+
+    fn fade_opacity(&self, comp: &Compositor, target: f32, ms: i64, animate: bool) -> Result<()> {
+        if animate {
+            let ease = comp.CreateCubicBezierEasingFunction(v2(0.16, 1.), v2(0.30, 1.))?;
+            let fade = comp.CreateScalarKeyFrameAnimation()?;
+            fade.SetDuration(dur(ms))?;
+            fade.InsertKeyFrameWithEasingFunction(1., target, &ease)?;
+            self.glow_root.StartAnimation(h!("Opacity"), &fade)?;
+            self.rim_root.StartAnimation(h!("Opacity"), &fade)?;
+        } else {
+            self.glow_root.StopAnimation(h!("Opacity"))?;
+            self.glow_root.SetOpacity(target)?;
+            self.rim_root.StopAnimation(h!("Opacity"))?;
+            self.rim_root.SetOpacity(target)?;
+        }
+        Ok(())
     }
 
     fn set(&mut self, comp: &Compositor, target: Option<Box2>, animate: bool) -> Result<()> {
@@ -754,80 +976,31 @@ impl FocusRing {
         let had = self.bounds.is_some();
         self.bounds = target;
         let Some(a) = target else {
-            if animate {
-                let fade = comp.CreateScalarKeyFrameAnimation()?;
-                fade.SetDuration(dur(90))?;
-                fade.InsertKeyFrame(1., 0.)?;
-                self.glow_root.StartAnimation(h!("Opacity"), &fade)?;
-                self.rim_root.StartAnimation(h!("Opacity"), &fade)?;
-            } else {
-                self.glow_root.StopAnimation(h!("Opacity"))?;
-                self.glow_root.SetOpacity(0.)?;
-                self.rim_root.StopAnimation(h!("Opacity"))?;
-                self.rim_root.SetOpacity(0.)?;
-            }
-            return Ok(());
+            return self.fade_opacity(comp, 0., 120, animate);
         };
-        let sz = v2(a.w, a.h);
-        let pos = v3(a.x, a.y, 0.);
-        self.glow_root.SetSize(sz)?;
-        self.rim_root.SetSize(sz)?;
         if animate && had {
-            let ease = comp.CreateCubicBezierEasingFunction(v2(0.18, 0.85), v2(0.22, 1.))?;
-            let mv = comp.CreateVector3KeyFrameAnimation()?;
-            mv.SetDuration(dur(112))?;
-            mv.InsertKeyFrameWithEasingFunction(1., pos, &ease)?;
-            self.glow_root.StartAnimation(h!("Offset"), &mv)?;
-            self.rim_root.StartAnimation(h!("Offset"), &mv)?;
-
-            let gs = comp.CreateVector2KeyFrameAnimation()?;
-            gs.SetDuration(dur(112))?;
-            gs.InsertKeyFrameWithEasingFunction(1., sz, &ease)?;
-            self.glow_geo.StartAnimation(h!("Size"), &gs)?;
-            self.rim_geo.StartAnimation(h!("Size"), &gs)?;
+            self.spring_to(comp, a)?;
         } else {
-            self.glow_root.StopAnimation(h!("Offset"))?;
-            self.glow_root.SetOffset(pos)?;
-            self.rim_root.StopAnimation(h!("Offset"))?;
-            self.rim_root.SetOffset(pos)?;
-            self.glow_geo.StopAnimation(h!("Size"))?;
-            self.glow_geo.SetSize(sz)?;
-            self.rim_geo.StopAnimation(h!("Size"))?;
-            self.rim_geo.SetSize(sz)?;
+            self.write_state(a)?;
         }
         if !had {
-            if animate {
-                let fade = comp.CreateScalarKeyFrameAnimation()?;
-                fade.SetDuration(dur(95))?;
-                fade.InsertKeyFrame(1., 1.)?;
-                self.glow_root.StartAnimation(h!("Opacity"), &fade)?;
-                self.rim_root.StartAnimation(h!("Opacity"), &fade)?;
-            } else {
-                self.glow_root.StopAnimation(h!("Opacity"))?;
-                self.glow_root.SetOpacity(1.)?;
-                self.rim_root.StopAnimation(h!("Opacity"))?;
-                self.rim_root.SetOpacity(1.)?;
-            }
+            self.fade_opacity(comp, 1., 150, animate)?;
         }
         Ok(())
     }
 
-    fn snap(&mut self, a: Box2) -> Result<()> {
-        let sz = v2(a.w, a.h);
-        let pos = v3(a.x, a.y, 0.);
+    /// Lock the focus ring synchronously to a card's live animated frame during
+    /// entrance or reflow so it never detaches from the moving window & thumbnail.
+    fn track(&mut self, a: Box2) -> Result<()> {
+        let had = self.bounds.is_some();
         self.bounds = Some(a);
-        self.glow_root.StopAnimation(h!("Offset"))?;
-        self.glow_root.SetOffset(pos)?;
-        self.glow_root.SetSize(sz)?;
-        self.glow_geo.StopAnimation(h!("Size"))?;
-        self.glow_geo.SetSize(sz)?;
-        self.rim_root.StopAnimation(h!("Offset"))?;
-        self.rim_root.SetOffset(pos)?;
-        self.rim_root.SetSize(sz)?;
-        self.rim_geo.StopAnimation(h!("Size"))?;
-        self.rim_geo.SetSize(sz)?;
-        self.glow_root.SetOpacity(1.)?;
-        self.rim_root.SetOpacity(1.)?;
+        self.write_state(a)?;
+        if !had {
+            self.glow_root.StopAnimation(h!("Opacity"))?;
+            self.glow_root.SetOpacity(1.)?;
+            self.rim_root.StopAnimation(h!("Opacity"))?;
+            self.rim_root.SetOpacity(1.)?;
+        }
         Ok(())
     }
 }
@@ -868,7 +1041,7 @@ impl CardVisual {
         let root = comp.CreateSpriteVisual()?;
         root.SetSize(v2(slot.frame.w, slot.frame.h))?;
         root.SetOffset(v3(slot.frame.x, slot.frame.y, 0.))?;
-        root.SetCenterPoint(v3(slot.frame.w * 0.5, slot.frame.h * 0.5, 0.))?;
+        root.SetCenterPoint(v3(0., 0., 0.))?;
 
         // Card rounded Nightfall surface + specular rim (pure GPU shape, shared brushes)
         let bg_geo = comp.CreateRoundedRectangleGeometry()?;
@@ -958,6 +1131,13 @@ impl CardVisual {
         let w = self.slot.frame.w;
         let h = self.slot.header.h;
         scene.paint(&self.header, |c| {
+            if selected {
+                c.gradient(
+                    b(1., 1., (w - 2.).max(1.), (CARD_RADIUS - 1.) * 2.),
+                    CARD_RADIUS - 1.,
+                    &[(0., 0x1a9ad0ff), (0.82, 0x009ad0ff)],
+                );
+            }
             ui::icon(c, item, b(11., (h - 20.) * 0.5, 20., 20.));
             let title_w = (w - 82.).max(20.);
             c.bold(
@@ -970,7 +1150,8 @@ impl CardVisual {
             if close_hot {
                 c.fill(close, 13., CLOSE_HOT);
             } else if selected {
-                c.fill(close, 13., TILE);
+                c.fill(close, 13., 0x1aeef3ff);
+                c.border(inset(close, 0.5), 12.5, 0x22deeeff, 0.8);
             }
             c.sym(
                 "\u{e711}",
@@ -995,8 +1176,7 @@ impl CardVisual {
         self.slot = next;
         if size_changed {
             self.root.SetSize(v2(next.frame.w, next.frame.h))?;
-            self.root
-                .SetCenterPoint(v3(next.frame.w * 0.5, next.frame.h * 0.5, 0.))?;
+            self.root.SetCenterPoint(v3(0., 0., 0.))?;
             self.bg_visual.SetSize(v2(next.frame.w, next.frame.h))?;
             self.bg_geo.SetSize(v2(next.frame.w, next.frame.h))?;
             self.well.SetSize(v2(next.thumb.w, next.thumb.h))?;
@@ -1025,18 +1205,20 @@ impl CardVisual {
     fn place_thumb(
         &mut self,
         frame: Box2,
-        header_scale: f32,
+        sx: f32,
+        sy: f32,
         scale: f32,
         opacity: u8,
     ) -> Result<()> {
         if let Some(thumb) = &mut self.thumb {
-            let pad = 8. * header_scale;
-            let hh = self.slot.header.h * header_scale;
+            let pad_x = 8. * sx;
+            let pad_y = 8. * sy;
+            let hh = self.slot.header.h * sy;
             let cell = b(
-                frame.x + pad,
+                frame.x + pad_x,
                 frame.y + hh,
-                (frame.w - pad * 2.).max(1.),
-                (frame.h - hh - pad).max(1.),
+                (frame.w - pad_x * 2.).max(1.),
+                (frame.h - hh - pad_y).max(1.),
             );
             if thumb.place(cell, cell, scale, opacity).is_err() {
                 self.thumb = None;
@@ -1106,6 +1288,7 @@ pub struct Expose {
     tracking: bool,
     anim_start: Option<Instant>,
     entering: bool,
+    focus_locked: bool,
 }
 
 impl Drop for Expose {
@@ -1198,6 +1381,8 @@ impl Expose {
 
             let search_layer = scene.detached_surface(plan.search, scale)?;
             let strip_layer = scene.detached_surface(plan.strip, scale)?;
+            capsule_shadow(&scene.comp, &search_layer.node)?;
+            capsule_shadow(&scene.comp, &strip_layer.node)?;
             root.Children()?.InsertAtTop(&search_layer.node)?;
             root.Children()?.InsertAtTop(&strip_layer.node)?;
 
@@ -1206,8 +1391,8 @@ impl Expose {
                 let fade = scene.comp.CreateScalarKeyFrameAnimation()?;
                 let ease = scene
                     .comp
-                    .CreateCubicBezierEasingFunction(v2(0.18, 0.84), v2(0.22, 1.))?;
-                fade.SetDuration(dur(ANIM_MS as i64))?;
+                    .CreateCubicBezierEasingFunction(v2(0.16, 1.), v2(0.30, 1.))?;
+                fade.SetDuration(dur(OPEN_FADE_MS))?;
                 fade.InsertKeyFrameWithEasingFunction(1., 1., &ease)?;
                 root.StartAnimation(h!("Opacity"), &fade)?;
             }
@@ -1252,13 +1437,17 @@ impl Expose {
                 tracking: false,
                 anim_start: scene.motion.then(Instant::now),
                 entering: scene.motion,
+                focus_locked: false,
             };
             ws.selected = (!ws.filtered.is_empty()).then_some(0);
+            ws.focus_locked = scene.motion && ws.selected.is_some();
             ws.rebuild_cards(scene, s, true)?;
             ws.paint_search(scene)?;
             ws.paint_strip(scene)?;
             ws.sync_card_headers(scene, s)?;
-            ws.sync_focus_ring(scene, false)?;
+            if !ws.focus_locked {
+                ws.sync_focus_ring(scene, false)?;
+            }
             ws.tick_animation(dock_hwnd, clock, scene.motion)?;
             Ok(ws)
         })();
@@ -1355,6 +1544,7 @@ impl Expose {
             let kids = self.root.Children()?;
             let _ = kids.Remove(&self.strip_layer.node);
             self.strip_layer = scene.detached_surface(self.plan.strip, self.scale)?;
+            capsule_shadow(&scene.comp, &self.strip_layer.node)?;
             kids.InsertAtTop(&self.strip_layer.node)?;
         } else {
             self.strip_layer
@@ -1367,14 +1557,23 @@ impl Expose {
         self.selected = prev_hwnd
             .and_then(|id| self.cards.iter().position(|c| (c.hwnd, c.pid) == id))
             .or_else(|| (!self.cards.is_empty()).then_some(0));
+        let preserved = prev_hwnd.is_some_and(|id| {
+            self.selected
+                .and_then(|i| self.cards.get(i))
+                .is_some_and(|c| (c.hwnd, c.pid) == id)
+        });
         self.hot = Hit::Empty;
         self.pressed = None;
         self.paint_search(scene)?;
         self.paint_strip(scene)?;
         self.sync_card_headers(scene, s)?;
-        self.sync_focus_ring(scene, animate && scene.motion)?;
         self.entering = false;
-        self.anim_start = (animate && scene.motion).then(Instant::now);
+        let run_anim = animate && scene.motion;
+        self.focus_locked = run_anim && preserved;
+        if !self.focus_locked {
+            self.sync_focus_ring(scene, run_anim)?;
+        }
+        self.anim_start = run_anim.then(Instant::now);
         self.tick_animation(dock_hwnd, clock, scene.motion)
     }
 
@@ -1414,6 +1613,7 @@ impl Expose {
                 if !animate {
                     card.current = slot.frame;
                     card.root.SetOffset(v3(slot.frame.x, slot.frame.y, 0.))?;
+                    card.root.SetScale(v3(1., 1., 1.))?;
                 }
                 next_cards.push(card);
             } else {
@@ -1428,7 +1628,7 @@ impl Expose {
                     s.demo,
                 )?;
                 if animate {
-                    card.from = b(slot.frame.x, slot.frame.y + 12., slot.frame.w, slot.frame.h);
+                    card.from = b(slot.frame.x, slot.frame.y + 14., slot.frame.w, slot.frame.h);
                     card.current = card.from;
                     card.root.SetOffset(v3(card.from.x, card.from.y, 0.))?;
                 }
@@ -1492,8 +1692,7 @@ impl Expose {
             if elapsed >= ANIM_MS {
                 (1., true)
             } else {
-                let t = (elapsed / ANIM_MS).clamp(0., 1.);
-                (1. - (1. - t).powi(3), false)
+                (spring_ease(elapsed / ANIM_MS), false)
             }
         } else {
             (1., true)
@@ -1504,54 +1703,49 @@ impl Expose {
             255
         };
         let sc = if self.entering && !done {
-            0.94 + 0.06 * k
+            0.955 + 0.045 * k
         } else {
             1.
         };
-        let mut focus_snap = None;
+        let mut tracked_focus = None;
         for (i, card) in self.cards.iter_mut().enumerate() {
             let rect = lerp_box(card.from, card.to, k);
-            card.current = rect;
-            card.root.SetOffset(v3(rect.x, rect.y, 0.))?;
-            card.root.SetScale(v3(sc, sc, 1.))?;
-            // Match the live DWM thumbnail to the visual's exact center-scaled rect.
-            let thumb_frame = if (sc - 1.).abs() > 0.0005 {
-                let cx = rect.x + rect.w * 0.5;
-                let cy = rect.y + rect.h * 0.5;
-                let sw = rect.w * sc;
-                let sh = rect.h * sc;
-                b(cx - sw * 0.5, cy - sh * 0.5, sw, sh)
-            } else {
-                rect
-            };
-            if self.entering && self.selected == Some(i) {
-                focus_snap = Some(thumb_frame);
+            let display = center_scale(rect, sc);
+            let sx = (display.w / card.to.w.max(1.)).max(0.01);
+            let sy = (display.h / card.to.h.max(1.)).max(0.01);
+            card.current = display;
+            card.root.SetOffset(v3(display.x, display.y, 0.))?;
+            card.root.SetScale(v3(sx, sy, 1.))?;
+            if self.focus_locked && self.selected == Some(i) {
+                tracked_focus = Some(display);
             }
-            card.place_thumb(thumb_frame, sc, self.scale, opacity)?;
+            card.place_thumb(display, sx, sy, self.scale, opacity)?;
         }
-        if let Some(frame) = focus_snap {
-            self.focus_ring.snap(frame)?;
+        if let Some(frame) = tracked_focus {
+            self.focus_ring.track(frame)?;
         }
         if done {
             self.anim_start = None;
             self.entering = false;
+            self.focus_locked = false;
         } else if !clock.request_msg(dock_hwnd, FRAME_MSG) {
             // If the vsync clock cannot be scheduled, snap immediately so
             // cards and live thumbnails never stall mid-transition.
             self.anim_start = None;
             self.entering = false;
+            let was_locked = std::mem::replace(&mut self.focus_locked, false);
             let mut snapped_focus = None;
             for (i, card) in self.cards.iter_mut().enumerate() {
                 card.current = card.to;
                 card.root.SetOffset(v3(card.to.x, card.to.y, 0.))?;
                 card.root.SetScale(v3(1., 1., 1.))?;
-                if self.selected == Some(i) {
+                if was_locked && self.selected == Some(i) {
                     snapped_focus = Some(card.to);
                 }
-                card.place_thumb(card.to, 1., self.scale, 255)?;
+                card.place_thumb(card.to, 1., 1., self.scale, 255)?;
             }
             if let Some(frame) = snapped_focus {
-                self.focus_ring.snap(frame)?;
+                self.focus_ring.track(frame)?;
             }
         }
         Ok(())
@@ -1783,6 +1977,7 @@ impl Expose {
             self.selected = Some(i);
         }
         if self.selected != prev_sel {
+            self.focus_locked = false;
             self.sync_focus_ring(scene, true)?;
         }
         if prev_hot != next || self.selected != prev_sel {
@@ -1918,6 +2113,7 @@ impl Expose {
                 let next = self.plan.step(self.selected, key, shift);
                 if next != self.selected {
                     self.selected = next;
+                    self.focus_locked = false;
                     self.sync_card_headers(scene, s)?;
                     self.sync_focus_ring(scene, true)?;
                 }
@@ -2213,5 +2409,51 @@ mod tests {
         let badge_left = narrow.search.x + narrow.search.w - search_badge_w(narrow.search.w) - 8.;
         assert!(narrow.search_clear.x >= narrow.search.x + 44.);
         assert!(narrow.search_clear.x + narrow.search_clear.w <= badge_left + 0.5);
+    }
+
+    #[test]
+    fn spring_ease_and_focus_ring_geometry_stay_smooth_and_concentric() {
+        assert_eq!(spring_ease(-0.5), 0.);
+        assert_eq!(spring_ease(0.), 0.);
+        assert_eq!(spring_ease(1.), 1.);
+        assert_eq!(spring_ease(1.5), 1.);
+        let mut prev = 0.;
+        for i in 1..=100 {
+            let v = spring_ease(i as f32 / 100.);
+            assert!((prev..=1.).contains(&v), "non-monotone at step {i}: {v}");
+            prev = v;
+        }
+        // Smooth launch (zero initial jerk) — first 7% of duration stays well below 20%.
+        assert!(spring_ease(0.07) < 0.15);
+        // Reaches decisive glide by midpoint and settles smoothly near the end.
+        let mid = spring_ease(0.45);
+        assert!((0.72..0.88).contains(&mid));
+        assert!(spring_ease(0.85) > 0.97);
+
+        // Constants match the literal offsets baked into FocusRing ExpressionAnimations.
+        assert_eq!(RING_OUTSET, 1.);
+        assert_eq!(RING_PAD, 4.);
+        assert_eq!(GLOW_INSET, 2.);
+
+        let card = b(120., 160., 520., 333.);
+        let (rim_vis, rim_stroke, rim_r, glow, glow_r) = ring_geometry(card);
+        // Rim arc center matches card corner center exactly (mathematically concentric).
+        assert!((rim_stroke.x + rim_r - (card.x + CARD_RADIUS)).abs() < 0.001);
+        assert!((rim_stroke.y + rim_r - (card.y + CARD_RADIUS)).abs() < 0.001);
+        // Glow arc center matches card corner center exactly and stays inside card bounds.
+        assert!((glow.x + glow_r - (card.x + CARD_RADIUS)).abs() < 0.001);
+        assert!((glow.y + glow_r - (card.y + CARD_RADIUS)).abs() < 0.001);
+        assert!(glow.x > card.x && glow.x + glow.w < card.x + card.w);
+        // Padded ShapeVisual leaves ample margin around the 1.5px stroke on all 4 sides.
+        assert!(rim_stroke.x - rim_vis.x >= 3.);
+        assert!((rim_vis.x + rim_vis.w) - (rim_stroke.x + rim_stroke.w) >= 3.);
+        assert!(rim_stroke.y - rim_vis.y >= 3.);
+        assert!((rim_vis.y + rim_vis.h) - (rim_stroke.y + rim_stroke.h) >= 3.);
+
+        // Center scaling preserves exact center and collapses cleanly to identity at 1.0.
+        let scaled = center_scale(card, 0.955);
+        assert!(((scaled.x + scaled.w * 0.5) - (card.x + card.w * 0.5)).abs() < 0.001);
+        assert!(((scaled.y + scaled.h * 0.5) - (card.y + card.h * 0.5)).abs() < 0.001);
+        assert_eq!(center_scale(card, 1.), card);
     }
 }

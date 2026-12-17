@@ -4,11 +4,16 @@ use crate::{
     audio::Channel,
     model::{Action, State},
     paint::*,
-    quick::{Command, Controls, Page},
+    quick::{BluetoothPhase, Command, Controls, Page},
     radios::{Kind, Switch},
     ui::Hits,
 };
-use windows::core::Result;
+use windows::{
+    core::{h, Result},
+    Foundation::TimeSpan,
+    UI::Composition::*,
+};
+use windows_numerics::{Vector2, Vector3};
 use Action::{Control, Open};
 use Page::*;
 pub const WIDTH: f32 = 422.;
@@ -74,7 +79,6 @@ pub fn tray(c: &Canvas, q: &Controls) {
     }
     let radio = |v| if v == Switch::On { WHITE } else { FAINT };
     c.sym(wifi(q), b(38., 0., 26., 35.), 16, radio(q.wireless.wifi));
-    c.sym(BT, b(68., 0., 26., 35.), 16, radio(q.wireless.bluetooth));
     c.sym(
         sound_icon(q),
         b(98., 0., 26., 35.),
@@ -86,6 +90,307 @@ pub fn tray(c: &Canvas, q: &Controls) {
     );
     for x in [32., 66., 96.] {
         c.line(x, 11., x, 24., 0x2effffff, 0.8);
+    }
+}
+/// Compositor-driven Bluetooth tray icon mounted inside `View::status.content`
+/// at `b(68., 0., 26., 35.)`. Zero CPU timers or per-frame Direct2D repaints.
+pub struct BluetoothBadge {
+    wave_halo: SpriteVisual,
+    halo_brush: CompositionRadialGradientBrush,
+    sonar_a: ShapeVisual,
+    sonar_a_shape: CompositionSpriteShape,
+    sonar_b: ShapeVisual,
+    sonar_b_shape: CompositionSpriteShape,
+    glyph_mask: CompositionMaskBrush,
+    plain_mask: CompositionSurfaceBrush,
+    connected_mask: CompositionSurfaceBrush,
+    ocean_brush: CompositionLinearGradientBrush,
+    _plain_surface: Layer,
+    _connected_surface: Layer,
+    _root: ContainerVisual,
+    phase: Option<BluetoothPhase>,
+    connect_pulse: u64,
+    paused: bool,
+}
+impl BluetoothBadge {
+    fn ms(n: i64) -> TimeSpan {
+        TimeSpan {
+            Duration: n * 10000,
+        }
+    }
+    fn v2(x: f32, y: f32) -> Vector2 {
+        Vector2 { X: x, Y: y }
+    }
+    fn v3(x: f32, y: f32, z: f32) -> Vector3 {
+        Vector3 { X: x, Y: y, Z: z }
+    }
+    fn set_radial_stops(
+        comp: &Compositor,
+        brush: &CompositionRadialGradientBrush,
+        stops: &[(f32, u32)],
+    ) -> Result<()> {
+        let list = brush.ColorStops()?;
+        list.Clear()?;
+        for &(pos, argb) in stops {
+            list.Append(&comp.CreateColorGradientStopWithOffsetAndColor(pos, comp_color(argb))?)?;
+        }
+        Ok(())
+    }
+    fn make_sonar(comp: &Compositor) -> Result<(ShapeVisual, CompositionSpriteShape)> {
+        let geom = comp.CreateEllipseGeometry()?;
+        geom.SetCenter(Self::v2(13., 17.5))?;
+        geom.SetRadius(Self::v2(7.5, 7.5))?;
+        let shape = comp.CreateSpriteShapeWithGeometry(&geom)?;
+        shape.SetStrokeThickness(1.25)?;
+        shape.SetStrokeBrush(&comp.CreateColorBrushWithColor(comp_color(0x8886e0ff))?)?;
+        let visual = comp.CreateShapeVisual()?;
+        visual.SetSize(Self::v2(26., 35.))?;
+        visual.SetCenterPoint(Self::v3(13., 17.5, 0.))?;
+        visual.SetOpacity(0.)?;
+        visual.Shapes()?.Append(&shape)?;
+        Ok((visual, shape))
+    }
+    pub fn new(scene: &Scene, parent: &SpriteVisual) -> Result<Self> {
+        let comp = &scene.comp;
+        let root = comp.CreateContainerVisual()?;
+        root.SetSize(Self::v2(26., 35.))?;
+        root.SetOffset(Self::v3(68., 0., 0.))?;
+
+        let plain_surface = scene.detached_surface(b(0., 0., 26., 35.), scene.scale)?;
+        scene.paint(&plain_surface, |c| {
+            c.sym(BT, b(0., 0., 26., 35.), 16, 0xffffffff);
+        })?;
+        let plain_mask = scene.surface_brush(&plain_surface)?;
+
+        let connected_surface = scene.detached_surface(b(0., 0., 26., 35.), scene.scale)?;
+        scene.paint(&connected_surface, |c| {
+            c.sym(BT, b(0., 0., 26., 35.), 16, 0xffffffff);
+            c.fill(b(3.2, 16., 3., 3.), 1.5, 0xffffffff);
+            c.fill(b(19.8, 16., 3., 3.), 1.5, 0xffffffff);
+        })?;
+        let connected_mask = scene.surface_brush(&connected_surface)?;
+
+        let halo_brush = comp.CreateRadialGradientBrush()?;
+        halo_brush.SetMappingMode(CompositionMappingMode::Absolute)?;
+        halo_brush.SetEllipseCenter(Self::v2(13., 17.5))?;
+        halo_brush.SetEllipseRadius(Self::v2(8.5, 8.5))?;
+        let wave_halo = comp.CreateSpriteVisual()?;
+        wave_halo.SetSize(Self::v2(26., 35.))?;
+        wave_halo.SetCenterPoint(Self::v3(13., 17.5, 0.))?;
+        wave_halo.SetBrush(&halo_brush)?;
+        wave_halo.SetOpacity(0.)?;
+
+        let (sonar_a, sonar_a_shape) = Self::make_sonar(comp)?;
+        let (sonar_b, sonar_b_shape) = Self::make_sonar(comp)?;
+
+        let ocean_brush = comp.CreateLinearGradientBrush()?;
+        ocean_brush.SetMappingMode(CompositionMappingMode::Absolute)?;
+        ocean_brush.SetExtendMode(CompositionGradientExtendMode::Wrap)?;
+        ocean_brush.SetStartPoint(Self::v2(0., 0.))?;
+        ocean_brush.SetEndPoint(Self::v2(26., 26.))?;
+        for (pos, argb) in [
+            (0., 0xff6ae0ff),
+            (0.33, 0xff2f8cff),
+            (0.67, 0xff6ef5e0),
+            (1., 0xff6ae0ff),
+        ] {
+            ocean_brush
+                .ColorStops()?
+                .Append(&comp.CreateColorGradientStopWithOffsetAndColor(pos, comp_color(argb))?)?;
+        }
+
+        let glyph_mask = comp.CreateMaskBrush()?;
+        glyph_mask.SetMask(&plain_mask)?;
+        glyph_mask.SetSource(&comp.CreateColorBrushWithColor(comp_color(FAINT))?)?;
+        let glyph_node = comp.CreateSpriteVisual()?;
+        glyph_node.SetSize(Self::v2(26., 35.))?;
+        glyph_node.SetBrush(&glyph_mask)?;
+
+        let children = root.Children()?;
+        children.InsertAtTop(&wave_halo)?;
+        children.InsertAtTop(&sonar_a)?;
+        children.InsertAtTop(&sonar_b)?;
+        children.InsertAtTop(&glyph_node)?;
+        parent.Children()?.InsertAtTop(&root)?;
+
+        Ok(Self {
+            wave_halo,
+            halo_brush,
+            sonar_a,
+            sonar_a_shape,
+            sonar_b,
+            sonar_b_shape,
+            glyph_mask,
+            plain_mask,
+            connected_mask,
+            ocean_brush,
+            _plain_surface: plain_surface,
+            _connected_surface: connected_surface,
+            _root: root,
+            phase: None,
+            connect_pulse: 0,
+            paused: false,
+        })
+    }
+    fn start_sonar(comp: &Compositor, ring: &ShapeVisual, delay_ms: i64) -> Result<()> {
+        let ease =
+            comp.CreateCubicBezierEasingFunction(Self::v2(0.18, 0.65), Self::v2(0.32, 1.))?;
+        let scale = comp.CreateVector3KeyFrameAnimation()?;
+        scale.SetDuration(Self::ms(1600))?;
+        if delay_ms > 0 {
+            scale.SetDelayTime(Self::ms(delay_ms))?;
+        }
+        scale.InsertKeyFrame(0., Self::v3(0.42, 0.42, 1.))?;
+        scale.InsertKeyFrameWithEasingFunction(1., Self::v3(1.52, 1.52, 1.), &ease)?;
+        scale.SetIterationBehavior(AnimationIterationBehavior::Forever)?;
+
+        let alpha = comp.CreateScalarKeyFrameAnimation()?;
+        alpha.SetDuration(Self::ms(1600))?;
+        if delay_ms > 0 {
+            alpha.SetDelayTime(Self::ms(delay_ms))?;
+        }
+        alpha.InsertKeyFrame(0., 0.)?;
+        alpha.InsertKeyFrame(0.10, 0.82)?;
+        alpha.InsertKeyFrameWithEasingFunction(1., 0., &ease)?;
+        alpha.SetIterationBehavior(AnimationIterationBehavior::Forever)?;
+
+        ring.SetOpacity(0.)?;
+        ring.StartAnimation(h!("Scale"), &scale)?;
+        ring.StartAnimation(h!("Opacity"), &alpha)
+    }
+    pub fn sync(
+        &mut self,
+        scene: &Scene,
+        phase: BluetoothPhase,
+        connect_pulse: u64,
+        paused: bool,
+    ) -> Result<()> {
+        let effective_paused = paused || !scene.motion;
+        if self.phase == Some(phase)
+            && self.connect_pulse == connect_pulse
+            && self.paused == effective_paused
+        {
+            return Ok(());
+        }
+        let burst = phase == BluetoothPhase::Connected
+            && connect_pulse > self.connect_pulse
+            && !effective_paused;
+        self.phase = Some(phase);
+        self.connect_pulse = connect_pulse;
+        self.paused = effective_paused;
+
+        let comp = &scene.comp;
+        for prop in [h!("Opacity"), h!("Scale")] {
+            self.wave_halo.StopAnimation(prop)?;
+            self.sonar_a.StopAnimation(prop)?;
+            self.sonar_b.StopAnimation(prop)?;
+        }
+        self.ocean_brush.StopAnimation(h!("Offset"))?;
+
+        match phase {
+            BluetoothPhase::Off => {
+                self.glyph_mask.SetMask(&self.plain_mask)?;
+                self.glyph_mask
+                    .SetSource(&comp.CreateColorBrushWithColor(comp_color(FAINT))?)?;
+                self.wave_halo.SetOpacity(0.)?;
+                self.sonar_a.SetOpacity(0.)?;
+                self.sonar_b.SetOpacity(0.)?;
+            }
+            BluetoothPhase::Searching => {
+                self.glyph_mask.SetMask(&self.plain_mask)?;
+                self.glyph_mask
+                    .SetSource(&comp.CreateColorBrushWithColor(comp_color(0xffa6dcff))?)?;
+                self.halo_brush.SetEllipseRadius(Self::v2(8.5, 8.5))?;
+                Self::set_radial_stops(
+                    comp,
+                    &self.halo_brush,
+                    &[(0., 0x5874d8ff), (0.6, 0x184aa8ff), (1., 0x00000000)],
+                )?;
+                let ring_brush = comp.CreateColorBrushWithColor(comp_color(0x9086e0ff))?;
+                self.sonar_a_shape.SetStrokeBrush(&ring_brush)?;
+                self.sonar_b_shape.SetStrokeBrush(&ring_brush)?;
+                if effective_paused {
+                    self.wave_halo.SetScale(Self::v3(1., 1., 1.))?;
+                    self.wave_halo.SetOpacity(0.08)?;
+                    self.sonar_a.SetOpacity(0.)?;
+                    self.sonar_b.SetOpacity(0.)?;
+                } else {
+                    // Barely-there whisper halo (max <= 0.12) so dual sonar rings lead.
+                    let halo_a = comp.CreateScalarKeyFrameAnimation()?;
+                    halo_a.SetDuration(Self::ms(1450))?;
+                    halo_a.InsertKeyFrame(0., 0.03)?;
+                    halo_a.InsertKeyFrame(0.5, 0.11)?;
+                    halo_a.InsertKeyFrame(1., 0.03)?;
+                    halo_a.SetIterationBehavior(AnimationIterationBehavior::Forever)?;
+                    self.wave_halo.SetScale(Self::v3(1., 1., 1.))?;
+                    self.wave_halo.StartAnimation(h!("Opacity"), &halo_a)?;
+                    Self::start_sonar(comp, &self.sonar_a, 0)?;
+                    Self::start_sonar(comp, &self.sonar_b, 800)?;
+                }
+            }
+            BluetoothPhase::Connected => {
+                self.glyph_mask.SetMask(&self.connected_mask)?;
+                self.glyph_mask.SetSource(&self.ocean_brush)?;
+                self.sonar_b.SetOpacity(0.)?;
+                if effective_paused {
+                    self.ocean_brush.SetOffset(Self::v2(0., 0.))?;
+                } else {
+                    let linear = comp.CreateLinearEasingFunction()?;
+                    let flow = comp.CreateVector2KeyFrameAnimation()?;
+                    flow.SetDuration(Self::ms(7200))?;
+                    flow.InsertKeyFrame(0., Self::v2(0., 0.))?;
+                    flow.InsertKeyFrameWithEasingFunction(1., Self::v2(26., 26.), &linear)?;
+                    flow.SetIterationBehavior(AnimationIterationBehavior::Forever)?;
+                    self.ocean_brush.StartAnimation(h!("Offset"), &flow)?;
+                }
+                if burst {
+                    // One-shot aqua-mint connection burst fading completely to 0.0.
+                    self.halo_brush.SetEllipseRadius(Self::v2(14., 14.))?;
+                    Self::set_radial_stops(
+                        comp,
+                        &self.halo_brush,
+                        &[(0., 0x987ef8ec), (0.55, 0x3042b8ff), (1., 0x00000000)],
+                    )?;
+                    self.sonar_a_shape
+                        .SetStrokeBrush(&comp.CreateColorBrushWithColor(comp_color(0xc87cf5e6))?)?;
+                    let ease = comp.CreateCubicBezierEasingFunction(
+                        Self::v2(0.18, 0.72),
+                        Self::v2(0.28, 1.),
+                    )?;
+
+                    let h_scale = comp.CreateVector3KeyFrameAnimation()?;
+                    h_scale.SetDuration(Self::ms(720))?;
+                    h_scale.InsertKeyFrame(0., Self::v3(0.4, 0.4, 1.))?;
+                    h_scale.InsertKeyFrameWithEasingFunction(
+                        1.,
+                        Self::v3(1.55, 1.55, 1.),
+                        &ease,
+                    )?;
+                    let h_alpha = comp.CreateScalarKeyFrameAnimation()?;
+                    h_alpha.SetDuration(Self::ms(720))?;
+                    h_alpha.InsertKeyFrame(0., 0.85)?;
+                    h_alpha.InsertKeyFrameWithEasingFunction(1., 0., &ease)?;
+                    self.wave_halo.StartAnimation(h!("Scale"), &h_scale)?;
+                    self.wave_halo.StartAnimation(h!("Opacity"), &h_alpha)?;
+
+                    let r_scale = comp.CreateVector3KeyFrameAnimation()?;
+                    r_scale.SetDuration(Self::ms(720))?;
+                    r_scale.InsertKeyFrame(0., Self::v3(0.4, 0.4, 1.))?;
+                    r_scale.InsertKeyFrameWithEasingFunction(1., Self::v3(1.7, 1.7, 1.), &ease)?;
+                    let r_alpha = comp.CreateScalarKeyFrameAnimation()?;
+                    r_alpha.SetDuration(Self::ms(720))?;
+                    r_alpha.InsertKeyFrame(0., 0.92)?;
+                    r_alpha.InsertKeyFrameWithEasingFunction(1., 0., &ease)?;
+                    self.sonar_a.StartAnimation(h!("Scale"), &r_scale)?;
+                    self.sonar_a.StartAnimation(h!("Opacity"), &r_alpha)?;
+                } else {
+                    // Zero background glow at rest when connected.
+                    self.wave_halo.SetOpacity(0.)?;
+                    self.sonar_a.SetOpacity(0.)?;
+                }
+            }
+        }
+        Ok(())
     }
 }
 const SOFT: u32 = 0xffc7ced9;
@@ -114,7 +419,12 @@ pub fn detail(c: &Canvas, q: &Controls, kind: Detail, area: Box2) {
             let (radio, g, col) = if kind == Detail::Wifi {
                 (Kind::Wifi, wifi(q), ICE)
             } else {
-                (Kind::Bluetooth, BT, AZURE)
+                let bt_col = if q.bluetooth_phase() == BluetoothPhase::Connected {
+                    0xff6ee2ff
+                } else {
+                    AZURE
+                };
+                (Kind::Bluetooth, BT, bt_col)
             };
             let on = q.wireless.state(radio) == Switch::On;
             symbol_disc(c, area, g, if on { col } else { DIM }, on);
@@ -361,13 +671,21 @@ impl Meter {
 struct Painter<'a, 'b> {
     c: &'a Canvas<'b>,
     q: &'a Controls,
+    hover: Option<(Action, f32, f32)>,
     hits: &'a mut Hits,
     meters: &'a mut Vec<Meter>,
 }
 impl Painter<'_, '_> {
+    fn pull(&self, act: Action) -> (f32, f32, bool) {
+        self.hover
+            .and_then(|(a, nx, ny)| (a == act).then_some((nx, ny, true)))
+            .unwrap_or((0., 0., false))
+    }
     fn icon(&mut self, g: &str, x: f32, act: Action) {
         let a = b(x, 13., 36., 36.);
-        self.c.sym(g, a, 17, WHITE);
+        let (nx, ny, _) = self.pull(act);
+        self.c
+            .sym(g, b(a.x + nx * 2.4, a.y + ny * 1.8, a.w, a.h), 17, WHITE);
         self.hits.push((a, act));
     }
     fn meter(&mut self, ch: Channel, y: f32, h: f32, next: Option<Page>) {
@@ -418,11 +736,27 @@ impl Painter<'_, '_> {
                 c.line(28., top, WIDTH - 28., top, RULE, 0.75);
             }
             let a = b(16., top, W, h);
-            c.sym(g, b(25., top, 46., h), 20, WHITE);
+            let (nx, ny, hot) = self.pull(action);
+            c.sym(
+                g,
+                b(25. + nx * 2.8, top + ny * 2., 46., h),
+                20,
+                if hot { 0xffd6f0ff } else { WHITE },
+            );
             let dy = if sub.is_empty() { 0. } else { -10. };
-            c.bold(title, b(80., top + dy, 285., h), 15, WHITE);
+            c.bold(
+                title,
+                b(80. + nx * 1.3, top + dy + ny * 0.9, 285., h),
+                15,
+                WHITE,
+            );
             if !sub.is_empty() {
-                c.text(sub, b(80., top + h * 0.5, 286., 23.), 13, SOFT);
+                c.text(
+                    sub,
+                    b(80. + nx * 1.3, top + h * 0.5 + ny * 0.9, 286., 23.),
+                    13,
+                    SOFT,
+                );
             }
             c.sym(
                 if matches!(action, Open(_)) {
@@ -430,7 +764,7 @@ impl Painter<'_, '_> {
                 } else {
                     ARROW
                 },
-                b(363., top, 35., h),
+                b(363. + nx * 1.6, top + ny * 0.9, 35., h),
                 13,
                 WHITE,
             );
@@ -445,10 +779,20 @@ impl Painter<'_, '_> {
         let w = (W + 9.) / n - 9.;
         for (i, &(g, title, action)) in items.iter().enumerate() {
             let r = b(16. + i as f32 * (w + 9.), y, w, 72.);
+            let (nx, ny, hot) = self.pull(action);
             tile_surface(self.c, r, 15.);
-            self.c.sym(g, b(r.x, r.y + 8., w, 30.), 20, SHORTCUT);
-            self.c
-                .mid(title, b(r.x + 3., r.y + 38., w - 6., 25.), 14, WHITE);
+            self.c.sym(
+                g,
+                b(r.x + nx * 2.8, r.y + 8. + ny * 2., w, 30.),
+                20,
+                if hot { 0xffd6f0ff } else { SHORTCUT },
+            );
+            self.c.mid(
+                title,
+                b(r.x + 3. + nx * 1.3, r.y + 38. + ny * 0.9, w - 6., 25.),
+                14,
+                WHITE,
+            );
             self.hits.push((r, action));
         }
     }
@@ -502,10 +846,27 @@ impl Painter<'_, '_> {
             tile_surface(c, r, 18.);
         }
         if compact {
-            c.bold(name, b(r.x + 67., r.y + 16., 100., 30.), 16, WHITE);
-            c.text(&status, b(r.x + 67., r.y + 40., 97., 27.), 14, SOFT);
-            c.sym(ARROW, b(r.x + 164., r.y, 21., r.h), 12, WHITE);
-            self.hits.push((r, go(page)));
+            let act = go(page);
+            let (nx, ny, _) = self.pull(act);
+            c.bold(
+                name,
+                b(r.x + 67. + nx * 1.3, r.y + 16. + ny * 0.9, 100., 30.),
+                16,
+                WHITE,
+            );
+            c.text(
+                &status,
+                b(r.x + 67. + nx * 1.3, r.y + 40. + ny * 0.9, 97., 27.),
+                14,
+                SOFT,
+            );
+            c.sym(
+                ARROW,
+                b(r.x + 164. + nx * 1.6, r.y + ny * 0.9, 21., r.h),
+                12,
+                WHITE,
+            );
+            self.hits.push((r, act));
         } else {
             dot(c, g, 31., 81.5, 46., color);
             c.bold(&status, b(91., 77., 218., 29.), 17, WHITE);
@@ -988,22 +1349,60 @@ impl Painter<'_, '_> {
         }
         if q.page == Main {
             let a = b(16., 423., 128., 43.);
+            let (pnx, pny, _) = self.pull(go(Power));
             if level <= 100 {
-                crate::ui::battery_cell(c, 39., 444., level, ac);
-                c.bold(&format!("{level}%"), b(62., 423., 58., 43.), 15, WHITE);
+                crate::ui::battery_cell(c, 39. + pnx * 2.5, 444. + pny * 1.8, level, ac);
+                c.bold(
+                    &format!("{level}%"),
+                    b(62. + pnx * 1.3, 423. + pny * 0.9, 58., 43.),
+                    15,
+                    WHITE,
+                );
             } else {
-                c.sym(BATTERY, b(19., 423., 38., 43.), 20, WHITE);
-                c.bold("Power", b(62., 423., 73., 43.), 15, WHITE);
+                c.sym(
+                    BATTERY,
+                    b(19. + pnx * 2.5, 423. + pny * 1.8, 38., 43.),
+                    20,
+                    WHITE,
+                );
+                c.bold(
+                    "Power",
+                    b(62. + pnx * 1.3, 423. + pny * 0.9, 73., 43.),
+                    15,
+                    WHITE,
+                );
             }
             self.hits.push((a, go(Power)));
             let tools = b(151., 423., 112., 43.);
-            c.sym("\u{e80f}", b(151., 423., 30., 43.), 17, DIM);
-            c.bold("Tools", b(188., 423., 71., 43.), 14, WHITE);
-            self.hits
-                .push((tools, Action::Desktop(crate::desktop::Tool::Board)));
+            let tools_act = Action::Desktop(crate::desktop::Tool::Board);
+            let (tnx, tny, thot) = self.pull(tools_act);
+            c.sym(
+                "\u{e80f}",
+                b(151. + tnx * 2.5, 423. + tny * 1.8, 30., 43.),
+                17,
+                if thot { WHITE } else { DIM },
+            );
+            c.bold(
+                "Tools",
+                b(188. + tnx * 1.3, 423. + tny * 0.9, 71., 43.),
+                14,
+                WHITE,
+            );
+            self.hits.push((tools, tools_act));
             let r = b(267., 423., 139., 43.);
-            c.sym(GEAR, b(268., 423., 32., 43.), 19, WHITE);
-            c.bold("All settings", b(308., 423., 95., 43.), 15, WHITE);
+            let (snx, sny, _) = self.pull(Open("ms-settings:"));
+            c.sym(
+                GEAR,
+                b(268. + snx * 2.5, 423. + sny * 1.8, 32., 43.),
+                19,
+                WHITE,
+            );
+            c.bold(
+                "All settings",
+                b(308. + snx * 1.3, 423. + sny * 0.9, 95., 43.),
+                15,
+                WHITE,
+            );
             self.hits.push((r, Open("ms-settings:")));
         } else {
             c.line(211., 435., 211., 455., RULE, 0.85);
@@ -1033,10 +1432,17 @@ impl Painter<'_, '_> {
         }
     }
 }
-pub fn draw(c: &Canvas, s: &State, hits: &mut Hits, meters: &mut Vec<Meter>) {
+pub fn draw(
+    c: &Canvas,
+    s: &State,
+    hover: Option<(Action, f32, f32)>,
+    hits: &mut Hits,
+    meters: &mut Vec<Meter>,
+) {
     let mut p = Painter {
         c,
         q: &s.quick,
+        hover,
         hits,
         meters,
     };

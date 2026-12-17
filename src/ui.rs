@@ -86,6 +86,7 @@ pub fn running_at(c: &Canvas, s: &State, layout: Layout, slot_for: impl Fn(usize
         let pinned = group.catalog().is_some_and(|n| s.dock.contains(&n));
         pinned == (slot_for(i + 1) <= s.dock.len())
     });
+    let active = s.active_group();
     for (i, group) in s.groups.iter().enumerate() {
         let index = slot_for(i + 1);
         let slot = layout.icon(index);
@@ -99,7 +100,19 @@ pub fn running_at(c: &Canvas, s: &State, layout: Layout, slot_for: impl Fn(usize
             c.line(x, y + 8., x, y + 27., 0x48ffffff, 0.7);
         }
         if !group.wins.is_empty() {
-            c.fill(b(x + 11., y + 32., 10., 2.), 1., 0xcde1e7f2);
+            if active == Some(i) {
+                c.reflection(
+                    b(x + 2., y + 26., 28., 9.),
+                    4.5,
+                    (x + 16., y + 32.5),
+                    (14., 4.5),
+                    0x4cc8e8ff,
+                );
+                c.fill(b(x + 8., y + 30.6, 16., 3.8), 1.9, 0x32d6ecff);
+                c.fill(b(x + 9., y + 31.2, 14., 2.6), 1.3, WHITE);
+            } else {
+                c.fill(b(x + 14.5, y + 31.5, 3., 3.), 1.5, 0x99d8e4f5);
+            }
         }
     }
 }
@@ -206,51 +219,79 @@ pub fn media(c: &Canvas, s: &State) {
         );
     }
 }
+pub fn load_color(cpu: u32) -> u32 {
+    if cpu >= 85 {
+        0xffff7a82
+    } else if cpu >= 55 {
+        0xffffbe6b
+    } else {
+        0xff7cc6ff
+    }
+}
 pub fn graph(c: &Canvas, s: &State, a: Box2, col: u32, stroke: f32) {
     let large = a.w > 100.;
-    if large {
+    let plot = if large {
+        let p = b(a.x, a.y + 4., (a.w - 28.).max(1.), (a.h - 8.).max(1.));
         for y in [0., 0.5, 1.] {
-            let y = a.y + y * a.h;
-            c.line(a.x, y, a.x + a.w, y, 0x16ffffff, 0.75);
+            let line_y = p.y + y * p.h;
+            c.line(p.x, line_y, p.x + p.w, line_y, 0x18ffffff, 0.75);
         }
-    }
+        c.right("100%", b(p.x + p.w + 2., p.y - 6., 26., 12.), 10, FAINT);
+        c.right(
+            "50%",
+            b(p.x + p.w + 2., p.y + p.h * 0.5 - 6., 26., 12.),
+            10,
+            FAINT,
+        );
+        p
+    } else {
+        a
+    };
+    let ceiling = if large {
+        100.
+    } else {
+        (s.stats.peak_cpu() as f32 * 1.12).clamp(45., 100.)
+    };
     let first = 26 - s.stats.samples;
     let points: [(f32, f32); 26] = std::array::from_fn(|i: usize| {
         (
             if first >= 25 {
-                a.x + a.w
+                plot.x + plot.w
             } else {
-                a.x + a.w * i.saturating_sub(first) as f32 / (25 - first) as f32
+                plot.x + plot.w * i.saturating_sub(first) as f32 / (25 - first) as f32
             },
-            a.y + a.h * (1. - s.stats.history[i] as f32 / 100.),
+            plot.y + plot.h * (1. - (s.stats.history[i] as f32 / ceiling).clamp(0., 1.)),
         )
     });
-    c.sparkline(&points[first..], a.y + a.h, col, stroke, large);
+    c.curve_sparkline(&points[first..], plot.y + plot.h, col, stroke, large);
 }
 pub fn cpu(c: &Canvas, s: &State) {
-    c.sym("\u{e950}", b(9., 0., 21., 35.), 16, BLUE);
+    let col = load_color(s.stats.cpu);
+    c.sym("\u{e950}", b(9., 0., 21., 35.), 16, col);
     c.mid(
         &format!("{}%", s.stats.cpu),
         b(30., 0., 39., 35.),
         14,
         WHITE,
     );
-    graph(c, s, b(71., 8., 27., 15.), 0xffece6d7, 1.7);
+    graph(c, s, b(70., 8., 28., 17.), col, 1.7);
 }
 pub fn desk(c: &Canvas) {
     c.sym("\u{e7c4}", b(3., 0., 33., 35.), 17, WHITE);
     c.line(36., 10., 36., 25., 0x32ffffff, 0.8);
-    c.fill(b(40., 4., 36., 27.), 13.5, 0xff293950);
+    let pane = b(40., 4., 36., 27.);
+    c.gradient(pane, 13.5, &[(0., 0xff354b6a), (1., 0xff243449)]);
+    c.border(inset(pane, 0.4), 13.1, 0x26d4ecff, 0.8);
     c.sym("\u{e770}", b(39., 1., 38., 32.), 16, WHITE);
 }
-pub fn panel(c: &Canvas, s: &State, hit: &mut Hits) {
+pub fn panel(c: &Canvas, s: &State, hover: Option<(Action, f32, f32)>, hit: &mut Hits) {
     hit.clear();
     match s.mode {
         Mode::Bar => {}
         Mode::Home | Mode::All => unreachable!("launcher has retained artwork"),
         Mode::Search => search(c, s, hit),
-        Mode::Day => day(c, s, hit),
-        Mode::Workspace => crate::workspace::draw(c, s, hit),
+        Mode::Day => day(c, s, hover, hit),
+        Mode::Workspace => crate::workspace::draw(c, s, hover, hit),
     }
     if !s.note.is_empty() {
         c.fill(b(24., c.h - 65., c.w - 48., 45.), 13., 0xff4d3520);
@@ -518,10 +559,16 @@ fn search(c: &Canvas, s: &State, hit: &mut Hits) {
     }
 }
 
+fn pull(hover: Option<(Action, f32, f32)>, act: Action) -> (f32, f32, bool) {
+    hover
+        .and_then(|(a, nx, ny)| (a == act).then_some((nx, ny, true)))
+        .unwrap_or((0., 0., false))
+}
 #[allow(clippy::too_many_arguments)]
 fn tile(
     c: &Canvas,
     s: &State,
+    hover: Option<(Action, f32, f32)>,
     hit: &mut Hits,
     a: Box2,
     glyph: &str,
@@ -531,10 +578,26 @@ fn tile(
 ) {
     tile_surface(c, a, 16.);
     button(c, s, hit, a, act, 16.);
+    let (nx, ny, hot) = pull(hover, act);
     let y = a.y + (a.h - 65.) * 0.5;
-    c.sym(glyph, b(a.x + 10., y + 6., 22., 24.), 15, 0xffb7dfff);
-    c.bold(label, b(a.x + 36., y + 5., a.w - 44., 25.), 13, DIM);
-    c.bold(value, b(a.x + 14., y + 29., a.w - 26., 30.), 15, WHITE);
+    c.sym(
+        glyph,
+        b(a.x + 10. + nx * 3., y + 6. + ny * 2.2, 22., 24.),
+        15,
+        if hot { 0xffd6f0ff } else { 0xffb7dfff },
+    );
+    c.bold(
+        label,
+        b(a.x + 36. + nx * 1.5, y + 5. + ny, a.w - 44., 25.),
+        13,
+        if hot { 0xffdce8fa } else { DIM },
+    );
+    c.bold(
+        value,
+        b(a.x + 14. + nx * 1.5, y + 29. + ny, a.w - 26., 30.),
+        15,
+        WHITE,
+    );
 }
 pub(crate) fn greeting(s: &State) -> String {
     let hour = s.now.wHour;
@@ -631,7 +694,7 @@ pub fn player_backdrop(c: &Canvas, s: &State, r: Box2) {
     );
     c.border(inset(r, 0.45), 16.55, 0x23e5f3ff, 0.9);
 }
-fn player(c: &Canvas, s: &State, card: Box2, hit: &mut Hits) {
+fn player(c: &Canvas, s: &State, card: Box2, hover: Option<(Action, f32, f32)>, hit: &mut Hits) {
     let compact = s.toast.is_some();
     let song = &s.song;
     let title = player_title(compact);
@@ -658,9 +721,16 @@ fn player(c: &Canvas, s: &State, card: Box2, hit: &mut Hits) {
     .iter()
     .enumerate()
     {
+        let act = Media(i as i8 - 1);
         let a = b(241. + i as f32 * 51., controls_y, 44., 44.);
-        c.sym(glyph, a, if i == 1 { 21 } else { 18 }, WHITE);
-        button(c, s, hit, a, Media(i as i8 - 1), 16.);
+        let (nx, ny, _) = pull(hover, act);
+        c.sym(
+            glyph,
+            b(a.x + nx * 2.6, a.y + ny * 2., a.w, a.h),
+            if i == 1 { 21 } else { 18 },
+            WHITE,
+        );
+        button(c, s, hit, a, act, 16.);
     }
     let x = title.x;
     let width = card.w - 34.;
@@ -701,7 +771,7 @@ fn player(c: &Canvas, s: &State, card: Box2, hit: &mut Hits) {
     }
 }
 
-fn day(c: &Canvas, s: &State, hit: &mut Hits) {
+fn day(c: &Canvas, s: &State, hover: Option<(Action, f32, f32)>, hit: &mut Hits) {
     let t = s.now;
     c.bold(&greeting(s), b(21., 12., 270., 30.), 19, WHITE);
     c.text(&s.date(), b(21., 40., 249., 20.), 14, DIM);
@@ -717,7 +787,7 @@ fn day(c: &Canvas, s: &State, hit: &mut Hits) {
         tile_surface(c, card, 17.);
         day_progress(c, s, card);
     } else {
-        player(c, s, card, hit);
+        player(c, s, card, hover, hit);
     }
     let row = |x: f32, index: f32| {
         if compact {
@@ -731,6 +801,7 @@ fn day(c: &Canvas, s: &State, hit: &mut Hits) {
     tile(
         c,
         s,
+        hover,
         hit,
         row(17., 0.),
         "\u{e916}",
@@ -745,6 +816,7 @@ fn day(c: &Canvas, s: &State, hit: &mut Hits) {
     tile(
         c,
         s,
+        hover,
         hit,
         row(212., 0.),
         "\u{ea8f}",
@@ -763,6 +835,7 @@ fn day(c: &Canvas, s: &State, hit: &mut Hits) {
     tile(
         c,
         s,
+        hover,
         hit,
         row(17., 1.),
         "\u{e8b7}",
@@ -777,6 +850,7 @@ fn day(c: &Canvas, s: &State, hit: &mut Hits) {
     tile(
         c,
         s,
+        hover,
         hit,
         row(212., 1.),
         "\u{e737}",
@@ -787,6 +861,7 @@ fn day(c: &Canvas, s: &State, hit: &mut Hits) {
     tile(
         c,
         s,
+        hover,
         hit,
         row(17., 2.),
         "\u{e73e}",
@@ -797,6 +872,7 @@ fn day(c: &Canvas, s: &State, hit: &mut Hits) {
     tile(
         c,
         s,
+        hover,
         hit,
         row(212., 2.),
         "\u{e713}",
@@ -856,75 +932,138 @@ fn day(c: &Canvas, s: &State, hit: &mut Hits) {
     let start = s.task_page() * 3;
     for (i, task) in s.tasks.iter().skip(start).take(3).enumerate() {
         let a = b(30., 525. + i as f32 * 34., 356., 30.);
+        let act = Done(start + i);
+        let (nx, ny, hot) = pull(hover, act);
         c.fill(a, 9., 0x10ffffff);
-        button(c, s, hit, a, Done(start + i), 9.);
-        c.border(b(a.x + 12., a.y + 9., 12., 12.), 6., DIM, 1.);
-        c.bold(task, b(a.x + 35., a.y, 308., 30.), 14, WHITE);
+        button(c, s, hit, a, act, 9.);
+        c.border(
+            b(a.x + 12. + nx * 2.5, a.y + 9. + ny * 1.8, 12., 12.),
+            6.,
+            if hot { WHITE } else { DIM },
+            1.,
+        );
+        c.bold(
+            task,
+            b(a.x + 35. + nx * 1.5, a.y + ny, 308., 30.),
+            14,
+            WHITE,
+        );
     }
     hit.push((field_rect(), Entry));
 }
 pub fn stat_cards() -> [Box2; 2] {
-    [b(16., 62., 364., 94.), b(16., 164., 364., 74.)]
+    [b(16., 62., 364., 104.), b(16., 174., 364., 74.)]
 }
-pub fn system(c: &Canvas, s: &State, hit: &mut Hits) {
+pub fn system(c: &Canvas, s: &State, hover: Option<(Action, f32, f32)>, hit: &mut Hits) {
     hit.clear();
     c.bold("System activity", b(22., 12., 255., 40.), 21, WHITE);
-    let x = b(340., 16., 34., 34.);
-    hit.push((x, Dismiss));
-    c.sym("\u{e711}", x, 14, DIM);
+    let close = b(340., 16., 34., 34.);
+    hit.push((close, Dismiss));
+    let (cnx, cny, chot) = pull(hover, Dismiss);
+    c.sym(
+        "\u{e711}",
+        b(close.x + cnx * 2.4, close.y + cny * 1.8, close.w, close.h),
+        14,
+        if chot { WHITE } else { DIM },
+    );
     let stat = &s.stats;
-    tile_surface(c, stat_cards()[0], 15.);
-    c.bold("CPU", b(31., 70., 93., 21.), 14, DIM);
-    tile_surface(c, stat_cards()[1], 15.);
-    c.bold("Memory", b(31., 171., 106., 28.), 14, DIM);
-    c.mid(
-        &format!(
-            "{:.1} / {:.1} GiB    ·    {}%",
-            stat.used, stat.total, stat.mem
-        ),
-        b(150., 171., 215., 28.),
+    let cards = stat_cards();
+    tile_surface(c, cards[0], 15.);
+    c.bold("CPU", b(31., 69., 90., 20.), 13, DIM);
+    c.text(
+        &format!("Peak {}%", stat.peak_cpu()),
+        b(31., 136., 96., 20.),
+        12,
+        DIM,
+    );
+    tile_surface(c, cards[1], 15.);
+    c.bold("Memory", b(31., 181., 106., 28.), 14, DIM);
+    c.right(
+        &format!("{:.1} / {:.1} GiB  ·  {}%", stat.used, stat.total, stat.mem),
+        b(144., 181., 221., 28.),
         14,
         WHITE,
     );
-    c.fill(b(31., 211., 332., 6.), 3., HOVER);
+    c.fill(b(31., 220., 334., 7.), 3.5, 0x24dce8ff);
     let mem_pct = stat.mem.min(100);
     if mem_pct > 0 {
-        c.fill(b(31., 211., (3.32 * mem_pct as f32).max(6.), 6.), 3., GOLD);
+        c.gradient(
+            b(31., 220., (3.34 * mem_pct as f32).max(7.), 7.),
+            3.5,
+            &[(0., 0xff86ceff), (1., 0xff5ea8ff)],
+        );
     }
-    c.bold(
-        &format!("Glint    ·    {:.1} MiB working set", stat.own),
-        b(23., 244., 350., 28.),
-        14,
-        WHITE,
-    );
+    let glint = b(16., 256., 364., 46.);
+    tile_surface(c, glint, 15.);
+    c.bold("Glint", b(28., 256., 38., 46.), 13, WHITE);
     c.text(
-        if crate::winkey::ENABLED.load(std::sync::atomic::Ordering::Relaxed) {
-            "Windows key   ·   Open Glint"
-        } else if s.shortcut {
-            "Ctrl + Alt + Space   •   Open launcher"
-        } else {
-            "Select the Windows icon to open the launcher"
-        },
-        b(23., 273., 357., 22.),
-        13,
+        &format!("· {:.1} MiB working set", stat.own),
+        b(66., 256., 172., 46.),
+        12,
         DIM,
     );
-    let lift = b(16., 306., 364., 41.);
-    tile_surface(c, lift, 12.);
+    if s.key_available {
+        let win_on = crate::winkey::ENABLED.load(std::sync::atomic::Ordering::Relaxed);
+        let badge = b(240., 265., 130., 28.);
+        hit.push((badge, WinKey));
+        c.fill(badge, 10., if win_on { 0x1888c8ff } else { 0x0effffff });
+        let (wnx, wny, whot) = pull(hover, WinKey);
+        let keycap = b(245. + wnx * 2.4, 269. + wny * 1.8, 38., 20.);
+        c.fill(keycap, 6., if win_on { 0x307cc6ff } else { 0x16ffffff });
+        c.border(
+            inset(keycap, 0.5),
+            5.5,
+            if win_on {
+                if whot {
+                    0xb0c8ecff
+                } else {
+                    0x80a6dcff
+                }
+            } else {
+                0x30ffffff
+            },
+            1.,
+        );
+        c.mid("Win", keycap, 11, if win_on { 0xffe6f5ff } else { DIM });
+        c.text(
+            "+ Open Glint",
+            b(287. + wnx * 1.3, 265. + wny * 0.9, 81., 28.),
+            11,
+            if win_on { WHITE } else { DIM },
+        );
+    } else {
+        c.right(
+            if s.shortcut {
+                "Ctrl + Alt + Space"
+            } else {
+                "Click Start icon"
+            },
+            b(238., 256., 130., 46.),
+            11,
+            DIM,
+        );
+    }
+    let lift = b(16., 312., 364., 44.);
+    tile_surface(c, lift, 12.5);
     hit.push((lift, Lift));
+    let (lnx, lny, lhot) = pull(hover, Lift);
+    let lift_label = if s.lifted {
+        "Return dock to bottom"
+    } else {
+        "Lift dock above other controls"
+    };
+    let text_w = c.label_width(lift_label, 14).min(300.);
+    let total_w = 24. + text_w;
+    let start_x = lift.x + (lift.w - total_w) * 0.5;
     c.sym(
         if s.lifted { "\u{e70d}" } else { "\u{e70e}" },
-        b(25., 306., 32., 41.),
-        14,
-        DIM,
+        b(start_x + lnx * 3., lift.y + lny * 2.2, 20., lift.h),
+        13,
+        if lhot { 0xffd6f0ff } else { DIM },
     );
     c.bold(
-        if s.lifted {
-            "Return dock to bottom"
-        } else {
-            "Lift dock above other controls"
-        },
-        b(62., 306., 300., 41.),
+        lift_label,
+        b(start_x + 24. + lnx * 1.5, lift.y + lny, text_w + 8., lift.h),
         14,
         WHITE,
     );
@@ -936,18 +1075,30 @@ pub fn system(c: &Canvas, s: &State, hit: &mut Hits) {
                 "Enable motion"
             },
             Motion,
-            135.,
+            134.,
         ),
-        ("Task Manager", Open("taskmgr.exe"), 124.),
+        ("Task Manager", Open("taskmgr.exe"), 128.),
         ("Quit", Exit, 86.),
     ];
     let mut x = 16.;
     for (txt, act, w) in row {
-        let a = b(x, 356., w, 44.);
-        tile_surface(c, a, 13.);
+        let a = b(x, 366., w, 46.);
+        let (rnx, rny, rhot) = pull(hover, act);
+        if act == Exit {
+            c.fill(a, 14., 0x24e05868);
+            c.border(inset(a, 0.5), 13.5, 0x38ff8c96, 1.);
+            c.mid(
+                txt,
+                b(a.x + rnx * 1.5, a.y + rny, a.w, a.h),
+                13,
+                if rhot { 0xffffd4da } else { 0xffffb4bc },
+            );
+        } else {
+            tile_surface(c, a, 12.5);
+            c.mid(txt, b(a.x + rnx * 1.5, a.y + rny, a.w, a.h), 13, WHITE);
+        }
         hit.push((a, act));
-        c.mid(txt, a, 13, WHITE);
-        x += w + 9.;
+        x += w + 8.;
     }
 }
 // Match the DWM thumbnail positions to the painted hit areas, including a

@@ -49,8 +49,8 @@ impl Detail {
             Bluetooth => (b(70., 6.5, 22., 22.), b(228., 82.5, 44., 44.)),
             Speaker => (b(99., 5.5, 24., 24.), b(33., 163., 32., 32.)),
             Clock => (b(60., 5., 51., 24.), b(9., 11., 91.8, 43.2)),
-            Usage => (b(30., 5., 39., 25.), b(13., 87., 89., 56.)),
-            Trace => (b(70., 7., 29., 17.), b(140., 77., 224., 57.)),
+            Usage => (b(30., 5., 39., 25.), b(30., 88., 96., 46.)),
+            Trace => (b(70., 7., 29., 17.), b(130., 72., 238., 84.)),
         }
     }
     fn paint(self, c: &Canvas, s: &State) {
@@ -64,8 +64,8 @@ impl Detail {
                 WHITE,
             ),
             Self::Clock => c.mid(&s.clock(), rect, 27, WHITE),
-            Self::Usage => c.mid(&format!("{}%", s.stats.cpu), rect, 32, WHITE),
-            Self::Trace => ui::graph(c, s, inset(rect, 3.), BLUE, 2.),
+            Self::Usage => c.bold(&format!("{}%", s.stats.cpu), rect, 34, WHITE),
+            Self::Trace => ui::graph(c, s, inset(rect, 2.), ui::load_color(s.stats.cpu), 2.2),
             Self::Wifi | Self::Bluetooth | Self::Speaker => panel::detail(c, &s.quick, self, rect),
         }
     }
@@ -259,8 +259,8 @@ mod tests {
             (Bluetooth, 130., 35., 422., 478.),
             (Speaker, 130., 35., 422., 478.),
             (Clock, 204., 35., 388., 536.),
-            (Usage, 110., 35., 396., 423.),
-            (Trace, 110., 35., 396., 423.),
+            (Usage, 110., 35., 396., 432.),
+            (Trace, 110., 35., 396., 432.),
         ] {
             let (a, b) = k.frames();
             let dx = 123.;

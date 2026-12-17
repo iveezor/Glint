@@ -4,10 +4,19 @@
 use std::{
     ptr::{addr_of, null_mut},
     slice,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
 };
 use windows::{
     core::*,
-    Devices::{Bluetooth::*, Enumeration::DeviceInformation, Radios::*},
+    Devices::{
+        Bluetooth::*,
+        Enumeration::{DeviceInformation, DeviceWatcher, DeviceWatcherStatus},
+        Radios::*,
+    },
+    Foundation::TypedEventHandler,
     Networking::Connectivity::{NetworkConnectivityLevel, NetworkInformation},
     Win32::{
         Foundation::{ERROR_ACCESS_DENIED, HANDLE, WIN32_ERROR},
@@ -115,10 +124,8 @@ fn read_profiles(out: &mut Wireless) -> Result<()> {
     }
     Ok(())
 }
-fn connected_devices() -> Option<Vec<String>> {
-    let mut names = vec![];
-    let mut success = false;
-    for query in [
+fn bluetooth_connected_filters() -> [Result<HSTRING>; 2] {
+    [
         BluetoothDevice::GetDeviceSelectorFromConnectionStatus(
             BluetoothConnectionStatus::Connected,
         ),
@@ -126,9 +133,11 @@ fn connected_devices() -> Option<Vec<String>> {
             BluetoothConnectionStatus::Connected,
         ),
     ]
-    .into_iter()
-    .flatten()
-    {
+}
+pub(crate) fn connected_devices() -> Option<Vec<String>> {
+    let mut names = vec![];
+    let mut success = false;
+    for query in bluetooth_connected_filters().into_iter().flatten() {
         let Ok(items) = DeviceInformation::FindAllAsyncAqsFilter(&query).and_then(|op| op.join())
         else {
             continue;
@@ -146,6 +155,95 @@ fn connected_devices() -> Option<Vec<String>> {
     names.sort();
     names.dedup();
     success.then_some(names)
+}
+struct DeviceWatch {
+    watcher: DeviceWatcher,
+    added: Option<i64>,
+    removed: Option<i64>,
+    completed: Option<i64>,
+}
+impl Drop for DeviceWatch {
+    fn drop(&mut self) {
+        if let Some(tok) = self.added.take() {
+            let _ = self.watcher.RemoveAdded(tok);
+        }
+        if let Some(tok) = self.removed.take() {
+            let _ = self.watcher.RemoveRemoved(tok);
+        }
+        if let Some(tok) = self.completed.take() {
+            let _ = self.watcher.RemoveEnumerationCompleted(tok);
+        }
+        if matches!(
+            self.watcher.Status(),
+            Ok(DeviceWatcherStatus::Started | DeviceWatcherStatus::EnumerationCompleted)
+        ) {
+            let _ = self.watcher.Stop();
+        }
+    }
+}
+/// Passive PnP watchers for connected Classic and BLE Bluetooth devices.
+/// Fires only on real connect/disconnect transitions without RF discovery.
+pub struct BluetoothWatch {
+    _watches: Vec<DeviceWatch>,
+}
+impl BluetoothWatch {
+    pub fn start(on_change: impl Fn() + Send + Sync + 'static) -> Option<Self> {
+        let notify = Arc::new(on_change);
+        let mut watches = Vec::with_capacity(2);
+        for query in bluetooth_connected_filters().into_iter().flatten() {
+            let Ok(watcher) = DeviceInformation::CreateWatcherAqsFilter(&query) else {
+                continue;
+            };
+            let ready = Arc::new(AtomicBool::new(false));
+            let added = {
+                let notify = Arc::clone(&notify);
+                let ready = Arc::clone(&ready);
+                watcher
+                    .Added(&TypedEventHandler::new(move |_, _| {
+                        if ready.load(Ordering::Acquire) {
+                            notify();
+                        }
+                        Ok(())
+                    }))
+                    .ok()
+            };
+            let removed = {
+                let notify = Arc::clone(&notify);
+                let ready = Arc::clone(&ready);
+                watcher
+                    .Removed(&TypedEventHandler::new(move |_, _| {
+                        if ready.load(Ordering::Acquire) {
+                            notify();
+                        }
+                        Ok(())
+                    }))
+                    .ok()
+            };
+            let completed = {
+                let ready = Arc::clone(&ready);
+                watcher
+                    .EnumerationCompleted(&TypedEventHandler::new(move |_, _| {
+                        ready.store(true, Ordering::Release);
+                        Ok(())
+                    }))
+                    .ok()
+            };
+            let handle = DeviceWatch {
+                watcher,
+                added,
+                removed,
+                completed,
+            };
+            if handle.added.is_some()
+                && handle.removed.is_some()
+                && handle.completed.is_some()
+                && handle.watcher.Start().is_ok()
+            {
+                watches.push(handle);
+            }
+        }
+        (!watches.is_empty()).then_some(Self { _watches: watches })
+    }
 }
 pub fn read(detail: bool) -> Wireless {
     let list = radios().unwrap_or_default();

@@ -14,7 +14,13 @@ fn page_span(count: usize, page: i32) -> std::ops::Range<usize> {
     let start = page.clamp(0, pages(count) - 1) as usize * PAGE;
     start..count.min(start + PAGE)
 }
-pub fn draw(c: &Canvas, s: &State, hits: &mut ui::Hits) {
+fn pull(hover: Option<(Action, f32, f32)>, action: Action) -> Option<(f32, f32)> {
+    hover.and_then(|(a, nx, ny)| (a == action).then_some((nx, ny)))
+}
+fn shift(r: Box2, dx: f32, dy: f32) -> Box2 {
+    b(r.x + dx, r.y + dy, r.w, r.h)
+}
+pub fn draw(c: &Canvas, s: &State, hover: Option<(Action, f32, f32)>, hits: &mut ui::Hits) {
     let n = s.wins.len();
     let count = pages(n);
     let page = s.page.clamp(0, count - 1);
@@ -31,12 +37,18 @@ pub fn draw(c: &Canvas, s: &State, hits: &mut ui::Hits) {
         (364., "\u{e711}", Action::Show(Mode::Bar)),
     ] {
         let r = b(x, 16., 36., 36.);
+        let p = pull(hover, a);
+        let draw_r = p.map_or(r, |(nx, ny)| shift(r, nx * 2.2, ny * 1.8));
         c.sym(
             g,
-            r,
+            draw_r,
             16,
             if a == Action::Workspace {
-                0xffa9d8ff
+                if p.is_some() {
+                    0xffd0ecff
+                } else {
+                    0xffa9d8ff
+                }
             } else {
                 WHITE
             },
@@ -58,8 +70,12 @@ pub fn draw(c: &Canvas, s: &State, hits: &mut ui::Hits) {
         let win = &s.wins[j];
         let y = 81. + 66. * row as f32;
         let r = b(15., y, 386., 60.);
+        let action = Action::Run(Target::Window(j));
+        let p = pull(hover, action);
+        let (ix, iy) = p.map_or((0., 0.), |(nx, ny)| (nx * 2.8, ny * 2.0));
+        let (tx, ty) = p.map_or((0., 0.), |(nx, ny)| (nx * 1.3, ny * 0.9));
         tile_surface(c, r, 17.);
-        let area = b(31., y + 14., 32., 32.);
+        let area = shift(b(31., y + 14., 32., 32.), ix, iy);
         let group = s.groups.iter().find(|g| g.wins.contains(&j));
         let mut name = win.exe.as_str();
         if let Some(g) = group {
@@ -67,11 +83,16 @@ pub fn draw(c: &Canvas, s: &State, hits: &mut ui::Hits) {
             ui::icon(c, item, area);
             name = &item.name;
         } else {
-            c.sym("\u{e737}", area, 22, 0xff9edaff);
+            c.sym(
+                "\u{e737}",
+                area,
+                22,
+                if p.is_some() { 0xffc6e8ff } else { 0xff9edaff },
+            );
         }
         c.bold(
             if win.name.is_empty() { name } else { &win.name },
-            b(78., y + 6., 282., 25.),
+            shift(b(78., y + 6., 282., 25.), tx, ty),
             14,
             WHITE,
         );
@@ -81,18 +102,44 @@ pub fn draw(c: &Canvas, s: &State, hits: &mut ui::Hits) {
             } else {
                 name
             },
-            b(78., y + 30., 277., 23.),
+            shift(b(78., y + 30., 277., 23.), tx, ty),
             12,
-            DIM,
+            if p.is_some() { 0xffc2d2e8 } else { DIM },
         );
-        c.sym("\u{e76c}", b(365., y, 23., 60.), 11, FAINT);
-        hits.push((r, Action::Run(Target::Window(j))));
+        c.sym(
+            "\u{e76c}",
+            shift(
+                b(365., y, 23., 60.),
+                p.map_or(0., |(nx, _)| nx * 1.8 + 1.5),
+                ty,
+            ),
+            11,
+            if p.is_some() { 0xffc8e4ff } else { FAINT },
+        );
+        hits.push((r, action));
     }
     c.line(26., 480., 390., 480., 0x21ffffff, 1.);
     let task = b(15., 493., 137., 36.);
-    c.fill(task, 18., 0x1e91caff);
-    c.sym("\u{e7c4}", b(26., 493., 26., 36.), 15, 0xffaddeff);
-    c.mid("Full view", b(52., 493., 85., 36.), 14, 0xffc1e4ff);
+    let fp = pull(hover, Action::Expose);
+    let (fix, fiy) = fp.map_or((0., 0.), |(nx, ny)| (nx * 2.8, ny * 2.0));
+    let (ftx, fty) = fp.map_or((0., 0.), |(nx, ny)| (nx * 1.3, ny * 0.9));
+    c.fill(
+        task,
+        18.,
+        if fp.is_some() { 0x2896d0ff } else { 0x1e91caff },
+    );
+    c.sym(
+        "\u{e7c4}",
+        shift(b(26., 493., 26., 36.), fix, fiy),
+        15,
+        if fp.is_some() { 0xffd2eeff } else { 0xffaddeff },
+    );
+    c.mid(
+        "Full view",
+        shift(b(52., 493., 85., 36.), ftx, fty),
+        14,
+        if fp.is_some() { 0xffe0f2ff } else { 0xffc1e4ff },
+    );
     hits.push((task, Action::Expose));
     if !s.note.is_empty() {
         c.right(&s.note, b(155., 491., 241., 38.), 12, DIM);
@@ -105,8 +152,10 @@ pub fn draw(c: &Canvas, s: &State, hits: &mut ui::Hits) {
         );
         for (x, g, d) in [(316., "\u{e76b}", -1), (362., "\u{e76c}", 1)] {
             let r = b(x, 493., 36., 36.);
-            c.sym(g, r, 13, WHITE);
-            hits.push((r, Action::Page(d)));
+            let action = Action::Page(d);
+            let draw_r = pull(hover, action).map_or(r, |(nx, ny)| shift(r, nx * 2.2, ny * 1.8));
+            c.sym(g, draw_r, 13, WHITE);
+            hits.push((r, action));
         }
     }
 }

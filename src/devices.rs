@@ -7,7 +7,11 @@ use crate::{
 };
 use std::{
     cell::Cell,
-    sync::mpsc::{self, Receiver, Sender},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver, Sender},
+        Arc,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -35,6 +39,50 @@ enum RadioJob {
     Set(Kind, bool, Permission),
     Networks,
     Join(Network),
+}
+enum RadioMsg {
+    Job(Seq, RadioJob),
+    Watch,
+    Shutdown,
+}
+struct WatchGuard {
+    watch: Option<radios::BluetoothWatch>,
+    was_on: bool,
+    failed: bool,
+    watching: Arc<AtomicBool>,
+    pending: Arc<AtomicBool>,
+    tx: Sender<RadioMsg>,
+}
+impl WatchGuard {
+    fn sync(&mut self, state: &mut Wireless, detail: &mut bool) {
+        if state.bluetooth == radios::Switch::On {
+            if !*detail && !self.was_on {
+                state.devices = radios::connected_devices();
+                *detail = true;
+            }
+            if self.watch.is_none() && !self.failed {
+                let tx = self.tx.clone();
+                let flag = Arc::clone(&self.pending);
+                self.watch = radios::BluetoothWatch::start(move || {
+                    if !flag.swap(true, Ordering::AcqRel) {
+                        let _ = tx.send(RadioMsg::Watch);
+                    }
+                });
+                if self.watch.is_some() {
+                    self.watching.store(true, Ordering::Relaxed);
+                } else {
+                    self.failed = true;
+                    self.watching.store(false, Ordering::Relaxed);
+                }
+            }
+            self.was_on = true;
+        } else {
+            self.watch = None;
+            self.was_on = false;
+            self.failed = false;
+            self.watching.store(false, Ordering::Relaxed);
+        }
+    }
 }
 const LANE_AUDIO: usize = 0;
 const LANE_LIGHT: usize = 1;
@@ -74,8 +122,14 @@ pub struct Service {
     rx: Receiver<Delivery>,
     audio: Queue<AudioJob>,
     light: Option<Queue<(Option<u8>, bool)>>,
-    radio: Queue<RadioJob>,
+    radio: Sender<RadioMsg>,
+    bt_watching: Arc<AtomicBool>,
     latest: [Cell<Seq>; 5],
+}
+impl Drop for Service {
+    fn drop(&mut self) {
+        let _ = self.radio.send(RadioMsg::Shutdown);
+    }
 }
 fn merge(list: &mut Vec<(Channel, String, Edit)>, next: (Channel, String, Edit)) {
     // Coalesce only writes of the same kind to the very same device.
@@ -147,70 +201,123 @@ impl Service {
                 send(LANE_AUDIO, last, Update::Audio(sound, full, mixer, error));
             }
         });
-        let radio = start::<RadioJob>(hwnd, tx.clone(), |jobs, send| {
-            let mut pending: Option<(Seq, RadioJob)> = None;
-            loop {
-                let Some((mut seq, job)) = pending.take().or_else(|| jobs.recv().ok()) else {
-                    break;
+        let (radio, radio_rx) = mpsc::channel::<RadioMsg>();
+        let bt_watching = Arc::new(AtomicBool::new(false));
+        {
+            let radio_tx = radio.clone();
+            let watching = Arc::clone(&bt_watching);
+            let tx = tx.clone();
+            thread::spawn(move || unsafe {
+                if RoInitialize(RO_INIT_MULTITHREADED).is_err() {
+                    return;
+                }
+                let send = |lane: usize, seq: Seq, data: Update| {
+                    if tx.send((lane, seq, data)).is_ok() {
+                        let _ = PostMessageW(Some(HWND(hwnd as _)), READY, WPARAM(0), LPARAM(0));
+                    }
                 };
-                match job {
-                    RadioJob::Read(mut detail) => {
-                        while let Ok((newer, incoming)) = jobs.try_recv() {
-                            match incoming {
-                                RadioJob::Read(more) => {
-                                    seq = newer;
-                                    detail |= more;
-                                }
-                                other => {
-                                    pending = Some((newer, other));
-                                    break;
+                let mut guard = WatchGuard {
+                    watch: None,
+                    was_on: false,
+                    failed: false,
+                    watching,
+                    pending: Arc::new(AtomicBool::new(false)),
+                    tx: radio_tx,
+                };
+                let mut last_radio_seq: Seq = 0;
+                let mut pending: Option<RadioMsg> = None;
+                loop {
+                    let Some(msg) = pending.take().or_else(|| radio_rx.recv().ok()) else {
+                        break;
+                    };
+                    match msg {
+                        RadioMsg::Shutdown => break,
+                        RadioMsg::Watch => {
+                            guard.pending.store(false, Ordering::Release);
+                            let mut seq = last_radio_seq;
+                            while let Ok(incoming) = radio_rx.try_recv() {
+                                match incoming {
+                                    RadioMsg::Watch => {
+                                        guard.pending.store(false, Ordering::Release);
+                                    }
+                                    RadioMsg::Job(newer, RadioJob::Read(_)) => {
+                                        seq = newer;
+                                        last_radio_seq = newer;
+                                    }
+                                    other => {
+                                        pending = Some(other);
+                                        break;
+                                    }
                                 }
                             }
+                            let mut detail = true;
+                            let mut state = radios::read(detail);
+                            guard.sync(&mut state, &mut detail);
+                            send(LANE_RADIO, seq, Update::Radio(state, detail, None));
                         }
-                        send(
-                            LANE_RADIO,
-                            seq,
-                            Update::Radio(radios::read(detail), detail, None),
-                        );
-                    }
-                    RadioJob::Set(kind, on, permission) => {
-                        let err = radios::toggle(kind, on, permission);
-                        send(
-                            LANE_RADIO,
-                            seq,
-                            Update::Radio(
-                                radios::read(kind == Kind::Bluetooth),
-                                kind == Kind::Bluetooth,
-                                err,
-                            ),
-                        );
-                    }
-                    RadioJob::Networks => send(
-                        LANE_NETWORKS,
-                        seq,
-                        Update::Networks(radios::nearby().map_err(|e| {
-                            if e.code() == E_ACCESSDENIED {
-                                "Allow location access or use Windows Wi-Fi."
-                            } else {
-                                "Couldn’t read networks. Try Windows Wi-Fi."
+                        RadioMsg::Job(mut seq, job) => match job {
+                            RadioJob::Read(mut detail) => {
+                                last_radio_seq = seq;
+                                while let Ok(incoming) = radio_rx.try_recv() {
+                                    match incoming {
+                                        RadioMsg::Job(newer, RadioJob::Read(more)) => {
+                                            seq = newer;
+                                            last_radio_seq = newer;
+                                            detail |= more;
+                                        }
+                                        RadioMsg::Watch => {
+                                            guard.pending.store(false, Ordering::Release);
+                                            detail = true;
+                                        }
+                                        other => {
+                                            pending = Some(other);
+                                            break;
+                                        }
+                                    }
+                                }
+                                let mut state = radios::read(detail);
+                                guard.sync(&mut state, &mut detail);
+                                send(LANE_RADIO, seq, Update::Radio(state, detail, None));
                             }
-                        })),
-                    ),
-                    RadioJob::Join(network) => {
-                        let err = radios::connect(&network)
-                            .err()
-                            .map(|_| "Couldn’t connect. Check Windows Wi-Fi.");
-                        send(LANE_JOIN, seq, Update::Joined(err));
+                            RadioJob::Set(kind, on, permission) => {
+                                last_radio_seq = seq;
+                                let err = radios::toggle(kind, on, permission);
+                                let mut detail = kind == Kind::Bluetooth;
+                                let mut state = radios::read(detail);
+                                guard.sync(&mut state, &mut detail);
+                                send(LANE_RADIO, seq, Update::Radio(state, detail, err));
+                            }
+                            RadioJob::Networks => send(
+                                LANE_NETWORKS,
+                                seq,
+                                Update::Networks(radios::nearby().map_err(|e| {
+                                    if e.code() == E_ACCESSDENIED {
+                                        "Allow location access or use Windows Wi-Fi."
+                                    } else {
+                                        "Couldn’t read networks. Try Windows Wi-Fi."
+                                    }
+                                })),
+                            ),
+                            RadioJob::Join(network) => {
+                                let err = radios::connect(&network)
+                                    .err()
+                                    .map(|_| "Couldn’t connect. Check Windows Wi-Fi.");
+                                send(LANE_JOIN, seq, Update::Joined(err));
+                            }
+                        },
                     }
                 }
-            }
-        });
+                drop(guard);
+                RoUninitialize();
+            });
+        }
         Self {
             hwnd,
             tx,
             rx,
             audio,
             radio,
+            bt_watching,
             light: None,
             latest: std::array::from_fn(|_| Cell::new(0)),
         }
@@ -306,24 +413,35 @@ impl Service {
         });
         lane.send((seq, (level, streaming))).is_ok()
     }
+    pub fn watching_bluetooth(&self) -> bool {
+        self.bt_watching.load(Ordering::Relaxed)
+    }
     pub fn wireless(&self, detail: bool) {
-        let _ = self
-            .radio
-            .send((self.latest[LANE_RADIO].get(), RadioJob::Read(detail)));
+        let _ = self.radio.send(RadioMsg::Job(
+            self.latest[LANE_RADIO].get(),
+            RadioJob::Read(detail),
+        ));
     }
     pub fn radio(&mut self, kind: Kind, on: bool) -> bool {
         let seq = self.bump(LANE_RADIO);
         self.radio
-            .send((seq, RadioJob::Set(kind, on, radios::request())))
+            .send(RadioMsg::Job(
+                seq,
+                RadioJob::Set(kind, on, radios::request()),
+            ))
             .is_ok()
     }
     pub fn networks(&self) -> bool {
         let seq = self.bump(LANE_NETWORKS);
-        self.radio.send((seq, RadioJob::Networks)).is_ok()
+        self.radio
+            .send(RadioMsg::Job(seq, RadioJob::Networks))
+            .is_ok()
     }
     pub fn join(&self, net: Network) -> bool {
         let seq = self.bump(LANE_JOIN);
-        self.radio.send((seq, RadioJob::Join(net))).is_ok()
+        self.radio
+            .send(RadioMsg::Job(seq, RadioJob::Join(net)))
+            .is_ok()
     }
     pub fn next(&self) -> Option<Update> {
         while let Ok((lane, seq, update)) = self.rx.try_recv() {

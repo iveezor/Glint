@@ -21,8 +21,9 @@ impl Plate {
             node.SetBrush(&comp.CreateColorBrushWithColor(dock_shape::color(color))?)?;
             Ok((node, shape))
         };
-        let (edge, outer) = create(dock_shape::EDGE, 18.)?;
-        let (body, inner) = create(dock_shape::INK, 17.)?;
+        let (edge, outer) = create(dock_shape::EDGE, PREVIEW_RADIUS)?;
+        let (body, inner) = create(dock_shape::INK, PREVIEW_RADIUS - 1.)?;
+        body.SetBrush(&nightfall::finish(comp, false)?)?;
         body.SetOffset(xyz(1., 1., 0.))?;
         edge.Children()?.InsertAtTop(&body)?;
         let shadow = comp.CreateDropShadow()?;

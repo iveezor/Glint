@@ -14,9 +14,13 @@ use Page::*;
 pub const WIDTH: f32 = 422.;
 pub const HEIGHT: f32 = 478.;
 const W: f32 = WIDTH - 32.;
-const CYAN: u32 = 0xff93dcff;
+// Glacier · quick settings 03. Keep warnings and disabled states distinct.
+const ICE: u32 = 0xffafdbff;
+const AZURE: u32 = 0xff81bbff;
+const VOLUME: u32 = 0xff94cbff;
+const BRIGHTNESS: u32 = 0xffc6e8ff;
+const SHORTCUT: u32 = 0xffa7cdf3;
 const MINT: u32 = 0xff95efce;
-const LILAC: u32 = 0xffc5b5ff;
 const WIFI: &str = "\u{e701}";
 const BT: &str = "\u{e702}";
 const SUN: &str = "\u{e706}";
@@ -98,11 +102,35 @@ fn symbol_disc(c: &Canvas, a: Box2, g: &str, color: u32, lit: bool) {
         g,
         a,
         if a.w >= 40. { 21 } else { 17 },
-        if lit { 0xff102036 } else { color },
+        if lit { 0xff172033 } else { color },
     );
 }
 fn dot(c: &Canvas, g: &str, x: f32, y: f32, size: f32, color: u32) {
     symbol_disc(c, b(x, y, size, size), g, color, false);
+}
+pub fn detail(c: &Canvas, q: &Controls, kind: Detail, area: Box2) {
+    match kind {
+        Detail::Wifi | Detail::Bluetooth => {
+            let (radio, g, col) = if kind == Detail::Wifi {
+                (Kind::Wifi, wifi(q), ICE)
+            } else {
+                (Kind::Bluetooth, BT, AZURE)
+            };
+            let on = q.wireless.state(radio) == Switch::On;
+            symbol_disc(c, area, g, if on { col } else { DIM }, on);
+        }
+        Detail::Speaker if q.level(Channel::Output).is_some() => c.sym(
+            sound_icon(q),
+            area,
+            19,
+            if muted(q, Channel::Output) {
+                0xffffb094
+            } else {
+                WHITE
+            },
+        ),
+        _ => (),
+    }
 }
 fn muted(q: &Controls, channel: Channel) -> bool {
     q.sound.line(channel).is_some_and(|l| l.muted)
@@ -110,8 +138,8 @@ fn muted(q: &Controls, channel: Channel) -> bool {
 fn accent(ch: Channel) -> u32 {
     match ch {
         Channel::Mic => MINT,
-        Channel::Brightness => GOLD,
-        _ => CYAN,
+        Channel::Brightness => BRIGHTNESS,
+        _ => VOLUME,
     }
 }
 fn glyph(q: &Controls, ch: Channel) -> &'static str {
@@ -242,12 +270,14 @@ impl Meter {
         };
         let title_y = (c.h * if large { 0.29 } else { 0.321 }).round();
         let (x, percent_x) = if large {
-            c.sym(
-                glyph(q, ch),
-                b(10., title_y - 16., 46., 32.),
-                21,
-                if mute { color } else { WHITE },
-            );
+            if ch != Channel::Output {
+                c.sym(
+                    glyph(q, ch),
+                    b(10., title_y - 16., 46., 32.),
+                    21,
+                    if mute { color } else { WHITE },
+                );
+            }
             c.sym(ARROW, b(c.w - 34., title_y - 12., 26., 24.), 11, SOFT);
             (62., c.w - 78.)
         } else {
@@ -269,14 +299,20 @@ impl Meter {
         let (start, end, cy) = self.rail();
         let cx = start + (end - start) * n.min(100) as f32 / 100.;
         let color = if mute { 0xffa8b1c0 } else { accent(ch) };
-        let depth = if large { 7. } else { 5. };
+        let depth = if large { 10. } else { 5. };
         let r = depth * 0.5;
         let rail = b(start - r, cy - r, end - start + depth, depth);
-        c.fill(rail, r, 0xff484e59);
+        c.fill(rail, r, 0x30dfe8ff);
         if n > 0 {
             c.fill(b(rail.x, rail.y, cx - start + depth, depth), r, color);
         }
-        let thumb = if large { 9. } else { 7.5 };
+        if large {
+            let thumb = b(cx - 2.25, cy - 8., 4.5, 16.);
+            c.fill(inset(thumb, -0.6), 2.85, 0x4911131c);
+            c.fill(thumb, 2.25, WHITE);
+            return;
+        }
+        let thumb = 7.5;
         let a = b(cx - thumb, cy - thumb, 2. * thumb, 2. * thumb);
         c.fill(inset(a, -1.35), thumb + 1.35, 0xff21252d);
         c.fill(a, thumb, WHITE);
@@ -297,7 +333,7 @@ impl Painter<'_, '_> {
     }
     fn meter(&mut self, ch: Channel, y: f32, h: f32, next: Option<Page>) {
         let area = b(16., y, W, h);
-        tile_surface(self.c, area, if next.is_some() { 20. } else { 16. });
+        tile_surface(self.c, area, if next.is_some() { 16. } else { 16. });
         let m = Meter {
             area,
             channel: ch,
@@ -371,7 +407,7 @@ impl Painter<'_, '_> {
         for (i, &(g, title, action)) in items.iter().enumerate() {
             let r = b(16. + i as f32 * (w + 9.), y, w, 72.);
             tile_surface(self.c, r, 15.);
-            self.c.sym(g, b(r.x, r.y + 8., w, 30.), 22, WHITE);
+            self.c.sym(g, b(r.x, r.y + 8., w, 30.), 20, SHORTCUT);
             self.c
                 .mid(title, b(r.x + 3., r.y + 38., w - 6., 25.), 14, WHITE);
             self.hits.push((r, action));
@@ -383,9 +419,9 @@ impl Painter<'_, '_> {
         let w = &q.wireless;
         let wifi_kind = kind == Kind::Wifi;
         let (name, page, g, col) = if wifi_kind {
-            ("Wi-Fi", Wifi, wifi(q), CYAN)
+            ("Wi-Fi", Wifi, wifi(q), ICE)
         } else {
-            ("Bluetooth", Bluetooth, BT, LILAC)
+            ("Bluetooth", Bluetooth, BT, AZURE)
         };
         let r = if compact {
             b(if wifi_kind { 16. } else { 216. }, 62., 190., 85.)
@@ -419,13 +455,14 @@ impl Painter<'_, '_> {
         } else {
             state.text().into()
         };
-        tile_surface(c, r, 17.);
         if active {
-            let tint = if wifi_kind { 0x0e73b3ff } else { 0x126e70de };
-            c.fill(r, 17., tint);
+            let tint = (col & 0x00ff_ffff) | 0x2100_0000;
+            c.fill(r, 19.5, tint);
+            c.border(inset(r, 0.35), 19.15, 0x0dffffff, 0.7);
+        } else {
+            tile_surface(c, r, 18.);
         }
         if compact {
-            symbol_disc(c, b(r.x + 12., r.y + 20.5, 44., 44.), g, color, active);
             c.bold(name, b(r.x + 67., r.y + 16., 100., 30.), 16, WHITE);
             c.text(&status, b(r.x + 67., r.y + 40., 97., 27.), 14, SOFT);
             c.sym(ARROW, b(r.x + 164., r.y, 21., r.h), 12, WHITE);
@@ -557,7 +594,7 @@ impl Painter<'_, '_> {
         let q = self.q;
         let c = self.c;
         if q.networks.is_empty() {
-            c.sym(WIFI, b(16., 105., W, 72.), 39, CYAN);
+            c.sym(WIFI, b(16., 105., W, 72.), 39, ICE);
             let title = if q.reading {
                 "Checking networks…"
             } else if q.denied {
@@ -601,7 +638,7 @@ impl Painter<'_, '_> {
                 WIFI,
                 b(26., y, 32., 49.),
                 16,
-                if selected { CYAN } else { DIM },
+                if selected { ICE } else { DIM },
             );
             c.bold(&n.name, b(65., y + 3., 225., 23.), 14, WHITE);
             let status = if selected {
@@ -617,7 +654,7 @@ impl Painter<'_, '_> {
                 &format!("{status}   ·   {}%", n.quality),
                 b(65., y + 24., 230., 20.),
                 12,
-                if selected { CYAN } else { DIM },
+                if selected { ICE } else { DIM },
             );
             let connecting = q.joining.as_ref().is_some_and(|(s, _)| s.name == n.name);
             if selected {
@@ -633,7 +670,7 @@ impl Painter<'_, '_> {
                     },
                     b(295., y, 106., 49.),
                     12,
-                    CYAN,
+                    ICE,
                 );
                 if !q.reading && q.joining.is_none() {
                     self.hits.push((
@@ -669,7 +706,7 @@ impl Painter<'_, '_> {
         c.bold("Connected devices", b(22., 222., 370., 26.), 14, WHITE);
         let list = q.wireless.devices.as_deref().unwrap_or_default();
         if list.is_empty() {
-            c.sym(BT, b(16., 265., W, 53.), 30, LILAC);
+            c.sym(BT, b(16., 265., W, 53.), 30, AZURE);
             c.mid(
                 if q.wireless.bluetooth != Switch::On {
                     "Turn on Bluetooth to see devices"
@@ -730,7 +767,7 @@ impl Painter<'_, '_> {
     }
     fn mixer(&mut self) {
         if self.q.sound.apps.is_empty() {
-            self.c.sym(MIXER, b(16., 136., W, 57.), 35, LILAC);
+            self.c.sym(MIXER, b(16., 136., W, 57.), 35, VOLUME);
             self.c.mid(
                 if self.q.mixer_ready {
                     "No audio sessions on this output"
@@ -759,14 +796,7 @@ impl Painter<'_, '_> {
         let active = q.pin.is_empty();
         let follow = b(16., 62., W, 56.);
         tile_surface(c, follow, 15.);
-        dot(
-            c,
-            "\u{e962}",
-            27.,
-            73.,
-            34.,
-            if active { CYAN } else { DIM },
-        );
+        dot(c, "\u{e962}", 27., 73., 34., if active { ICE } else { DIM });
         c.bold("Follow the pointer", b(71., 68., 280., 23.), 14, WHITE);
         c.text(
             "Go to a screen’s lower edge or press Win",
@@ -778,7 +808,7 @@ impl Painter<'_, '_> {
             if active { "\u{e73e}" } else { "\u{e739}" },
             b(358., 62., 40., 56.),
             16,
-            if active { CYAN } else { DIM },
+            if active { ICE } else { DIM },
         );
         self.hits.push((follow, Control(Command::Follow)));
         c.bold("Pin Glint to a display", b(23., 126., 310., 26.), 14, WHITE);
@@ -790,9 +820,9 @@ impl Painter<'_, '_> {
             if selected {
                 c.fill(a, 14., 0x365caeff);
             }
-            c.border(b(29., y + 14., 28., 19.), 4., CYAN, 1.2);
-            c.line(37., y + 36., 49., y + 36., CYAN, 1.2);
-            c.mid(&(i + 1).to_string(), b(29., y + 13., 28., 20.), 11, CYAN);
+            c.border(b(29., y + 14., 28., 19.), 4., ICE, 1.2);
+            c.line(37., y + 36., 49., y + 36., ICE, 1.2);
+            c.mid(&(i + 1).to_string(), b(29., y + 13., 28., 20.), 11, ICE);
             let mut label = if m.name.is_empty() || m.name.starts_with("Generic") {
                 format!("Display {}", i + 1)
             } else {
@@ -804,9 +834,9 @@ impl Painter<'_, '_> {
             c.bold(&label, b(70., y + 4., 277., 23.), 14, WHITE);
             c.text(&m.detail(), b(70., y + 25., 279., 21.), 12, SOFT);
             if selected {
-                c.sym("\u{e73e}", b(352., y, 50., 52.), 15, CYAN);
+                c.sym("\u{e73e}", b(352., y, 50., 52.), 15, ICE);
             } else if i == q.current {
-                c.mid("Here", b(349., y, 53., 52.), 12, CYAN);
+                c.mid("Here", b(349., y, 53., 52.), 12, ICE);
             }
             self.hits.push((a, Control(Command::Pin(i))));
         }

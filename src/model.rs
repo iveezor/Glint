@@ -11,6 +11,7 @@ pub enum Mode {
     All,
     Search,
     Day,
+    Workspace,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Target {
@@ -33,6 +34,10 @@ pub enum Action {
     Media(i8),
     Lift,
     Focus(u64),
+    Soundscape,
+    Workspace,
+    WidgetTab(usize),
+    Widget(usize),
     Done(usize),
     Entry,
     FocusEntry,
@@ -51,7 +56,6 @@ pub enum Action {
     Control(crate::quick::Command),
     WinKey,
     Back,
-    Reorder(usize, i32),
     UndoDock,
     DefaultDock,
     Dismiss,
@@ -68,7 +72,7 @@ pub const SETTINGS: &[(&str, &str)] = &[
     ("Notification center", "glint:notifications"),
     ("Tray icons", "glint:tray"),
     ("Task view and desktops", "glint:tasks"),
-    ("Widgets", "glint:widgets"),
+    ("Desktop widgets", "glint:widgets"),
     ("Clipboard history", "glint:clipboard"),
     ("Cast to a display", "glint:cast"),
     ("Power options", "glint:shutdown"),
@@ -151,9 +155,14 @@ impl Layout {
             Mode::Home | Mode::All => (642., 634.),
             Mode::Search => (738., 419.),
             Mode::Day => (416., 700.),
+            Mode::Workspace => (416., 548.),
         };
         let y = bottom.floor();
-        let datew = if mode == Mode::Day { 90. } else { 204. };
+        let datew = if matches!(mode, Mode::Day | Mode::Workspace) {
+            90.
+        } else {
+            204.
+        };
         Self {
             date: b(0., y - 35., datew, 35.),
             status: b(0., y - 35., 130., 35.),
@@ -255,7 +264,9 @@ impl Layout {
         let min_span = |v: &[f32; 6]| {
             v.iter().sum::<f32>() + 6. * (v.iter().filter(|x| **x > 0.).count() - 1) as f32
         };
-        if which != 0 && (self.mode == Mode::Day || min_span(&widths) > available) {
+        if which != 0
+            && (matches!(self.mode, Mode::Day | Mode::Workspace) || min_span(&widths) > available)
+        {
             widths[0] = 90.;
         }
         // In a crowded row, keep all app slots accessible at their original
@@ -280,7 +291,7 @@ impl Layout {
         let used = widths.iter().sum::<f32>();
         let gap = ((available - used) / gaps).clamp(5., 9.).floor();
         let room = (self.width - used - gap * gaps).max(0.);
-        let clock_bias = if self.mode == Mode::Day {
+        let clock_bias = if matches!(self.mode, Mode::Day | Mode::Workspace) {
             114f32.min((room - 20.).max(0.))
         } else {
             0.
@@ -420,7 +431,13 @@ impl Group {
         }
     }
 }
+pub struct DockSnapshot {
+    pins: Vec<usize>,
+    groups: Vec<GroupKey>,
+}
+
 pub struct State {
+    pub widgets: crate::widgets::Prefs,
     pub calendar: crate::calendar::Date,
     pub quick: crate::quick::Controls,
     pub mode: Mode,
@@ -429,7 +446,7 @@ pub struct State {
     pub wins: Vec<Window>,
     pub dock: Vec<usize>,
     pub groups: Vec<Group>,
-    pub prior_dock: Option<Vec<usize>>,
+    pub prior_dock: Option<DockSnapshot>,
     pub ordered: Vec<usize>,
     pub hot: Action,
     pub query: String,
@@ -448,6 +465,8 @@ pub struct State {
     pub tasks: Vec<String>,
     pub entry: crate::typing::Field,
     pub timer: Option<(Instant, u64)>,
+    pub soundscape: crate::focus::Sound,
+    pub browsing_month: bool,
     pub finished: bool,
     pub demo: bool,
     pub lifted: bool,
@@ -479,19 +498,13 @@ impl State {
             shell::load("today.txt")
         };
         let song = if demo {
-            Music {
-                title: "Amber Skies".into(),
-                artist: "Northlake".into(),
-                pos: 48,
-                len: 209,
-                playing: true,
-                ..Default::default()
-            }
+            Music::demo()
         } else {
             Music::default()
         };
         let now = unsafe { GetLocalTime() };
         Self {
+            widgets: crate::widgets::Prefs::new(demo),
             mode: Mode::Bar,
             apps: shell::fallback(),
             files: vec![],
@@ -523,6 +536,8 @@ impl State {
             tasks,
             entry: crate::typing::Field::default(),
             timer: None,
+            soundscape: Default::default(),
+            browsing_month: false,
             finished: false,
             demo,
             hide_taskbar: !demo && !shell::load("taskbar.txt").iter().any(|x| x == "native"),
@@ -589,7 +604,7 @@ impl State {
         if i >= self.apps.len() {
             return;
         }
-        self.prior_dock = Some(self.dock.clone());
+        self.remember_dock();
         if self.dock.contains(&i) {
             self.dock.retain(|&j| j != i);
         } else if self.dock.len() < 9 {
@@ -598,31 +613,64 @@ impl State {
             // Full dock: replace just the named last app. Other slots stay put.
             self.dock[8] = i;
         }
-        self.save_order();
+        self.apply_pins();
     }
     pub fn undo_dock(&mut self) {
         if let Some(prev) = self.prior_dock.take() {
-            self.dock = prev;
-            self.save_order();
+            let changed = self.dock != prev.pins;
+            self.dock = prev.pins;
+            self.regroup();
+            self.groups.sort_by_key(|g| {
+                prev.groups
+                    .iter()
+                    .position(|k| k == &g.key)
+                    .unwrap_or(usize::MAX)
+            });
+            if changed {
+                self.save_order();
+            }
         }
     }
     pub fn reset_dock(&mut self) {
-        self.prior_dock = Some(std::mem::replace(
-            &mut self.dock,
-            (0..self.apps.len().min(9)).collect(),
-        ));
+        self.remember_dock();
+        self.dock = self.defaults();
+        self.apply_pins();
+    }
+    fn apply_pins(&mut self) {
+        self.regroup();
+        self.groups.sort_by_key(|g| {
+            g.catalog()
+                .and_then(|i| self.dock.iter().position(|&n| n == i))
+                .unwrap_or(usize::MAX)
+        });
         self.save_order();
     }
-    pub fn reorder(&mut self, app: usize, delta: i32) {
-        if let Some(i) = self.dock.iter().position(|&n| n == app) {
-            let j = (i as i32 + delta).clamp(0, self.dock.len() as i32 - 1) as usize;
-            if i == j {
-                return;
-            }
-            self.prior_dock = Some(self.dock.clone());
-            self.dock.swap(i, j);
+    pub(crate) fn remember_dock(&mut self) {
+        self.prior_dock = Some(DockSnapshot {
+            pins: self.dock.clone(),
+            groups: self.groups.iter().map(|g| g.key.clone()).collect(),
+        });
+    }
+    // Slot 0 is Start. Running-only groups move freely but never become
+    // permanent pins. A gesture writes the pin file at most once, on drop.
+    pub fn reorder(&mut self, from: usize, to: usize) -> bool {
+        if from == to || self.group(from).is_none() || self.group(to).is_none() {
+            return false;
+        }
+        self.remember_dock();
+        let moving = self.groups.remove(from - 1);
+        self.groups.insert(to - 1, moving);
+        let pins: Vec<_> = self
+            .groups
+            .iter()
+            .filter_map(Group::catalog)
+            .filter(|i| self.dock.contains(i))
+            .collect();
+        if pins != self.dock {
+            self.dock = pins;
             self.save_order();
         }
+        true
     }
     fn save_order(&mut self) {
         let names: Vec<_> = self
@@ -668,7 +716,7 @@ impl State {
         let next = Date::from(now);
         let changed =
             last != next || self.now.wHour != now.wHour || self.now.wMinute != now.wMinute;
-        if self.calendar == last {
+        if !self.browsing_month && self.calendar == last {
             self.calendar = next;
         }
         self.now = now;
@@ -751,7 +799,7 @@ impl State {
             });
             groups[slot].wins.push(n);
         }
-        groups[self.dock.len()..].sort_by_key(|g| {
+        groups.sort_by_key(|g| {
             prior
                 .iter()
                 .position(|old| old.key == g.key)
@@ -993,6 +1041,56 @@ mod tests {
         assert_eq!(s.groups.len(), 1);
         assert_eq!(s.dock, vec![0]);
     }
+    #[test]
+    fn drag_preserves_pins_across_live_groups_and_undo_handles_exits() {
+        let mut s = State::new(true, true);
+        s.index(
+            vec![
+                Item::new("File Explorer", "explorer.exe"),
+                Item::new("Terminal", "terminal"),
+                Item::new("Editor", "editor"),
+            ],
+            vec![],
+        );
+        s.pin(1);
+        let terminal = window(1, "windowsterminal");
+        let live = window(2, "studio");
+        s.update_windows(vec![terminal.clone(), live.clone()]);
+        let labels = |s: &State| {
+            s.groups
+                .iter()
+                .map(|g| g.item(s).name.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            labels(&s),
+            ["File Explorer", "Editor", "Terminal", "studio"]
+        );
+        assert!(s.reorder(4, 2));
+        assert_eq!(
+            labels(&s),
+            ["File Explorer", "studio", "Editor", "Terminal"]
+        );
+        assert_eq!(s.dock, [0, 2]);
+        assert!(s.reorder(1, 4));
+        assert_eq!(s.dock, [2, 0]);
+        s.update_windows(vec![terminal.clone(), live, window(3, "studio")]);
+        assert_eq!(
+            labels(&s),
+            ["studio", "Editor", "Terminal", "File Explorer"]
+        );
+        assert_eq!(s.group(1).unwrap().wins.len(), 2);
+        s.update_windows(vec![terminal]);
+        assert!(!s.reorder(0, 1));
+        assert!(!s.reorder(1, 0));
+        assert!(!s.reorder(3, 3));
+        assert!(!s.reorder(1, 4));
+        s.undo_dock();
+        assert_eq!(labels(&s), ["File Explorer", "Editor", "Terminal"]);
+        assert_eq!(s.dock, [0, 2]);
+        s.update_windows(vec![]);
+        assert_eq!(labels(&s), ["File Explorer", "Editor"]);
+    }
     fn window(id: usize, exe: &str) -> Window {
         Window {
             hwnd: windows::Win32::Foundation::HWND(id as *mut _),
@@ -1190,7 +1288,7 @@ mod tests {
         assert_eq!(s.dock.len(), 8);
         s.undo_dock();
         assert_eq!(s.dock[8], 14);
-        s.reorder(14, -1);
+        assert!(s.reorder(9, 8));
         assert_eq!(s.dock[7], 14);
         s.undo_dock();
         assert_eq!(s.dock[8], 14);

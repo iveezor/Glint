@@ -2,11 +2,37 @@
 //! Never activate the dock on arrival. Never take a menu out from under the mouse.
 use super::*;
 use notifications::{Access, Notice};
+use std::collections::VecDeque;
 
 pub const EXPIRE: usize = 17;
 pub const CLEAR: usize = 18;
 pub const PENDING: usize = 19;
 const HOLD_MS: u32 = 5800;
+
+// The visible notice counts against the cap. A privacy transition can always
+// put it back at the front without evicting another unread message.
+fn enqueue(queue: &mut VecDeque<Notice>, current: Option<&Notice>, n: Notice) -> bool {
+    if queue.len() + usize::from(current.is_some()) >= notifications::CAPACITY
+        || current.is_some_and(|v| v.id == n.id)
+        || queue.iter().any(|v| v.id == n.id)
+    {
+        return false;
+    }
+    queue.push_back(n);
+    true
+}
+
+fn pause(queue: &mut VecDeque<Notice>, current: &mut Option<Notice>) {
+    queue.retain(|n| n.id.is_some());
+    if let Some(n) = current.take().filter(|n| n.id.is_some()) {
+        queue.push_front(n);
+    }
+}
+
+fn expired(queue: &mut VecDeque<Notice>, current: Option<&Notice>) -> bool {
+    queue.retain(|n| n.id.is_some());
+    current.is_some_and(|n| n.id.is_none())
+}
 pub fn dismiss_at(a: Box2) -> Box2 {
     b(a.x + a.w - 39., a.y + 5., 32., a.h - 10.)
 }
@@ -158,20 +184,42 @@ impl App {
             c.switch(self.s.alerts);
         }
         if !self.s.alerts {
-            self.pending = None;
+            self.pending.clear();
             self.v.cancel(PENDING);
             self.dismiss_notice()?;
+            self.v.clear_banner()?;
+        }
+        Ok(())
+    }
+    fn clear_finished(&mut self) -> Result<()> {
+        if std::mem::take(&mut self.s.finished) {
+            self.v
+                .scene
+                .paint(&self.v.media, |c| ui::media(c, &self.s))?;
+        }
+        Ok(())
+    }
+    pub fn suspend_notice(&mut self) -> Result<()> {
+        self.v.cancel(PENDING);
+        self.v.cancel(EXPIRE);
+        pause(&mut self.pending, &mut self.s.toast);
+        self.v.clear_banner()?;
+        self.clear_finished()?;
+        if self.s.mode == Mode::Day {
+            self.v.draw(&self.s)?;
         }
         Ok(())
     }
     pub fn dismiss_notice(&mut self) -> Result<()> {
-        self.v.cancel(EXPIRE);
-        if let Some(n) = self.s.toast.take() {
-            if n.id.is_none() {
-                self.s.finished = false;
-                self.v
-                    .scene
-                    .paint(&self.v.media, |c| ui::media(c, &self.s))?;
+        self.s.toast = None;
+        if !self.pending.iter().any(|n| n.id.is_none()) {
+            self.v.cancel(EXPIRE);
+            self.clear_finished()?;
+        }
+        if !self.pending.is_empty() {
+            self.present()?;
+            if self.s.toast.is_some() {
+                return Ok(());
             }
         }
         if self.v.banner.is_some() {
@@ -185,23 +233,44 @@ impl App {
         }
         Ok(())
     }
-    pub fn hold_notice(&self) -> bool {
-        (self.s.mode == Mode::Day && self.s.toast.is_some())
-            || matches!(self.s.hot, Action::Show(Mode::Day) | Action::HideNotice)
-    }
     pub fn receive(&mut self, n: Notice) -> Result<()> {
-        if !self.s.alerts || self.hidden || self.visit.is_some() {
+        let timer = n.id.is_none();
+        if !self.s.alerts
+            || self.hidden
+            || self.visit.is_some()
+            || crate::focus::active(&self.s)
+            || (!timer && !self.s.demo && self.s.access != Access::Ready)
+            || (!self.s.demo && !notifications::accepting())
+        {
+            if timer {
+                self.clear_finished()?;
+            }
             return Ok(());
         }
-        self.pending = Some((Instant::now(), n));
-        self.present()
+        if !enqueue(&mut self.pending, self.s.toast.as_ref(), n) {
+            if timer && !self.pending.iter().any(|n| n.id.is_none()) {
+                self.clear_finished()?;
+            }
+            return Ok(());
+        }
+        // The only short-lived alerts are Glint's own timer completions.
+        // Count from arrival even when a menu or an unread message is in front.
+        if timer {
+            self.v.timer(EXPIRE, HOLD_MS);
+        }
+        if self.s.toast.is_none() && self.pending.len() == 1 {
+            self.present()?;
+        }
+        Ok(())
     }
     pub fn present(&mut self) -> Result<()> {
         self.v.cancel(PENDING);
-        let Some((stamp, mut n)) = self.pending.take() else {
-            return Ok(());
-        };
-        if self.hidden || !self.s.alerts || stamp.elapsed().as_secs() >= 12 {
+        if self.pending.is_empty()
+            || self.s.toast.is_some()
+            || self.hidden
+            || !self.s.alerts
+            || crate::focus::active(&self.s)
+        {
             return Ok(());
         }
         if self.v.arrival.is_some()
@@ -210,19 +279,30 @@ impl App {
             || self.visit.is_some()
             || self.v.peek.is_some()
             || !matches!(self.s.mode, Mode::Bar | Mode::Day)
-            || (self.s.mode == Mode::Day && self.s.hot == Action::Activity)
-            || (self.s.toast.is_some() && self.hold_notice())
+            || (self.s.mode == Mode::Day
+                && self.s.hot != Action::HideNotice
+                && self
+                    .v
+                    .hits
+                    .iter()
+                    .any(|(r, action)| *action == self.s.hot && r.y < 430.))
         {
-            self.pending = Some((stamp, n));
-            self.v.timer(PENDING, 310);
+            // The regular dock poll retries when the menu is clear.
             return Ok(());
         }
-        if !self.s.demo && !notifications::accepting() {
+        if !self.s.demo
+            && ((self.pending.front().is_some_and(|n| n.id.is_some())
+                && self.s.access != Access::Ready)
+                || !notifications::accepting())
+        {
             return Ok(());
         }
         if self.v.tucked {
             self.wake(false)?;
         }
+        let Some(n) = self.pending.front_mut() else {
+            return Ok(());
+        };
         if n.logo.w == 0 && n.id.is_some() {
             if let Some(source) = self
                 .s
@@ -233,31 +313,87 @@ impl App {
                 n.logo = source.image.clone();
             }
         }
-        self.v.show_banner(&n)?;
-        self.s.toast = Some(n);
+        self.v.show_banner(n)?;
+        self.s.toast = self.pending.pop_front();
         if self.s.mode == Mode::Day {
             self.v.draw(&self.s)?;
         }
-        self.v.timer(EXPIRE, HOLD_MS);
         Ok(())
     }
     pub fn expire_notice(&mut self) -> Result<()> {
-        if self.s.toast.is_none() {
-            return Ok(());
+        self.v.cancel(EXPIRE);
+        if expired(&mut self.pending, self.s.toast.as_ref()) {
+            return self.dismiss_notice();
         }
-        if !self.hidden && self.hold_notice() && (self.s.demo || notifications::accepting()) {
-            self.v.timer(EXPIRE, 650);
-            return Ok(());
-        }
-        self.dismiss_notice()
+        self.clear_finished()
     }
     pub fn withdraw(&mut self, id: notifications::Stamp) -> Result<()> {
-        if self.pending.as_ref().is_some_and(|(_, n)| n.id == Some(id)) {
-            self.pending = None;
-        }
-        if self.s.toast.as_ref().is_some_and(|n| n.id == Some(id)) {
-            self.dismiss_notice()?;
+        // Notification Center removal (including Windows' automatic expiry)
+        // is not a click on Glint's close button. Only react to privacy loss.
+        if self.s.toast.as_ref().is_some_and(|n| n.id == Some(id))
+            && !self.s.demo
+            && !notifications::accepting()
+        {
+            self.suspend_notice()?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use notifications::Stamp;
+
+    fn app(id: u32) -> Notice {
+        Notice {
+            id: Some(Stamp(id, 10)),
+            ..Notice::timer(false)
+        }
+    }
+
+    #[test]
+    fn visible_message_is_not_overwritten_and_suspension_preserves_order() {
+        let mut current = Some(app(1));
+        let mut queue = VecDeque::new();
+        assert!(!enqueue(&mut queue, current.as_ref(), app(1)));
+        assert!(enqueue(&mut queue, current.as_ref(), app(2)));
+        assert!(!enqueue(&mut queue, current.as_ref(), app(2)));
+        assert!(enqueue(&mut queue, current.as_ref(), app(3)));
+        assert!(!expired(&mut queue, current.as_ref()));
+        pause(&mut queue, &mut current);
+        pause(&mut queue, &mut current);
+        assert!(current.is_none());
+        for id in 1..=3 {
+            assert_eq!(queue.pop_front().unwrap().id, Some(Stamp(id, 10)));
+        }
+        assert!(queue.is_empty());
+    }
+
+    #[test]
+    fn completion_expiry_cannot_remove_a_visible_or_waiting_app() {
+        let mut queue = VecDeque::from([Notice::timer(false), app(2)]);
+        assert!(!expired(&mut queue, Some(&app(1))));
+        assert_eq!(queue.len(), 1);
+        assert!(expired(&mut queue, Some(&Notice::timer(true))));
+        assert_eq!(queue.front().unwrap().id, Some(Stamp(2, 10)));
+        let mut current = Some(Notice::timer(true));
+        pause(&mut queue, &mut current);
+        assert!(current.is_none());
+        assert_eq!(queue.len(), 1);
+    }
+
+    #[test]
+    fn full_queue_preserves_oldest_unread_and_current_during_suspension() {
+        let mut queue = VecDeque::new();
+        let mut current = Some(app(0));
+        for id in 1..notifications::CAPACITY {
+            assert!(enqueue(&mut queue, current.as_ref(), app(id as u32)));
+        }
+        assert!(!enqueue(&mut queue, current.as_ref(), app(99)));
+        pause(&mut queue, &mut current);
+        assert_eq!(queue.len(), notifications::CAPACITY);
+        assert_eq!(queue.front().unwrap().id, Some(Stamp(0, 10)));
+        assert!(!enqueue(&mut queue, None, app(100)));
     }
 }

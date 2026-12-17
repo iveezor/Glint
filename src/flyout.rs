@@ -16,6 +16,7 @@ pub enum Owner {
     Media,
     Date,
     Board,
+    Widgets,
     Calendar,
     Performance,
     Desktop,
@@ -71,7 +72,7 @@ impl Menu {
         use crate::desktop::Tool;
         use Action::*;
         match owner {
-            Owner::Calendar | Owner::Board => unreachable!("custom card"),
+            Owner::Calendar | Owner::Board | Owner::Widgets => unreachable!("custom card"),
             Owner::Live(slot) => {
                 let Some(group) = s.group(slot) else {
                     return Menu::new("Windows", "");
@@ -82,6 +83,9 @@ impl Menu {
                 }
                 if group.wins.len() > 5 {
                     m.group("\u{e8fd}", "Show all windows", Dock(slot));
+                }
+                if s.prior_dock.is_some() {
+                    m.add("\u{e7a7}", "Undo dock change", UndoDock);
                 }
                 m.close_row(slot, &group.wins);
                 m
@@ -123,14 +127,8 @@ impl Menu {
                 } else {
                     m.add("\u{e8a7}", "Open", Run(Target::App(i)));
                 }
-                if let Some(slot) = s.dock.iter().position(|&k| k == i) {
+                if pinned {
                     m.add("\u{e77a}", "Unpin from dock", Pin(i));
-                    if slot > 0 {
-                        m.add("\u{e72b}", "Move left", Reorder(i, -1));
-                    }
-                    if slot + 1 < s.dock.len() {
-                        m.add("\u{e72a}", "Move right", Reorder(i, 1));
-                    }
                 } else {
                     m.add("\u{e718}", &s.pin_label(i), Pin(i));
                 }
@@ -212,8 +210,10 @@ impl Menu {
             }
             Owner::Desktop => {
                 let mut m = Menu::new("Desktop", "Windows");
-                m.add("\u{e7c4}", "Task view", Desktop(Tool::TaskView));
+                m.add("\u{e7c4}", "Workspace", Show(Mode::Workspace));
+                m.add("\u{e7c4}", "Windows Task View", Desktop(Tool::TaskView));
                 m.add("\u{e80f}", "Desktop tools", Desktop(Tool::Board));
+                m.add("\u{e737}", "Desktop widgets", Desktop(Tool::Gallery));
                 m.add("\u{e8b7}", "File Explorer", Desktop(Tool::Explorer));
                 m.add("\u{e770}", "Show desktop", Desk);
                 m.add(
@@ -381,11 +381,13 @@ impl Flyout {
     ) -> Result<Self> {
         let menu = (!matches!(
             owner,
-            Owner::Activity | Owner::Controls | Owner::Calendar | Owner::Board
+            Owner::Activity | Owner::Controls | Owner::Calendar | Owner::Board | Owner::Widgets
         ))
         .then(|| Menu::build(s, owner));
         let (w, h) = if let Some(m) = &menu {
             (272., m.height())
+        } else if owner == Owner::Widgets {
+            (crate::widgets::WIDTH, crate::widgets::HEIGHT)
         } else if owner == Owner::Board {
             (crate::desktop::WIDTH, crate::desktop::HEIGHT)
         } else if owner == Owner::Calendar {
@@ -416,7 +418,7 @@ impl Flyout {
         }
         let source = source.map(|(_, p)| p);
         let switching = source.is_some_and(Layer::holding_panel);
-        let r = if menu.is_some() { 19. } else { 22. };
+        let r = if menu.is_some() { 24. } else { PANEL_RADIUS };
         let layer = if let Some(p) = source {
             // Keep the originating pill and its controls over any existing
             // panel, including when opening power while Today is showing.
@@ -431,6 +433,8 @@ impl Flyout {
             SWITCH_PAGE
         } else if menu.is_some() && source.is_none() {
             156
+        } else if source.is_none() || menu.is_some() {
+            236
         } else {
             OPEN_PANEL
         };
@@ -449,6 +453,11 @@ impl Flyout {
             strips: vec![],
             selected: None,
         };
+        match owner {
+            Owner::Calendar => scene.details(&mut f.layer, &[Detail::Clock])?,
+            Owner::Activity => scene.details(&mut f.layer, &[Detail::Usage, Detail::Trace])?,
+            _ => (),
+        }
         f.draw(scene, s)?;
         if f.menu.is_some() {
             let light = scene.texture(b(9., 67., w - 18., 36.), 0., 1., Some(&f.layer))?;
@@ -475,6 +484,13 @@ impl Flyout {
             let page = s.quick.page;
             let index = s.quick.index;
             let main = page == ScreenPage::Main;
+            let parts: &[Detail] = if main {
+                &[Detail::Wifi, Detail::Bluetooth, Detail::Speaker]
+            } else {
+                &[]
+            };
+            scene.details(&mut self.layer, parts)?;
+            scene.paint_details(&self.layer, s)?;
             if self.face.is_none() {
                 scene.paint(&self.layer, |_| {})?;
             }
@@ -507,6 +523,7 @@ impl Flyout {
             }
             return Ok(());
         }
+        scene.paint_details(&self.layer, s)?;
         let owner = self.owner;
         let hits = &mut self.hits;
         hits.clear();
@@ -553,6 +570,8 @@ impl Flyout {
                     c.bold(&row.caption, b(53., y, c.w - 70., 36.), 14, WHITE);
                     y += 37.;
                 }
+            } else if owner == Owner::Widgets {
+                crate::widgets::draw(c, s, hits);
             } else if owner == Owner::Board {
                 crate::desktop::draw(c, s, hits);
             } else if owner == Owner::Calendar {
@@ -563,6 +582,9 @@ impl Flyout {
         })
     }
     pub fn redraw_meter(&self, scene: &Scene, s: &State, ch: crate::audio::Channel) -> Result<()> {
+        if ch == crate::audio::Channel::Output {
+            scene.speaker_detail(&self.layer, s)?;
+        }
         for strip in &self.strips {
             if strip.channel() == ch {
                 strip.draw(scene, &s.quick)?;
@@ -635,7 +657,7 @@ mod tests {
     #[test]
     fn close_action_is_last_and_uses_the_selected_instance() {
         let mut s = State::new(true, true);
-        s.prior_dock = Some(s.dock.clone());
+        s.remember_dock();
         let w = crate::shell::Window {
             hwnd: Default::default(),
             pid: 123,
@@ -681,5 +703,6 @@ mod tests {
         let m = Menu::build(&s, Owner::App(3));
         assert_eq!(s.dock, before);
         assert!(m.rows.iter().any(|r| r.action == Action::Pin(3)));
+        assert_eq!(m.rows.len(), 2);
     }
 }

@@ -6,9 +6,9 @@ Glint is a native Rust dock and launcher for Windows 11. Use the [Windows 11 ins
 
 ## The dock
 
-The dock groups the clock and battery, Desktop tools and Quick Settings, media, apps, System Activity, Task view and Show desktop. The full strip stays centered as windows appear and close.
+The dock groups the clock and battery, Desktop tools and Quick Settings, media, apps, System Activity, Workspace and Show desktop. The full strip stays centered as windows appear and close.
 
-Tap **Win** or click the **Windows logo** to open Home. The **center pill** showing your media title grows in place. The same pill holds Home, All apps and Search. The neighboring controls make room, and your running apps stay within reach.
+Tap **Win** or click the **Windows logo** to open Home. The **center pill** showing Today or your media title grows in place. The same pill holds Home, All apps and Search. The neighboring controls make room, and your running apps stay within reach.
 
 Click the center pill to open **Today** with media, timers and tasks. Press **Esc** or click outside to close it. The clock, battery, system controls and activity indicator each expand in their own position.
 
@@ -25,8 +25,8 @@ Click **the battery** for power controls. Click **the chevron beside Wi-Fi** for
 | Destination | What opens |
 | --- | --- |
 | File Explorer | Windows File Explorer. **Win + E** and the **Explorer** button at the bottom of the launcher open it too. |
-| Task view | Windows’ open windows and virtual desktops. The left button in the far-right capsule does the same thing. The right button shows the desktop. |
-| Notifications, Widgets, Search | The corresponding Windows views. Search here uses Windows Search. Typing after Win searches Glint. |
+| Task view | Windows’ native window and virtual desktop view. Also available from the bottom of Glint’s Workspace. |
+| Notifications, Search | The corresponding Windows views. Search here uses Windows Search. Typing after Win searches Glint. |
 | Clipboard, Cast, Screenshot | Windows clipboard history, wireless display picker or screen snip. Windows may ask you to enable a feature. |
 | Tray icons | Glint steps aside while the actual Windows tray is available. This gives each tray app access to its own menus. |
 | Next keyboard | Switch to the next installed input language or layout. |
@@ -34,15 +34,35 @@ Click **the battery** for power controls. Click **the chevron beside Wi-Fi** for
 
 If Glint normally hides the taskbar, a tray visit lasts at least about 3½ seconds. Move away and return focus to an app to end the visit. Glint also takes the bar back when you reopen its launcher, or after about 45 seconds if the tray keeps focus. The visit leaves your taskbar preference alone. With Windows auto-hide enabled you may need to touch the screen edge.
 
+## Desktop widgets
+
+Open **Desktop tools → Widgets**, right-click the far-right desktop pill and select **Desktop widgets**, or tap Win and type **widgets**. The picker opens with no cards selected on first use. Click a preview to add it to the Windows desktop. Click it again to remove it. Use the six tabs, arrow keys or mouse wheel to browse. **Open Windows widgets** still opens the Windows board.
+
+Choose up to six cards. Drag a card by its background to move it between screens. Pull any edge or corner to resize it proportionally from 70% to 200% as space allows. Press Esc during a drag to cancel. Right-click the card to remove it. Glint remembers the size and location for each card. **Ctrl + Alt + G** hides or restores both Glint and your cards.
+
+| Group | Cards and controls |
+| --- | --- |
+| Time | Digital clock, Analog clock, World clocks and Day progress open the calendar. World clocks compares local time with Reykjavík and Tokyo. |
+| Dates | Calendar, This week, Year progress and Weekend open the calendar. Weekend counts down to Friday in the Israel time zone and Saturday elsewhere. |
+| Tasks | Click a row in Today or the circle on Next task to complete a task. Click the title to open Today. Focus and Five minutes start or stop Glint’s shared timer. Starting one replaces the other. |
+| Audio | Now playing has previous, play or pause, and next. Click the volume track, brightness arc or a mixer slider to adjust a supported level. Click the heading to open controls. |
+| System | Battery opens power settings. Processor and Memory open System activity. Storage shows free space on the Windows drive and opens Windows storage settings. |
+| Devices | Wi-Fi and Bluetooth open their respective controls. The Bluetooth switch toggles the radio when supported. Workspace opens the window switcher. Phone link shows transfer status and opens the pairing panel. It never starts a transfer on its own. |
+
+When you move or resize a widget on a manually arranged desktop, Glint shifts shortcuts around the widget. It tries to return them to their original positions when you move a card away, remove it or quit. Moving a shortcut yourself takes priority. **Align icons to grid** can make movement appear stepped. If **Auto arrange icons** is on, Glint looks for room for the card instead. Glint keeps Windows’ icon visibility and arrangement settings intact. Widget contents, including tasks, media and device names, are visible to anyone looking at your desktop.
+
 ## Notifications
 
-A new Windows app alert briefly replaces the media title in the center pill. When you dismiss it or it expires, the current title eases back into view. Click the pill to read the details in Today. Click the alert row to open **Windows Notification Center**, or use **Win + N**. The × dismisses only the Glint copy. Your Windows banners and notification history keep their usual settings.
+A new Windows app notification takes the place of the media title in the center pill. It stays until you select **×**. Further messages wait in arrival order. Dismissing the last message brings back the player or date. Glint’s own timer completions still disappear automatically.
 
-- Right-click the center pill for **Pause dock notifications** or **Show dock notifications**. If Windows needs permission, choose **Allow notifications** there. If access is blocked, **Notification access** opens Windows Settings.
-- Glint uses Windows notification access to check which alerts are new. It skips existing history on launch and resume. It keeps the displayed message in memory and never writes notification content to disk. Hiding Glint with **Ctrl + Alt + G** pauses the listener.
-- An alert can briefly reveal an auto-hidden dock without taking keyboard focus. The most recent alert waits briefly while you finish using another menu or preview. Hover over the center pill or leave Today open to keep reading. Glint skips app alerts when Windows reports a restricted notification mode. Apps that draw their own overlays outside Windows notifications may have nothing for Glint to display.
+- Click the center pill to read an alert in Today. Select the alert row to open **Windows Notification Center**, or use **Win + N**. The × dismisses only the Glint copy.
+- Right-click the center pill for **Pause dock notifications** or **Show dock notifications**. If Windows needs permission, choose **Allow notifications** there. **Notification access** opens Windows Settings if access is blocked.
+- Glint keeps up to 32 unread alerts in memory, including the visible one. When full, it skips incoming alerts until a space opens. Quitting, disabling alerts or revoking access clears the queue. **Ctrl + Alt + G** temporarily hides the dock and pauses the listener.
+- An alert can reveal an auto-hidden dock without taking keyboard focus. Alerts wait for an open menu or preview to close. Glint skips existing history and new messages during Focus or when Windows restricts notifications.
 
 ## Quick Settings
+
+Glacier uses pale ice blue for Wi-Fi, a stronger blue for Bluetooth, and a lighter brightness bar alongside the volume control. Disabled and muted controls keep their status colors.
 
 Click the **Wi-Fi, Bluetooth and speaker icons** beside the battery. Right-click the same capsule to jump to a page. The launcher has a sliders button next to System Activity, and the Windows-logo menu includes **Quick settings**. Try typing **wifi**, **bt**, **volume**, **mic**, **mixer**, **brightness** or **battery** in the launcher.
 
@@ -110,6 +130,7 @@ The strip behind the dock softens toward the lower edge of the display. This bac
 | --- | --- |
 | Win, Glint’s Windows logo or Ctrl + Alt + Space | Toggle the launcher. The keyboard shortcuts are available when Windows permits registration and input routing. |
 | Hover over an app | The icon lifts. In the compact dock, a short pause shows the app name or matching window previews in pages of five. |
+| Drag a dock app | Drag across icons on the compact strip and release to reorder. Press Escape to cancel. The Windows button stays first. Pinned positions are saved. Running-only apps move for the session without becoming pinned. |
 | Click a dock app | Launch it, switch to a running window, or choose among its windows. Click × on a preview to request that window close. |
 | Right-click an app | **Pin** or **Unpin from dock** follows the open command. For one live window, **Close window** is last. For several, **Close a window…** opens previews so you can use the × on the right window. Dismissing the menu preserves the order. |
 | Right-click the Windows logo | Open desktop controls. **Undo dock change** appears after an edit. **Restore default pins** appears for a custom order. |
@@ -118,7 +139,8 @@ The strip behind the dock softens toward the lower edge of the display. This bac
 | All apps | Use the wheel or Page Up and Page Down to change pages. Select an icon with the arrow keys. |
 | Type in the launcher | Search installed apps, known windows, recent items and settings. Up and Down select a result. Enter opens it. Web searches open the default browser only on selection. |
 | Ctrl + Alt + G | Hide or restore Glint if the shortcut is free. Hiding Glint lets the Windows key pass through. |
-| Far-right capsule | The left half opens Task view. The right half toggles Show desktop. |
+| Far-right capsule | Click the overlapping windows on the left to open Workspace. The right half toggles Show desktop. |
+| Win + Tab | Toggle Workspace while Glint is visible or auto-hidden. Alt + Tab keeps its usual behavior. |
 | Launcher footer | Your name opens Account info. The other buttons open File Explorer, Today, System Activity, Quick Settings, Settings, Desktop tools and power choices. |
 | Tab or Shift + Tab | Move between controls. Enter activates the selected control. Ctrl + V pastes text into search or task entry. |
 
@@ -127,9 +149,13 @@ You can save up to nine pins. Running apps can extend the dock beyond the pins a
 ## Today and System Activity
 
 - Click **Add to today** or **To do**, type your task, and press **Enter**. Click in the text to position the caret. Drag to select text or use Shift + arrow keys. Ctrl + A selects the draft. Ctrl + V pastes. Home and End jump to either end. Click a finished task to remove it.
-- Use the page controls, wheel or Page Up and Page Down to browse three tasks at a time. Select the week to open Calendar or Workspace to open Task view.
+- Use the page controls, wheel or Page Up and Page Down to browse three tasks at a time. Select the week to open Calendar.
+- Select **Workspace** for the open-window list. Use Up and Down, then Enter to switch. Page Up, Page Down and the wheel change pages. Refresh updates the list without moving a window during a click. Esc closes Workspace. Backspace returns to Today. **Task view** opens Windows virtual desktops.
+- In Today, the compact player places the song and artist beside previous, play or pause, and next. The album cover fills the card with a light blur. The title and playback controls stay sharp. A blue gradient takes its place when the player provides no artwork. When a notification appears above the player, the time labels tuck away and the controls stay available.
+- When there’s no active media, the compact pill shows Today and the date, and the expanded card shows day progress. The music controls stay available for a paused track that Glint saw playing in the same session. Playback status comes from the media app, so a pause caused by the app may look like a manual pause.
 - Timer and Focus start five- and 25-minute countdowns. Select the same timer again to cancel it. Glint displays completion in the dock.
-- Select the CPU capsule, the processor icon in the launcher footer, or the System activity card in Today. The panel expands from the selected control. Esc or × folds it away and leaves the underlying view available.
+- During **Focus**, the countdown stays visible and dock alerts pause. Move the pointer over a control’s usual position to reveal that pill. Click **Brown** to switch to white noise, then click **White** for silence. Click **Silent** to bring brown noise back. The square ends Focus. Hiding Glint silences the loop, and the five-minute timer does not start audio.
+- Select the CPU capsule or the processor icon in the launcher footer for System Activity. The panel expands from the selected control. Esc or × folds it away and leaves the underlying view available.
 - **Reduce motion** disables the custom movements for the session. **Lift dock** raises it by 78 logical pixels, useful if another control covers the bottom edge. **Quit** exits Glint.
 
 ## Installation and data

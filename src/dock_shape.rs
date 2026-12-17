@@ -10,8 +10,8 @@ use windows::{
 };
 
 const K: f32 = 0.552_284_8;
-pub(super) const INK: u32 = 0xff1b1e25;
-pub(super) const EDGE: u32 = 0xff43464e;
+pub(super) const INK: u32 = 0xff131927;
+pub(super) const EDGE: u32 = 0x1cdeeeff;
 
 pub(super) fn color(argb: u32) -> windows::UI::Color {
     windows::UI::Color {
@@ -72,27 +72,53 @@ struct Profile {
 }
 
 impl Profile {
-    // Horizontal coordinates of these knots stay fixed across all hover
-    // positions. A fast sweep lowers the old shoulder and raises the new
-    // one in phase with the icons, including when several slots are skipped.
+    // A round cap with a horizontal tangent at the apex and both shoulders.
+    // Returning the derivative too keeps adjacent Bezier segments tangent.
     fn arch(self, x: f32) -> (f32, f32) {
         let Some(crown) = self.icon.filter(|_| self.panel.is_none()) else {
             return (0., 0.);
         };
-        let dx = x - crown.center;
-        let taper = 21. + crown.roundness;
-        let top = 9. - 5.5 * crown.roundness;
-        let t = ((dx.abs() - top) / taper).clamp(0., 1.);
+        let radius = 30. - 4.5 * crown.roundness;
+        let t = ((x - crown.center) / radius).clamp(-1., 1.);
+        let k = 1. - t * t;
         let height = 7. - 0.55 * crown.roundness;
-        (
-            -height * (1. - t * t * (3. - 2. * t)),
-            dx.signum() * height * 6. * t * (1. - t) / taper,
-        )
+        (-height * k * k, 4. * height * t * k / radius)
+    }
+    // Interpolating two fixed outlines alone would flatten the crown into
+    // two smaller humps. Move the crest through the gap and retain just
+    // enough lift under each icon while their scale animations settle.
+    fn sweep(self, next: Self, a: Crown, b: Crown, t: f32) -> Contour {
+        let between = Self {
+            icon: Some(Crown {
+                center: a.center + (b.center - a.center) * t,
+                roundness: a.roundness + (b.roundness - a.roundness) * t,
+            }),
+            ..self
+        };
+        // Icon scaling settles a little ahead of the travelling outline.
+        let scale = t * (2. - t);
+        self.contour(|x| {
+            let (y, dy) = between.arch(x);
+            let (start, ds) = self.arch(x);
+            let (end, de) = next.arch(x);
+            let support = 0.9 * (start + (end - start) * scale);
+            let slope = 0.9 * (ds + (de - ds) * scale);
+            // Smooth maximum with a matching tangent at the join.
+            let top = -(y.powi(4) + support.powi(4)).sqrt().sqrt();
+            if top < -0.0001 {
+                (
+                    top,
+                    (y.powi(3) * dy + support.powi(3) * slope) / top.powi(3),
+                )
+            } else {
+                (0., 0.)
+            }
+        })
     }
     // The lower corners travel out together with the upper corners.
     // A compact arch and a full page have the same cubic topology even
     // mid-reversal, so the compositor can always start at the current pose.
-    fn side(self, dir: f32) -> (Vector2, [Curve; 3]) {
+    fn side(self, dir: f32, arch: &impl Fn(f32) -> (f32, f32)) -> (Vector2, [Curve; 3]) {
         let (edge, r, top, slope, flare) = if let Some(sheet) = self.panel {
             let a = sheet.rect;
             let edge = if dir < 0. { a.x } else { a.x + a.w };
@@ -103,7 +129,7 @@ impl Profile {
             } else {
                 self.w
             };
-            let (lift, slope) = self.arch(edge - dir * self.radius);
+            let (lift, slope) = arch(edge - dir * self.radius);
             (edge, self.radius, lift, slope, -lift * 0.115)
         };
         let x = edge + dir * flare;
@@ -121,8 +147,11 @@ impl Profile {
         (start, [base, line(lower, upper), crown])
     }
     fn outline(self) -> Contour {
-        let (start, l) = self.side(-1.);
-        let (other, r) = self.side(1.);
+        self.contour(|x| self.arch(x))
+    }
+    fn contour(self, arch: impl Fn(f32) -> (f32, f32)) -> Contour {
+        let (start, l) = self.side(-1., &arch);
+        let (other, r) = self.side(1., &arch);
         let left = l[2][2];
         let right = r[2][2];
         let n = ((self.w - 2. * self.radius) / 5.).ceil().max(1.) as usize;
@@ -130,14 +159,14 @@ impl Profile {
         curves.extend(l);
         let dx = (right.X - left.X) / n as f32;
         let mut p = left;
-        let mut slope = self.arch(left.X).1;
+        let mut slope = arch(left.X).1;
         for i in 1..=n {
             let x = if i == n {
                 right.X
             } else {
                 left.X + dx * i as f32
             };
-            let (y, d) = self.arch(x);
+            let (y, d) = arch(x);
             let q = v(x, self.panel.map_or(y, |s| s.rect.y));
             curves.push([
                 v(p.X + dx / 3., p.Y + slope * dx / 3.),
@@ -222,9 +251,9 @@ impl Pill {
         path.SetPath(&profile.outline().path()?)?;
         let art = comp.CreateShapeVisual()?;
         let fill = comp.CreateSpriteShapeWithGeometry(&path)?;
-        fill.SetFillBrush(&comp.CreateColorBrushWithColor(color(INK))?)?;
-        fill.SetStrokeBrush(&comp.CreateColorBrushWithColor(color(EDGE))?)?;
-        fill.SetStrokeThickness(0.85)?;
+        fill.SetFillBrush(&nightfall::finish(comp, false)?)?;
+        fill.SetStrokeBrush(&nightfall::finish(comp, true)?)?;
+        fill.SetStrokeThickness(0.74)?;
         art.Shapes()?.Append(&fill)?;
         parent.Children()?.InsertAtBottom(&art)?;
         let pill = Self {
@@ -292,16 +321,33 @@ impl Pill {
             path.StopAnimation(h!("Path"))?;
             return path.SetPath(&target);
         }
-        let ease = if resize || next.panel.is_some() || old.panel.is_some() {
-            Scene::dock_curve(comp, duration)?
-        } else {
-            comp.CreateCubicBezierEasingFunction(v(0.19, 0.83), v(0.20, 1.))?
-        };
         // An implicit first frame picks up the actual presentation value on
         // direction changes. There is no animation clock on the UI thread.
         let a = comp.CreatePathKeyFrameAnimation()?;
         a.SetDuration(ms(duration))?;
-        a.InsertKeyFrameWithEasingFunction(1., &target, &ease)?;
+        if let Some((from, to)) = old.icon.zip(next.icon).filter(|(from, to)| {
+            old.panel.is_none() && next.panel.is_none() && from.center != to.center
+        }) {
+            // Keep the first frame implicit even on a rapid reversal.
+            // One extra path suffices for a single slot, three for skips.
+            let skip = (to.center - from.center).abs() > 33.;
+            let travel = comp.CreateCubicBezierEasingFunction(v(0.27, 0.32), v(0.61, 0.76))?;
+            for (t, time) in [(0.25, 0.12), (0.5, 0.26), (0.75, 0.45)] {
+                if skip || t == 0.5 {
+                    let key = old.sweep(next, from, to, t).path()?;
+                    a.InsertKeyFrameWithEasingFunction(time, &key, &travel)?;
+                }
+            }
+            let settle = comp.CreateCubicBezierEasingFunction(v(0.17, 0.59), v(0.35, 1.))?;
+            a.InsertKeyFrameWithEasingFunction(1., &target, &settle)?;
+        } else {
+            let ease = if resize || next.panel.is_some() || old.panel.is_some() {
+                Scene::dock_curve(comp, duration)?
+            } else {
+                comp.CreateCubicBezierEasingFunction(v(0.19, 0.83), v(0.20, 1.))?
+            };
+            a.InsertKeyFrameWithEasingFunction(1., &target, &ease)?;
+        }
         self.path.borrow().StartAnimation(h!("Path"), &a)
     }
     pub(super) fn resize(&self, comp: &Compositor, visible: f32, duration: i64) -> Result<()> {
@@ -325,9 +371,14 @@ impl Pill {
             return self.compact.SetOpacity(target);
         }
         let fade = comp.CreateScalarKeyFrameAnimation()?;
-        fade.SetDuration(ms(if show { duration } else { duration * 3 / 10 }))?;
+        fade.SetDuration(ms(if show {
+            duration
+        } else {
+            (duration / 8).min(82)
+        }))?;
         let ease = if show {
-            comp.CreateCubicBezierEasingFunction(v(0.60, 0.01), v(0.65, 0.45))?
+            fade.InsertKeyFrame(0.78, 0.)?;
+            comp.CreateCubicBezierEasingFunction(v(0.36, 0.), v(0.62, 1.))?
         } else {
             comp.CreateCubicBezierEasingFunction(v(0.30, 0.12), v(0.52, 1.))?
         };
@@ -430,6 +481,13 @@ impl Scene {
     pub fn sheet(&self, area: Box2, r: f32) -> Result<Layer> {
         let mut layer = self.texture(area, 0., 1., None)?;
         layer.radius = r;
+        if let Some(brush) = &self.tint {
+            let light = self.comp.CreateSpriteVisual()?;
+            light.SetSize(v(area.w, area.h))?;
+            light.SetBrush(brush)?;
+            light.SetOpacity(0.135)?;
+            layer.node.Children()?.InsertAtBottom(&light)?;
+        }
         self.add_edges(&mut layer)?;
         Ok(layer)
     }
@@ -458,6 +516,9 @@ impl Scene {
         self.bind(l, source, duration)?;
         if !self.motion {
             return Ok(());
+        }
+        if !l.marks.is_empty() && opening.is_none() {
+            return self.travel(l, start, duration, true);
         }
         self.fit_page(l, start, duration, true)?;
         if opening.is_some() {
@@ -523,7 +584,11 @@ impl Scene {
                     p.visible,
                     p.h,
                 );
-                self.fit_page(l, dest, duration, false)?;
+                if l.marks.is_empty() {
+                    self.fit_page(l, dest, duration, false)?;
+                } else {
+                    self.travel(l, dest, duration, false)?;
+                }
             }
         }
         pill.close(&self.comp, duration)?;
@@ -641,6 +706,51 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+    #[test]
+    fn traveling_arch_covers_square_icons_and_badges_at_keyframes() {
+        let l = Layout::new(1440., 810., Mode::Bar);
+        for (start, end) in [(0, 1), (2, 3), (3, 2), (9, 8), (8, 9), (2, 7), (9, 1)] {
+            let p = profile(l, Some(start));
+            let q = profile(l, Some(end));
+            for (t, f) in [(0.25, 0.50), (0.5, 0.81), (0.75, 0.94)] {
+                if start.abs_diff(end) == 1 && t != 0.5 {
+                    continue;
+                }
+                let key = p.sweep(q, p.icon.unwrap(), q.icon.unwrap(), t);
+                let shape = sample(&key, &key, 1.);
+                // f is the progress of the scale easing at the path keyframe.
+                for i in [start, end] {
+                    let (a, ka) = l.icon_pose(i, Some(start));
+                    let (b, kb) = l.icon_pose(i, Some(end));
+                    let k = ka + (kb - ka) * f;
+                    let x = a.x + (b.x - a.x) * f + 14. - l.apps.x;
+                    let y = a.y + (b.y - a.y) * f + 28. - l.apps.y;
+                    for (u, h) in [(-12., 26.), (12., 26.), (7.5, 27.), (9.6, 26.6)] {
+                        assert!(
+                            inside(&shape, x + u * k, y - h * k - 1.),
+                            "icon {i}, {start} -> {end}, phase {t}, point {u} {h}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+    #[test]
+    fn crest_is_rounded_and_travels_between_the_icons() {
+        let l = Layout::new(1440., 810., Mode::Bar);
+        for (start, end) in [(0, 1), (1, 0), (2, 3), (9, 8), (2, 6), (7, 1)] {
+            let p = profile(l, Some(start));
+            let q = profile(l, Some(end));
+            let a = p.icon.unwrap();
+            let b = q.icon.unwrap();
+            assert!(p.arch(a.center).0 < p.arch(a.center + 4.).0);
+            let middle = p.sweep(q, a, b, 0.5);
+            let points = sample(&middle, &middle, 1.);
+            let top = points.iter().min_by(|a, b| a.Y.total_cmp(&b.Y)).unwrap();
+            assert!((top.X - (a.center + b.center) / 2.).abs() < 1.);
+            assert!(top.Y < -6.8 && top.Y > -8.);
         }
     }
     #[test]

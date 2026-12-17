@@ -1,7 +1,6 @@
-//! Route a bare left or right Windows key tap to the launcher.
+//! Route Win+Tab to Workspace and optionally a bare Windows tap to Home.
 //!
-//! The shell still sees normal modifier downs and every shortcut. We keep
-//! only a pending Windows-key side and whether it became a chord. No key
+//! The shell still sees ordinary modifier downs and unrelated chords. No key
 //! history, character translation, app injection or system settings changes.
 use std::{
     cell::Cell,
@@ -17,6 +16,7 @@ use windows::Win32::{
 };
 
 pub const TOGGLE: u32 = WM_APP + 5;
+pub const WORKSPACE: u32 = WM_APP + 106;
 const MARK: usize = 0x474C_494E_5457_494E;
 const MASK: VIRTUAL_KEY = VIRTUAL_KEY(0xE8);
 pub static ENABLED: AtomicBool = AtomicBool::new(false);
@@ -97,6 +97,34 @@ pub fn shell_shortcut(key: VIRTUAL_KEY, shift: bool) -> bool {
         sent == batch.len()
     }
 }
+// Only a plain Win+Tab chord is claimed. Let shifted shortcuts through,
+// pair the swallowed down/up and ignore hardware key repeats.
+#[derive(Default, Copy, Clone)]
+struct Switch {
+    tab: bool,
+    mask: u16,
+}
+impl Switch {
+    fn event(&mut self, key: u16, down: bool, win: u16, active: bool) -> (bool, bool) {
+        if key != VK_TAB.0 {
+            return (false, false);
+        }
+        if self.tab {
+            self.tab = down;
+            return (true, false);
+        }
+        if active && win != 0 && down {
+            self.tab = true;
+            self.mask = win;
+            return (true, true);
+        }
+        (false, false)
+    }
+}
+thread_local! {
+    static SWITCH:Cell<Switch>=const{Cell::new(Switch{tab:false,mask:0})};
+}
+
 unsafe extern "system" fn tap(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
     if code == HC_ACTION as i32 {
         let data = &*(l.0 as *const KBDLLHOOKSTRUCT);
@@ -104,27 +132,46 @@ unsafe extern "system" fn tap(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
             let vk = data.vkCode as u16;
             let down = matches!(w.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
             let mut tap = STATE.get();
-            if tap.held != 0 || vk == VK_LWIN.0 || vk == VK_RWIN.0 {
-                let active = ENABLED.load(Ordering::Relaxed)
-                    && !crate::shell::HIDDEN.load(Ordering::Relaxed);
-                let modifier = !active
-                    || ((vk == VK_LWIN.0 || vk == VK_RWIN.0)
-                        && [VK_CONTROL, VK_MENU, VK_SHIFT]
-                            .iter()
-                            .any(|k| GetAsyncKeyState(k.0 as i32) < 0));
-                let solo = tap.event(vk, down, modifier);
+            let win = vk == VK_LWIN.0 || vk == VK_RWIN.0;
+            if tap.held != 0 || win || vk == VK_TAB.0 {
+                let active = !crate::shell::HIDDEN.load(Ordering::Relaxed);
+                let modified = (win || vk == VK_TAB.0)
+                    && [VK_CONTROL, VK_MENU, VK_SHIFT]
+                        .iter()
+                        .any(|k| GetAsyncKeyState(k.0 as i32) < 0);
+                let mut switch = SWITCH.get();
+                let (claim, send) = switch.event(vk, down, tap.held, active && !modified);
+                let solo = tap.event(
+                    vk,
+                    down,
+                    !active || modified || !ENABLED.load(Ordering::Relaxed),
+                );
                 STATE.set(tap);
-                if solo {
-                    // Mask the lone modifier before releasing it. The reserved
-                    // no-op key generates no text. Fall through to Windows if
-                    // input is restricted (for example over an elevated app).
+                if claim {
+                    if !send
+                        || PostMessageW(Some(TARGET.get()), WORKSPACE, WPARAM(0), LPARAM(0)).is_ok()
+                    {
+                        SWITCH.set(switch);
+                        return LRESULT(1);
+                    }
+                }
+                let mask = win && !down && switch.mask == vk;
+                if mask {
+                    switch.mask = 0;
+                    SWITCH.set(switch);
+                }
+                if solo || mask {
+                    // Explorer saw the Win down but not the consumed Tab.
+                    // Mask Start, then pass the corresponding release once.
                     let seq = [
                         input(MASK, KEYBD_EVENT_FLAGS(0)),
                         input(MASK, KEYEVENTF_KEYUP),
                         input(VIRTUAL_KEY(vk), KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP),
                     ];
                     if SendInput(&seq, size_of::<INPUT>() as i32) == seq.len() as u32 {
-                        let _ = PostMessageW(Some(TARGET.get()), TOGGLE, WPARAM(0), LPARAM(0));
+                        if solo && !mask {
+                            let _ = PostMessageW(Some(TARGET.get()), TOGGLE, WPARAM(0), LPARAM(0));
+                        }
                         return LRESULT(1);
                     }
                 }
@@ -133,7 +180,6 @@ unsafe extern "system" fn tap(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
     }
     CallNextHookEx(None, code, w, l)
 }
-
 pub struct Router(u32);
 impl Router {
     pub fn install(hwnd: HWND) -> Option<Self> {
@@ -172,6 +218,20 @@ impl Drop for Router {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn workspace_once_per_press() {
+        for win in [VK_LWIN.0, VK_RWIN.0] {
+            let mut s = Switch::default();
+            let tab = VK_TAB.0;
+            assert_eq!(s.event(tab, true, 0, true), (false, false));
+            assert_eq!(s.event(tab, true, win, false), (false, false));
+            assert_eq!(s.event(tab, true, win, true), (true, true));
+            assert_eq!(s.event(tab, true, win, true), (true, false));
+            assert_eq!(s.event(tab, false, 0, false), (true, false));
+            assert_eq!(s.event(tab, false, 0, true), (false, false));
+            assert_eq!(s.event(tab, true, win, true), (true, true));
+        }
+    }
     #[test]
     fn both_windows_keys_and_repeat() {
         for k in [VK_LWIN.0, VK_RWIN.0] {

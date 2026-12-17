@@ -1,11 +1,11 @@
-//! A short-lived mirror of new Windows toasts. No history file, no scraping
+//! A bounded, in-memory queue of new Windows toasts. No history file, no scraping
 //! other windows, and no removal or modification of Notification Center items.
 use crate::{
     paint::Picture,
     shell::{self, Update},
 };
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet, VecDeque},
     sync::{
         atomic::Ordering,
         mpsc::{self, Receiver, RecvTimeoutError, Sender},
@@ -42,6 +42,7 @@ pub enum Access {
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub struct Stamp(pub u32, pub i64);
+pub const CAPACITY: usize = 32;
 pub struct Notice {
     pub id: Option<Stamp>,
     pub app: String,
@@ -145,6 +146,8 @@ pub fn accepting() -> bool {
 struct Feed {
     seen: Option<HashSet<Stamp>>,
     issued: HashSet<Stamp>,
+    // Retain only stamps, never message content, across shell regrouping.
+    recent: VecDeque<Stamp>,
 }
 #[derive(Debug, PartialEq)]
 enum Delta {
@@ -154,22 +157,31 @@ enum Delta {
 impl Feed {
     fn compare(&mut self, snapshot: HashSet<Stamp>, now: i64, allow: bool) -> Vec<Delta> {
         let prev = self.seen.replace(snapshot);
-        let Some(last) = prev else { return Vec::new() };
+        // Remember recent baseline stamps as well. Windows can regroup a
+        // toast a moment after Focus ends or the listener reconnects.
+        let allow = allow && prev.is_some();
+        let last = prev.unwrap_or_default();
         let fresh = self.seen.as_ref().unwrap();
         let mut changes = Vec::new();
-        if allow {
-            let next = fresh
-                .difference(&last)
-                .filter(|key| (-10_000_000..=90_000_000).contains(&now.saturating_sub(key.1)))
-                .max_by_key(|n| (n.1, n.0))
-                .copied();
-            if let Some(id) = next {
+        let mut arrivals: Vec<_> = fresh
+            .difference(&last)
+            .filter(|key| (-10_000_000..=90_000_000).contains(&now.saturating_sub(key.1)))
+            .filter(|key| !self.recent.contains(key))
+            .copied()
+            .collect();
+        arrivals.sort_unstable_by_key(|id| (id.1, id.0));
+        for id in arrivals {
+            if self.recent.len() == 2 * CAPACITY {
+                self.recent.pop_front();
+            }
+            self.recent.push_back(id);
+            if allow && changes.len() < CAPACITY {
                 self.issued.insert(id);
                 changes.push(Delta::Show(id));
             }
         }
-        // Today may still be holding the first alert when a newer one is
-        // waiting for the pill. A withdrawal must reach either of them.
+        // This signal only prompts a privacy check in the UI. A shell
+        // withdrawal never acknowledges Glint's copy of an unread message.
         self.issued.retain(|id| {
             let keep = allow && fresh.contains(id);
             if !keep {
@@ -181,25 +193,21 @@ impl Feed {
     }
     fn scan(&mut self, l: &Listener) -> Result<Vec<Update>> {
         let list = l.GetNotificationsAsync(NotificationKinds::Toast)?.join()?;
-        let mut keys = HashSet::with_capacity(list.Size()? as usize);
+        // Use the actual snapshot, since the OS may already have removed or
+        // replaced a notification by the time a second lookup would run.
+        let mut items = HashMap::with_capacity(list.Size()? as usize);
         for n in list {
             if let (Ok(id), Ok(t)) = (n.Id(), n.CreationTime()) {
-                keys.insert(Stamp(id, t.UniversalTime));
+                items.insert(Stamp(id, t.UniversalTime), n);
             }
         }
         Ok(self
-            .compare(keys, now_ticks(), accepting())
+            .compare(items.keys().copied().collect(), now_ticks(), accepting())
             .into_iter()
             .filter_map(|change| match change {
-                Delta::Show(id) => {
-                    let notice = l.GetNotification(id.0).and_then(|n| {
-                        if n.CreationTime()?.UniversalTime != id.1 {
-                            return Err(Error::from(windows::Win32::Foundation::E_ABORT));
-                        }
-                        Notice::from_toast(&n, id)
-                    });
-                    notice.ok().map(Update::Toast)
-                }
+                Delta::Show(id) => Notice::from_toast(items.get(&id)?, id)
+                    .ok()
+                    .map(Update::Toast),
                 Delta::Withdraw(id) => Some(Update::Withdraw(id)),
             })
             .collect())
@@ -208,6 +216,7 @@ impl Feed {
 #[derive(Clone, Copy)]
 enum Command {
     Enabled(bool),
+    Focused(bool),
     Refresh,
     Lost,
     Stop,
@@ -288,6 +297,9 @@ impl Client {
     pub fn switch(&self, enabled: bool) {
         let _ = self.0.send(Command::Enabled(enabled));
     }
+    pub fn focused(&self, focused: bool) {
+        let _ = self.0.send(Command::Focused(focused));
+    }
     /// Called on Glint's STA only in response to the user's menu choice.
     pub fn request(&self) -> Result<()> {
         let tx = self.0.clone();
@@ -320,6 +332,7 @@ fn watch(
     post: impl Fn(Update) -> bool,
 ) {
     let mut status = Access::Checking;
+    let mut focused = false;
     let mut feed = Feed::default();
     let mut listener = None;
     let mut subscription = None;
@@ -363,9 +376,9 @@ fn watch(
             }
         }
         if enabled && status == Access::Ready {
-            if shell::HIDDEN.load(Ordering::Relaxed) {
+            if focused || shell::HIDDEN.load(Ordering::Relaxed) {
                 feed = Feed::default();
-                timeout = seconds(3);
+                timeout = seconds(if focused { 45 } else { 3 });
             } else if let Some(l) = &listener {
                 // Keep a slow recovery check for missed signals. Falling back
                 // to regular polling is necessary only if both listeners fail.
@@ -417,6 +430,14 @@ fn watch(
                             enabled = on;
                             feed = Feed::default();
                         }
+                        Command::Focused(on) => {
+                            // No notification payload reads during Focus. The
+                            // first snapshot after it ends is a fresh baseline.
+                            if focused != on {
+                                focused = on;
+                                feed = Feed::default();
+                            }
+                        }
                         Command::Refresh => {}
                         Command::Lost => {
                             hint = None;
@@ -445,15 +466,49 @@ mod tests {
         let b = Stamp(2, now - 220);
         let c = Stamp(3, now - 100);
         assert!(f.compare([a].into(), now, true).is_empty());
-        assert_eq!(f.compare([a, b, c].into(), now, true), [Delta::Show(c)]);
+        assert_eq!(
+            f.compare([a, b, c].into(), now, true),
+            [Delta::Show(b), Delta::Show(c)]
+        );
         assert!(f.compare([b, c].into(), now, true).is_empty());
         assert_eq!(f.compare([b].into(), now, true), [Delta::Withdraw(c)]);
-        assert!(f.compare([b, a].into(), now, false).is_empty());
+        assert_eq!(f.compare([b, a].into(), now, false), [Delta::Withdraw(b)]);
         assert!(f.compare([a, b].into(), now, true).is_empty());
         assert!(f
             .compare([a, b, c].into(), now + 100_000_000, true)
             .is_empty());
     }
+    #[test]
+    fn bursts_are_fifo_and_regrouped_or_suppressed_messages_do_not_replay() {
+        let mut f = Feed::default();
+        let a = Stamp(8, 31);
+        let b = Stamp(1, 35);
+        let c = Stamp(2, 35);
+        let quiet = Stamp(4, 40);
+        assert!(f.compare([].into(), 25, true).is_empty());
+        assert_eq!(
+            f.compare([c, a, b].into(), 36, true),
+            [Delta::Show(a), Delta::Show(b), Delta::Show(c)]
+        );
+        f.compare([].into(), 38, true);
+        assert!(f.compare([quiet].into(), 41, false).is_empty());
+        f.compare([].into(), 42, true);
+        assert!(f.compare([quiet, a, b, c].into(), 43, true).is_empty());
+    }
+    #[test]
+    fn first_snapshot_and_large_bursts_never_flood_the_ui() {
+        let mut f = Feed::default();
+        let baseline = Stamp(1, 50);
+        assert!(f.compare([baseline].into(), 51, true).is_empty());
+        assert!(f.compare([].into(), 52, true).is_empty());
+        assert!(f.compare([baseline].into(), 53, true).is_empty());
+        let many = (0..100).map(|n| Stamp(n, 60)).collect();
+        let delta = f.compare(many, 61, true);
+        assert_eq!(delta.len(), CAPACITY);
+        assert_eq!(delta[0], Delta::Show(Stamp(0, 60)));
+        assert_eq!(f.recent.len(), 2 * CAPACITY);
+    }
+
     #[test]
     fn held_and_waiting_alerts_can_be_withdrawn_independently() {
         let mut f = Feed::default();

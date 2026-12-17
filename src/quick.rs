@@ -109,6 +109,7 @@ pub fn alias(route: &str, q: &str) -> bool {
             "share files",
         ],
         Some(Main) => &["controls", "control center", "quick settings"],
+        None if route == "glint:widgets" => &["widget", "widgets", "desktop widgets"],
         _ => &[],
     };
     q.len() >= 2 && terms.iter().any(|s| s.starts_with(q))
@@ -321,6 +322,11 @@ mod tests {
     #[test]
     fn search_routes_and_page_stack() {
         assert!(alias("glint:wifi", "wifi"));
+        assert!(alias("glint:widgets", "widgets"));
+        assert_eq!(
+            crate::desktop::Tool::route("glint:widgets"),
+            Some(crate::desktop::Tool::Gallery)
+        );
         assert!(alias("glint:sound", "microphone"));
         assert!(alias("glint:display", "screen"));
         assert_eq!(Page::route("glint:mixer").unwrap().back(), Some(Sound));

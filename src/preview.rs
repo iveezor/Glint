@@ -143,7 +143,7 @@ impl Footprint {
         }
     }
     pub(super) fn has(self, x: f32, y: f32) -> bool {
-        self.frame.round_hit(x, y, 18.) || self.gap.has(x, y)
+        self.frame.round_hit(x, y, PREVIEW_RADIUS) || self.gap.has(x, y)
     }
 }
 pub(super) fn projection(
@@ -324,7 +324,7 @@ impl Peek {
         Footprint::new(self.frame, self.source)
     }
     pub(super) fn hit(&self, x: f32, y: f32) -> Option<Action> {
-        self.frame.round_hit(x, y, 18.).then(|| {
+        self.frame.round_hit(x, y, PREVIEW_RADIUS).then(|| {
             self.cards
                 .iter()
                 .rev()

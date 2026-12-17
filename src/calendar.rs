@@ -95,6 +95,9 @@ impl Date {
             Change::Today => now.into(),
         }
     }
+    fn is_today(self, visible: Date, today: Date) -> bool {
+        self == today && self.year == visible.year && self.month == visible.month
+    }
     fn month_name(self) -> &'static str {
         MONTHS[(self.month - 1) as usize]
     }
@@ -119,7 +122,6 @@ pub fn draw(c: &Canvas, s: &State, h: &mut Hits) {
         2.. => format!("In {delta} days"),
         _ => format!("{} days ago", -delta),
     };
-    c.bold(&s.clock(), b(22., 11., 111., 43.), 27, WHITE);
     c.text(
         &format!(
             "{}, {} {}",
@@ -168,10 +170,10 @@ pub fn draw(c: &Canvas, s: &State, h: &mut Hits) {
             39.,
         );
         let disk = b(r.x + 3., r.y + 2.5, 34., 34.);
-        let col = if d == date {
+        let col = if d.is_today(date, today) {
             c.fill(disk, 17., 0xff97ccff);
             0xff0b2948
-        } else if d == today {
+        } else if !s.browsing_month && d == date {
             c.border(disk, 17., 0xff8bd4ff, 1.3);
             0xffabe1ff
         } else if d.month != date.month {
@@ -182,18 +184,28 @@ pub fn draw(c: &Canvas, s: &State, h: &mut Hits) {
         c.mid(&d.day.to_string(), r, 14, col);
         h.push((r, Action::Date(Change::Pick(d))));
     }
-    c.bold(
-        &format!(
-            "{}  {} {}",
-            DAYS[(date.serial() % 7) as usize],
-            date.month_name(),
-            date.day
-        ),
-        b(23., 403., 221., 33.),
-        14,
-        WHITE,
-    );
-    c.right(&sub, b(244., 403., 119., 33.), 13, DIM);
+    if s.browsing_month {
+        c.text("Choose a day", b(23., 403., 266., 33.), 14, DIM);
+        c.right(
+            &format!("{} days", date.length()),
+            b(266., 403., 97., 33.),
+            13,
+            FAINT,
+        );
+    } else {
+        c.bold(
+            &format!(
+                "{}  {} {}",
+                DAYS[(date.serial() % 7) as usize],
+                date.month_name(),
+                date.day
+            ),
+            b(23., 403., 221., 33.),
+            14,
+            WHITE,
+        );
+        c.right(&sub, b(244., 403., 119., 33.), 13, DIM);
+    }
     let row = b(14., 445., 360., 75.);
     tile_surface(c, row, 18.);
     for (i, (g, name, col, a)) in [
@@ -234,6 +246,21 @@ mod tests {
     use super::*;
     fn d(year: i32, month: i32, day: i32) -> Date {
         Date { year, month, day }
+    }
+    #[test]
+    fn browsing_months_never_moves_today() {
+        let today = d(2026, 12, 17);
+        for step in -13..=13 {
+            let view = today.month(step);
+            let active: Vec<_> = view
+                .cells()
+                .into_iter()
+                .flatten()
+                .filter(|x| x.is_today(view, today))
+                .collect();
+            assert_eq!(active, if step == 0 { vec![today] } else { vec![] });
+        }
+        assert!(!d(2027, 1, 1).is_today(today, d(2027, 1, 1)));
     }
     #[test]
     fn leap_years_and_month_ends() {

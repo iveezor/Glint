@@ -72,11 +72,20 @@ pub fn app_icon(c: &Canvas, s: &State, i: usize) {
     }
 }
 pub fn running(c: &Canvas, s: &State, layout: Layout) {
+    running_at(c, s, layout, |i| i);
+}
+pub fn running_at(c: &Canvas, s: &State, layout: Layout, slot_for: impl Fn(usize) -> usize) {
+    // A single divider is meaningful only while all pins precede live apps.
+    let divided = s.groups.iter().enumerate().all(|(i, group)| {
+        let pinned = group.catalog().is_some_and(|n| s.dock.contains(&n));
+        pinned == (slot_for(i + 1) <= s.dock.len())
+    });
     for (i, group) in s.groups.iter().enumerate() {
-        let slot = layout.icon(i + 1);
+        let index = slot_for(i + 1);
+        let slot = layout.icon(index);
         let x = slot.x - layout.apps.x;
         let y = slot.y - layout.apps.y + 5.;
-        if i == s.dock.len() && (i + 1) % layout.cols != 0 {
+        if divided && !s.dock.is_empty() && index == s.dock.len() + 1 && index % layout.cols != 0 {
             c.line(x, y + 8., x, y + 27., 0x48ffffff, 0.7);
         }
         if !group.wins.is_empty() {
@@ -128,8 +137,12 @@ pub fn battery_cell(c: &Canvas, cx: f32, cy: f32, power: u8, ac: bool) {
         c.bolt(cx, cy, 0xff102217, 0xffc3f6d9);
     }
 }
-fn art(c: &Canvas, s: &State, a: Box2) {
-    let radius = if a.w <= 36. { a.w * 0.5 } else { a.w * 0.23 };
+pub fn art(c: &Canvas, s: &State, a: Box2) {
+    let radius = if a.w <= 36. {
+        a.w * 0.4375
+    } else {
+        a.w * 0.279
+    };
     if s.song.art.w > 0 {
         c.rounded_image(&s.song.art, a, radius);
         c.border(
@@ -140,64 +153,42 @@ fn art(c: &Canvas, s: &State, a: Box2) {
         );
         return;
     }
-    c.gradient(
-        a,
-        radius,
-        &[(0., 0xfffdd69b), (0.43, 0xffdd784a), (1., 0xff56213e)],
-    );
-    let r = a.w * 0.21;
-    c.fill(
-        b(a.x + a.w * 0.5 - r, a.y + a.h * 0.5 - r, r * 2., r * 2.),
-        r,
-        0xffffe4ab,
-    );
-    for (n, h) in [0.38, 0.5, 0.72, 0.51, 0.21, 0.3, 0.72].iter().enumerate() {
-        let x = a.x + 0.192 * a.w + n as f32 * a.w * 0.092;
-        c.fill(
-            b(
-                x,
-                a.y + a.h * (0.807 - h * 0.42),
-                a.w * 0.065,
-                h * 0.42 * a.h,
-            ),
-            a.w * 0.03,
-            0xff532940,
-        );
-    }
+    // No invented album cover for players that do not supply a thumbnail.
+    c.gradient(a, radius, &[(0., 0xff394d69), (1., 0xff2a3046)]);
+    c.sym("\u{e8d6}", a, (a.w * 0.44) as u8, 0xffc5e4ff);
 }
 pub fn media(c: &Canvas, s: &State) {
+    if crate::focus::active(s) {
+        return crate::focus::draw(c, s);
+    }
     if s.welcome {
         c.mid(&greeting(s), b(12., 0., c.w - 24., 41.), 15, WHITE);
         return;
     }
+    let center = b(12., 0., c.w - 24., 41.);
+    if s.finished {
+        c.mid("Time’s up", center, 15, WHITE);
+        return;
+    }
+    if let Some(time) = s.remaining() {
+        c.mid(&format!("{time} remaining"), center, 15, WHITE);
+        return;
+    }
+    if s.song.title.is_empty() {
+        let date = s.date();
+        let width = c.label_width(&date, 14).ceil().min(c.w - 85.);
+        let x = (c.w - 54. - width) * 0.5;
+        c.bold("Today", b(x, 0., 48., 41.), 15, WHITE);
+        c.text(&date, b(x + 54., 0., width + 5., 41.), 14, DIM);
+        return;
+    }
     art(c, s, b(5., 5., 32., 32.));
-    let timer = s.remaining();
-    let title = if s.finished {
-        "Time’s up"
-    } else if let Some(ref time) = timer {
-        time
-    } else if !s.song.title.is_empty() {
-        &s.song.title
-    } else {
-        "Today"
-    };
-    c.bold(title, b(48., 0., 226., 41.), 15, WHITE);
-    if s.song.title.is_empty() && timer.is_none() && !s.finished {
-        c.text(&s.date(), b(102., 0., 180., 41.), 14, DIM);
+    c.bold(&s.song.title, b(48., 0., c.w - 98., 41.), 15, WHITE);
+    if !s.song.playing {
+        c.sym("\u{e769}", b(c.w - 41., 0., 24., 41.), 13, DIM);
+        return;
     }
-    if timer.is_some() && !s.finished {
-        c.text("remaining", b(104., 0., 147., 41.), 14, DIM);
-    }
-    for (i, height) in [6., 12., 18., 9., 14., 6.].iter().enumerate() {
-        let h = if s.song.playing {
-            *height
-        } else {
-            if i == 2 || i == 4 {
-                8.
-            } else {
-                4.
-            }
-        };
+    for (i, h) in [6., 12., 18., 9., 14., 6.].into_iter().enumerate() {
         c.fill(
             b(c.w - 41. + i as f32 * 4.4, (42. - h) * 0.5, 2.2, h),
             1.1,
@@ -205,7 +196,7 @@ pub fn media(c: &Canvas, s: &State) {
         );
     }
 }
-fn graph(c: &Canvas, s: &State, a: Box2, col: u32, stroke: f32) {
+pub fn graph(c: &Canvas, s: &State, a: Box2, col: u32, stroke: f32) {
     let large = a.w > 100.;
     if large {
         for y in [0., 0.5, 1.] {
@@ -239,7 +230,7 @@ pub fn cpu(c: &Canvas, s: &State) {
 pub fn desk(c: &Canvas) {
     c.sym("\u{e7c4}", b(3., 0., 33., 35.), 17, WHITE);
     c.line(36., 10., 36., 25., 0x32ffffff, 0.8);
-    c.fill(b(40., 4., 36., 27.), 13.5, 0xff33465d);
+    c.fill(b(40., 4., 36., 27.), 13.5, 0xff293950);
     c.sym("\u{e770}", b(39., 1., 38., 32.), 16, WHITE);
 }
 pub fn panel(c: &Canvas, s: &State, hit: &mut Hits) {
@@ -249,6 +240,7 @@ pub fn panel(c: &Canvas, s: &State, hit: &mut Hits) {
         Mode::Home | Mode::All => unreachable!("launcher has retained artwork"),
         Mode::Search => search(c, s, hit),
         Mode::Day => day(c, s, hit),
+        Mode::Workspace => crate::workspace::draw(c, s, hit),
     }
     if !s.note.is_empty() {
         c.fill(b(24., c.h - 65., c.w - 48., 45.), 13., 0xff4d3520);
@@ -524,9 +516,10 @@ fn tile(
 ) {
     tile_surface(c, a, 16.);
     button(c, s, hit, a, act, 16.);
-    c.sym(glyph, b(a.x + 10., a.y + 6., 22., 24.), 15, 0xffb7dfff);
-    c.bold(label, b(a.x + 36., a.y + 5., a.w - 44., 25.), 13, DIM);
-    c.bold(value, b(a.x + 14., a.y + 29., a.w - 26., 30.), 15, WHITE);
+    let y = a.y + (a.h - 65.) * 0.5;
+    c.sym(glyph, b(a.x + 10., y + 6., 22., 24.), 15, 0xffb7dfff);
+    c.bold(label, b(a.x + 36., y + 5., a.w - 44., 25.), 13, DIM);
+    c.bold(value, b(a.x + 14., y + 29., a.w - 26., 30.), 15, WHITE);
 }
 pub(crate) fn greeting(s: &State) -> String {
     let hour = s.now.wHour;
@@ -543,94 +536,187 @@ pub(crate) fn greeting(s: &State) -> String {
         format!("Good {part}, {}", s.name)
     }
 }
-fn day(c: &Canvas, s: &State, hit: &mut Hits) {
-    let t = s.now;
-    c.bold(&greeting(s), b(21., 12., 270., 30.), 19, WHITE);
-    c.text(&s.date(), b(21., 40., 249., 20.), 14, DIM);
-    c.mid(&s.clock(), b(296., 13., 101., 46.), 25, WHITE);
-    let info = b(17., 73., 382., 49.);
-    tile_surface(c, info, 15.);
-    if let Some(n) = &s.toast {
-        crate::banner::detail(c, n, info, hit);
+fn day_progress(c: &Canvas, s: &State, card: Box2) {
+    let minutes = s.now.wHour * 60 + s.now.wMinute;
+    let left = 1440 - minutes;
+    let compact = s.toast.is_some();
+    let y = if compact { card.y + 9. } else { card.y + 8. };
+    let label = if s.finished {
+        "Time’s up".to_owned()
+    } else if left < 60 {
+        format!("{left}m left today")
     } else {
-        button(c, s, hit, info, Activity, 15.);
-        c.sym("\u{e950}", b(27., 75., 30., 44.), 21, BLUE);
-        c.bold(
-            if s.finished {
-                "Time’s up"
-            } else {
-                "System activity"
-            },
-            b(68., 76., 236., 22.),
-            14,
-            WHITE,
-        );
-        c.text(
-            &format!(
-                "{}% CPU   ·   {:.1} of {:.1} GiB in use",
-                s.stats.cpu, s.stats.used, s.stats.total
-            ),
-            b(68., 96., 278., 20.),
-            13,
-            DIM,
-        );
-        graph(c, s, b(327., 84., 51., 22.), BLUE, 1.6);
-    }
-    art(c, s, b(18., 135., 61., 61.));
-    let playing = !s.song.title.is_empty();
-    c.bold(
-        if playing {
-            &s.song.title
-        } else {
-            "Now playing"
-        },
-        b(90., 132., 163., 24.),
-        16,
-        WHITE,
-    );
-    c.text(
-        if playing {
-            &s.song.artist
-        } else {
-            "No active session"
-        },
-        b(90., 155., 158., 21.),
-        13,
+        format!("{}h {:02}m left today", left / 60, left % 60)
+    };
+    c.bold(&label, b(34., y, 244., 25.), 17, WHITE);
+    c.right(
+        &format!("{}% elapsed", u32::from(minutes) * 100 / 1440),
+        b(274., y, 108., 25.),
+        14,
         DIM,
     );
-    let duration = |n: i64| format!("{}:{:02}", n / 60, n % 60);
-    c.text(&duration(s.song.pos), b(90., 178., 44., 18.), 11, DIM);
-    c.text(&duration(s.song.len), b(211., 178., 42., 18.), 11, DIM);
-    c.fill(b(126., 185., 78., 5.), 2.5, HOVER);
-    let pct = (s.song.pos as f32 / s.song.len.max(1) as f32).clamp(0., 1.);
-    if pct > 0. {
-        c.fill(b(126., 185., 78. * pct, 5.), 2.5, WHITE);
-    }
-    for (i, g) in [
-        "\u{e892}",
-        if s.song.playing {
-            "\u{e769}"
+    let top = if compact { card.y + 43. } else { card.y + 41. };
+    let height = if compact { 12. } else { 18. };
+    for hour in 0..24 {
+        let x = 34. + hour as f32 * 14.6;
+        let col = if hour < s.now.wHour {
+            BLUE
+        } else if hour == s.now.wHour {
+            GOLD
         } else {
-            "\u{e768}"
-        },
+            0x23ffffff
+        };
+        c.fill(b(x, top, 11.5, height), 4., col);
+    }
+    if !compact {
+        c.text("Midnight", b(34., top + 9. + height, 81., 24.), 12, DIM);
+        c.mid("Noon", b(156., top + 9. + height, 104., 24.), 12, DIM);
+        c.right("Midnight", b(299., top + 9. + height, 83., 24.), 12, DIM);
+    }
+}
+
+fn track_time(secs: i64) -> String {
+    if secs >= 3600 {
+        format!("{}:{:02}:{:02}", secs / 3600, (secs / 60) % 60, secs % 60)
+    } else {
+        format!("{}:{:02}", secs / 60, secs % 60)
+    }
+}
+
+// The backdrop and title move independently from the dock into this card.
+// Text, icons and the timeline are always rasterized at the display scale.
+pub fn player_card(compact: bool) -> Box2 {
+    if compact {
+        b(17., 130., 382., 71.)
+    } else {
+        b(17., 73., 382., 100.)
+    }
+}
+pub fn player_title(compact: bool) -> Box2 {
+    let card = player_card(compact);
+    b(
+        card.x + 17.,
+        card.y + if compact { 5. } else { 9. },
+        201.,
+        if compact { 24. } else { 25.5 },
+    )
+}
+pub fn player_backdrop(c: &Canvas, s: &State, r: Box2) {
+    if s.song.backdrop.w > 0 {
+        c.cover_image(&s.song.backdrop, r, 17.);
+    } else {
+        c.gradient(r, 17., &[(0., 0xff2a405b), (1., 0xff1e2a3d)]);
+        c.reflection(r, 17., (r.w * 0.84, 0.), (180., 94.), 0x316ab0ea);
+    }
+    c.gradient(
+        r,
+        17.,
+        &[(0., 0x09131e2b), (0.57, 0x22101826), (1., 0x58080f1e)],
+    );
+    c.border(inset(r, 0.45), 16.55, 0x23e5f3ff, 0.9);
+}
+fn player(c: &Canvas, s: &State, card: Box2, hit: &mut Hits) {
+    let compact = s.toast.is_some();
+    let song = &s.song;
+    let title = player_title(compact);
+    let caption = if !song.artist.is_empty() {
+        song.artist.as_str()
+    } else if song.playing {
+        "Now playing"
+    } else {
+        "Paused"
+    };
+    let label = 0xffe0e9f4;
+    c.text(
+        caption,
+        b(title.x, title.y + title.h - 1., title.w, 21.),
+        14,
+        label,
+    );
+    let controls_y = card.y + if compact { 6. } else { 11. };
+    for (i, glyph) in [
+        "\u{e892}",
+        if song.playing { "\u{e769}" } else { "\u{e768}" },
         "\u{e893}",
     ]
     .iter()
     .enumerate()
     {
-        let a = b(254. + i as f32 * 48., 144., 43., 43.);
-        if playing {
-            button(c, s, hit, a, Media(i as i8 - 1), 18.);
-        }
-        c.sym(g, a, 21, if playing { WHITE } else { FAINT });
+        let a = b(241. + i as f32 * 51., controls_y, 44., 44.);
+        c.sym(glyph, a, if i == 1 { 21 } else { 18 }, WHITE);
+        button(c, s, hit, a, Media(i as i8 - 1), 16.);
     }
+    let x = title.x;
+    let width = card.w - 34.;
+    let top = card.y + if compact { 55. } else { 64. };
+    if song.len > 0 {
+        let ratio = (song.pos as f32 / song.len as f32).clamp(0., 1.);
+        c.fill(b(x, top, width, 3.5), 1.75, 0x45e0edff);
+        if ratio > 0. {
+            c.fill(b(x, top, (width * ratio).max(3.5), 3.5), 1.75, 0xffd8efff);
+        }
+        if !compact {
+            c.text(
+                &track_time(song.pos.clamp(0, song.len)),
+                b(x, top + 7., 150., 20.),
+                12,
+                label,
+            );
+            c.right(
+                &track_time(song.len),
+                b(x + width - 150., top + 7., 150., 20.),
+                12,
+                label,
+            );
+        }
+    } else if !compact {
+        c.line(x, top, x + width, top, 0x33e0edff, 1.);
+        c.fill(
+            b(x, top + 14., 6., 6.),
+            3.,
+            if song.playing { 0xff9de5ce } else { label },
+        );
+        c.text(
+            if song.playing { "Playing" } else { "Paused" },
+            b(x + 14., top + 7., 150., 20.),
+            12,
+            label,
+        );
+    }
+}
+
+fn day(c: &Canvas, s: &State, hit: &mut Hits) {
+    let t = s.now;
+    c.bold(&greeting(s), b(21., 12., 270., 30.), 19, WHITE);
+    c.text(&s.date(), b(21., 40., 249., 20.), 14, DIM);
+    c.mid(&s.clock(), b(296., 13., 101., 46.), 25, WHITE);
+    if let Some(n) = &s.toast {
+        let info = b(17., 73., 382., 49.);
+        tile_surface(c, info, 15.);
+        crate::banner::detail(c, n, info, hit);
+    }
+    let compact = s.toast.is_some();
+    let card = player_card(compact);
+    if s.song.title.is_empty() {
+        tile_surface(c, card, 17.);
+        day_progress(c, s, card);
+    } else {
+        player(c, s, card, hit);
+    }
+    let row = |x: f32, index: f32| {
+        if compact {
+            b(x, 210. + 74. * index, 187., 65.)
+        } else {
+            b(x, 183. + 83. * index, 187., 73.)
+        }
+    };
     let remaining = s.remaining().unwrap_or_default();
     let active = |time| s.timer.is_some_and(|(_, d)| d == time);
     tile(
         c,
         s,
         hit,
-        b(17., 210., 187., 65.),
+        row(17., 0.),
         "\u{e916}",
         "Timer",
         if active(300) {
@@ -644,7 +730,7 @@ fn day(c: &Canvas, s: &State, hit: &mut Hits) {
         c,
         s,
         hit,
-        b(212., 210., 187., 65.),
+        row(212., 0.),
         "\u{ea8f}",
         "Focus",
         if active(1500) {
@@ -662,7 +748,7 @@ fn day(c: &Canvas, s: &State, hit: &mut Hits) {
         c,
         s,
         hit,
-        b(17., 283., 187., 65.),
+        row(17., 1.),
         "\u{e8b7}",
         "Recent",
         label,
@@ -676,17 +762,17 @@ fn day(c: &Canvas, s: &State, hit: &mut Hits) {
         c,
         s,
         hit,
-        b(212., 283., 187., 65.),
+        row(212., 1.),
         "\u{e737}",
         "Workspace",
         &format!("{} open windows", s.wins.len()),
-        Desktop(crate::desktop::Tool::TaskView),
+        Workspace,
     );
     tile(
         c,
         s,
         hit,
-        b(17., 356., 187., 65.),
+        row(17., 2.),
         "\u{e73e}",
         "To do",
         &format!("{} remaining", s.tasks.len()),
@@ -696,7 +782,7 @@ fn day(c: &Canvas, s: &State, hit: &mut Hits) {
         c,
         s,
         hit,
-        b(212., 356., 187., 65.),
+        row(212., 2.),
         "\u{e713}",
         "Personalize",
         "Taskbar settings",
@@ -773,8 +859,6 @@ pub fn system(c: &Canvas, s: &State, hit: &mut Hits) {
     let stat = &s.stats;
     tile_surface(c, stat_cards()[0], 15.);
     c.bold("CPU", b(31., 70., 93., 21.), 14, DIM);
-    c.bold(&format!("{}%", stat.cpu), b(31., 89., 100., 52.), 32, WHITE);
-    graph(c, s, b(143., 80., 218., 51.), BLUE, 2.);
     tile_surface(c, stat_cards()[1], 15.);
     c.bold("Memory", b(31., 171., 106., 28.), 14, DIM);
     c.mid(

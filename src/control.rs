@@ -50,22 +50,29 @@ impl App {
         Ok(())
     }
     pub fn query_devices(&mut self) {
+        self.query_selected(false);
+    }
+    pub(crate) fn query_selected(&mut self, only_widgets: bool) {
         let show = self.in_controls();
+        let interest = self.widget_interest();
         let q = &self.s.quick;
         if let Some(d) = &mut self.devices {
             if self.drag.is_none() {
-                d.audio(show, show && q.page == Mixer, false, None);
-                if show && q.page == Main {
+                let mixer = show && q.page == Mixer || interest & (1 << 15) != 0;
+                if !only_widgets || show || mixer || interest & (1 << 13) != 0 {
+                    d.audio(show || mixer, mixer, false, None);
+                }
+                if show && q.page == Main || interest & (1 << 14) != 0 {
                     d.light(None, false);
                 }
             }
             if q.changing.is_none() {
-                // Only query connected accessories on demand. No discovery while tucked.
-                let detail = show
-                    && (q.page == Bluetooth
-                        || (q.page == Main
-                            && q.last_devices.is_none_or(|t| t.elapsed().as_secs() >= 12)));
-                d.wireless(detail);
+                let detail = show && q.page == Bluetooth
+                    || ((show && q.page == Main || interest & (1 << 21) != 0)
+                        && q.last_devices.is_none_or(|t| t.elapsed().as_secs() >= 12));
+                if !only_widgets || show || interest & (3 << 20) != 0 {
+                    d.wireless(detail);
+                }
             }
         }
     }
@@ -76,6 +83,7 @@ impl App {
     }
     pub fn device_updates(&mut self) -> Result<()> {
         let mut tray = false;
+        let mut changed = 0;
         let mut redraw = false;
         let mut note = None;
         let mut refresh = false;
@@ -96,6 +104,9 @@ impl App {
                     if !mixer {
                         sound.apps = std::mem::take(&mut q.sound.apps);
                     }
+                    if sound.output != q.sound.output || !q.sound_ready {
+                        changed |= 1 << 13;
+                    }
                     tray |= sound.output != q.sound.output;
                     let mic_changed = sound.mic != q.sound.mic;
                     let apps_changed = if !mixer {
@@ -103,6 +114,9 @@ impl App {
                     } else {
                         sound.apps != q.sound.apps || !q.mixer_ready
                     };
+                    if apps_changed {
+                        changed |= 1 << 15;
+                    }
                     redraw |= match q.page {
                         Sound => tray || mic_changed || !q.sound_ready,
                         Main => tray || !q.sound_ready,
@@ -121,7 +135,10 @@ impl App {
                     {
                         continue;
                     }
-                    redraw |= q.page == Main && (q.light != level || !q.light_ready);
+                    if q.light != level || !q.light_ready {
+                        changed |= 1 << 14;
+                        redraw |= q.page == Main;
+                    }
                     q.light = level;
                     q.light_ready = true;
                 }
@@ -162,6 +179,7 @@ impl App {
                         }
                     }
                     if q.wireless != state {
+                        changed |= 3 << 20;
                         tray = true;
                         redraw |= matches!(q.page, Main | Wifi | Bluetooth | Networks);
                         q.wireless = state;
@@ -192,6 +210,7 @@ impl App {
                 }
             }
         }
+        self.repaint_widgets(changed);
         if tray {
             self.paint_status()?;
         }
@@ -222,7 +241,7 @@ impl App {
         self.query_devices();
         Ok(())
     }
-    fn edit(&mut self, ch: Channel, edit: Edit) -> Result<()> {
+    pub(crate) fn edit(&mut self, ch: Channel, edit: Edit) -> Result<()> {
         let q = &mut self.s.quick;
         let before = panel::sound_icon(q);
         let streaming = self.drag.is_some();
@@ -256,6 +275,7 @@ impl App {
         if ch == Channel::Output && before != panel::sound_icon(q) {
             self.paint_status()?;
         }
+        self.repaint_widgets(7 << 13);
         if matches!(edit, Edit::Mute(_)) {
             return self.paint_controls(false);
         }
@@ -335,7 +355,14 @@ impl App {
         self.paint_controls(true)
     }
     pub fn phone_update(&mut self) -> Result<()> {
+        let status = self.s.quick.phone.widget_status();
+        let transfer = self.s.quick.phone.widget_transfer();
         let transition = self.s.quick.phone.refresh();
+        if status != self.s.quick.phone.widget_status()
+            || transfer != self.s.quick.phone.widget_transfer()
+        {
+            self.repaint_widgets(1 << 23);
+        }
         if transition {
             self.paint_status()?;
         }
@@ -351,6 +378,7 @@ impl App {
                 let before = self.s.quick.phone.active();
                 self.s.quick.phone.tap(self.v.hwnd, action, self.s.demo);
                 let changed = before != self.s.quick.phone.active();
+                self.repaint_widgets(1 << 23);
                 if changed {
                     self.paint_status()?;
                 }

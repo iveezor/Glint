@@ -20,7 +20,7 @@ pub struct Grid {
 }
 impl Grid {
     pub fn build(scene: &Scene, s: &State, bounds: Box2, all: bool) -> Result<Self> {
-        let frame = scene.sheet(bounds, 24.)?;
+        let frame = scene.sheet(bounds, PANEL_RADIUS)?;
         scene.remove(&frame);
         let mut hits = vec![];
         scene.paint(&frame, |c| ui::home(c, s, &mut hits, all))?;

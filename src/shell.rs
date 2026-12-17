@@ -1,9 +1,8 @@
 //! Local shell integration. The launcher key handler is isolated in winkey.rs.
 use super::paint::{Box2, Picture};
-use std::{env, fs, path::PathBuf, sync::mpsc, time::Duration};
+use std::{env, fs, path::PathBuf, sync::mpsc};
 use windows::{
     core::*,
-    Media::Control::*,
     Storage::Streams::*,
     Win32::{
         Foundation::*,
@@ -14,6 +13,9 @@ use windows::{
         UI::{Shell::*, WindowsAndMessaging::*},
     },
 };
+
+mod media;
+pub use media::{control, Music};
 
 pub const READY: u32 = WM_APP + 1;
 pub static HIDDEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -391,47 +393,18 @@ pub fn workers(
     });
     if !demo {
         std::thread::spawn(move || unsafe {
-            let _ = RoInitialize(RO_INIT_MULTITHREADED);
-            if let Ok(manager) = GlobalSystemMediaTransportControlsSessionManager::RequestAsync()
-                .and_then(|a| a.join())
-            {
-                let mut last = Music::default();
-                loop {
-                    if HIDDEN.load(std::sync::atomic::Ordering::Relaxed) {
-                        std::thread::sleep(Duration::from_secs(4));
-                        continue;
-                    }
-                    let now = music(&manager, &last).unwrap_or_default();
-                    if now != last {
-                        last = now.clone();
-                        if tx.send(Update::Music(now)).is_err() {
-                            break;
-                        }
-                        let _ = PostMessageW(Some(HWND(h as _)), READY, WPARAM(0), LPARAM(0));
-                    }
-                    std::thread::sleep(Duration::from_secs(4));
-                }
+            if RoInitialize(RO_INIT_MULTITHREADED).is_ok() {
+                media::run(h, tx);
+                RoUninitialize();
             }
-            RoUninitialize();
         });
     }
     (rx, request, listener)
 }
-#[derive(Clone, PartialEq, Default)]
-pub struct Music {
-    pub title: String,
-    pub artist: String,
-    pub playing: bool,
-    pub art: Picture,
-    pub pos: i64,
-    pub len: i64,
-}
-unsafe fn cover(
-    props: &GlobalSystemMediaTransportControlsSessionMediaProperties,
-) -> Result<Picture> {
-    read_art(&props.Thumbnail()?)
-}
 pub unsafe fn read_art(reference: &IRandomAccessStreamReference) -> Result<Picture> {
+    read_art_at(reference, 128)
+}
+unsafe fn read_art_at(reference: &IRandomAccessStreamReference, size: u32) -> Result<Picture> {
     let stream = reference.OpenReadAsync()?.join()?;
     let n = stream.Size()?;
     if n == 0 || n > 6 * 1024 * 1024 {
@@ -469,7 +442,7 @@ pub unsafe fn read_art(reference: &IRandomAccessStreamReference) -> Result<Pictu
             Height: side as i32,
         },
     )?;
-    scale.Initialize(&crop, 128, 128, WICBitmapInterpolationModeFant)?;
+    scale.Initialize(&crop, size, size, WICBitmapInterpolationModeFant)?;
     let conv = factory.CreateFormatConverter()?;
     conv.Initialize(
         &scale,
@@ -480,58 +453,12 @@ pub unsafe fn read_art(reference: &IRandomAccessStreamReference) -> Result<Pictu
         WICBitmapPaletteTypeCustom,
     )?;
     let mut pic = Picture {
-        w: 128,
-        h: 128,
-        data: vec![0u8; 128 * 128 * 4],
+        w: size,
+        h: size,
+        data: vec![0u8; (size * size * 4) as usize],
     };
-    conv.CopyPixels(std::ptr::null(), 512, &mut pic.data)?;
+    conv.CopyPixels(std::ptr::null(), size * 4, &mut pic.data)?;
     Ok(pic)
-}
-unsafe fn music(
-    manager: &GlobalSystemMediaTransportControlsSessionManager,
-    last: &Music,
-) -> Result<Music> {
-    let session = manager.GetCurrentSession()?;
-    let meta = session.TryGetMediaPropertiesAsync()?.join()?;
-    let title = meta.Title()?.to_string();
-    let artist = meta.Artist()?.to_string();
-    let playing = session.GetPlaybackInfo()?.PlaybackStatus()?
-        == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing;
-    let art = if title == last.title && artist == last.artist {
-        last.art.clone()
-    } else {
-        cover(&meta).unwrap_or_default()
-    };
-    let (mut pos, mut len) = (0, 0);
-    if let Ok(t) = session.GetTimelineProperties() {
-        pos = t.Position()?.Duration / 10_000_000;
-        len = t.EndTime()?.Duration / 10_000_000;
-    }
-    Ok(Music {
-        title,
-        artist,
-        playing,
-        art,
-        pos,
-        len,
-    })
-}
-pub fn control(action: i8) {
-    std::thread::spawn(move || unsafe {
-        let _ = RoInitialize(RO_INIT_MULTITHREADED);
-        if let Ok(session) = GlobalSystemMediaTransportControlsSessionManager::RequestAsync()
-            .and_then(|a| a.join())
-            .and_then(|m| m.GetCurrentSession())
-        {
-            let _ = match action {
-                -1 => session.TrySkipPreviousAsync(),
-                1 => session.TrySkipNextAsync(),
-                _ => session.TryTogglePlayPauseAsync(),
-            }
-            .and_then(|op| op.join());
-        }
-        RoUninitialize();
-    });
 }
 pub fn launch(path: &str) -> bool {
     unsafe {

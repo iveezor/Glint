@@ -94,16 +94,40 @@ fn gradient(scene: &Scene, stops: &[(f32, u32)]) -> Result<CompositionSurfaceBru
     brush.SetStretch(CompositionStretch::Fill)?;
     Ok(brush)
 }
-fn blur(scene: &Scene, source: &CompositionBrush) -> Result<CompositionMaskBrush> {
+fn gaussian(
+    scene: &Scene,
+    source: &CompositionBrush,
+    sigma: f32,
+) -> Result<CompositionEffectBrush> {
     let comp = &scene.comp;
     let input = CompositionEffectSourceParameter::Create(h!("Desktop"))?;
     let effect: IGraphicsEffect = Gaussian {
         input: input.cast()?,
-        sigma: (9. * scene.scale).clamp(5., 24.),
+        sigma,
     }
     .into();
     let ink = comp.CreateEffectFactory(&effect)?.CreateBrush()?;
     ink.SetSourceParameter(h!("Desktop"), source)?;
+    Ok(ink)
+}
+// A low-opacity sample of the real desktop under the expanded contour. The
+// native gradient also works alone when Windows transparency is unavailable.
+pub(super) unsafe fn panel_light(scene: &Scene, dock: HWND) -> Result<CompositionEffectBrush> {
+    DwmSetWindowAttribute(
+        dock,
+        DWMWA_USE_HOSTBACKDROPBRUSH,
+        (&1u32 as *const u32).cast(),
+        4,
+    )?;
+    let host = scene
+        .comp
+        .CreateHostBackdropBrush()?
+        .cast::<CompositionBrush>()?;
+    gaussian(scene, &host, (20. * scene.scale).clamp(10., 40.))
+}
+fn blur(scene: &Scene, source: &CompositionBrush) -> Result<CompositionMaskBrush> {
+    let comp = &scene.comp;
+    let ink = gaussian(scene, source, (9. * scene.scale).clamp(5., 24.))?;
     let blend = comp.CreateMaskBrush()?;
     blend.SetSource(&ink)?;
     blend.SetMask(&gradient(scene, MASK)?)?;

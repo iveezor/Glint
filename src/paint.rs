@@ -15,6 +15,9 @@ pub use preview_plate::Plate;
 mod clock_pill;
 #[path = "dock_shape.rs"]
 mod dock_shape;
+#[path = "nightfall.rs"]
+mod nightfall;
+pub use nightfall::{Detail, PANEL_RADIUS};
 #[path = "page_edges.rs"]
 mod page_edges;
 pub use clock_pill::ClockPill;
@@ -46,17 +49,19 @@ use windows_numerics::{Matrix3x2, Vector2, Vector3};
 // Motion is shared by the outline, its clip and the adjacent dock
 // controls. The opening settles fractionally past full size. A close
 // decelerates into the exact resting circle without ever inverting it.
-pub const OPEN_MAIN: i64 = 274;
-pub const OPEN_PANEL: i64 = 236;
-pub const SWITCH_PAGE: i64 = 150;
-pub const CLOSE_PANEL: i64 = 194;
-pub const WHITE: u32 = 0xfffafafa;
-pub const DIM: u32 = 0xffbbc2cf;
+pub const PREVIEW_RADIUS: f32 = 25.;
+pub const OPEN_MAIN: i64 = 230;
+pub const OPEN_TODAY: i64 = 565;
+pub const OPEN_PANEL: i64 = 530;
+pub const SWITCH_PAGE: i64 = 132;
+pub const CLOSE_PANEL: i64 = 415;
+pub const WHITE: u32 = 0xfffafbfd;
+pub const DIM: u32 = 0xffbec4d6;
 pub const FAINT: u32 = 0xff9ea8b9;
-pub const GOLD: u32 = 0xffffc267;
-pub const BLUE: u32 = 0xff73bdff;
-pub const TILE: u32 = 0x0fffffff;
-pub const HOVER: u32 = 0x1fffffff;
+pub const GOLD: u32 = 0xffffba8e;
+pub const BLUE: u32 = 0xffa7ccff;
+pub const TILE: u32 = 0x16eef3ff;
+pub const HOVER: u32 = 0x17f1f6ff;
 
 #[derive(Clone, Default, PartialEq)]
 pub struct Picture {
@@ -270,6 +275,7 @@ pub struct Scene {
     veil: Option<backdrop::Veil>,
     pub comp: Compositor,
     edges: Option<CompositionNineGridBrush>,
+    tint: Option<CompositionEffectBrush>,
     dev: CompositionGraphicsDevice,
     _target: DesktopWindowTarget,
     root: ContainerVisual,
@@ -282,13 +288,14 @@ pub struct Scene {
 #[derive(Clone)]
 pub struct Layer {
     skin: Option<Rc<dock_shape::Pill>>,
+    marks: Vec<nightfall::Mark>,
     join: RefCell<Option<Rc<dock_shape::Pill>>>,
     edge: Option<SpriteVisual>,
     pub content: SpriteVisual,
     density: f32,
     pub node: SpriteVisual,
     mask: Option<CompositionRoundedRectangleGeometry>,
-    radius: f32,
+    pub(crate) radius: f32,
     surface: CompositionDrawingSurface,
     pub bounds: Box2,
 }
@@ -308,7 +315,7 @@ impl Rollover {
             R: 255,
             G: 255,
             B: 255,
-            A: 24,
+            A: 17,
         })?)?;
         node.SetOpacity(0.)?;
         parent.content.Children()?.InsertAtTop(&node)?;
@@ -332,6 +339,8 @@ impl Rollover {
                 85. => 17.,
                 65. => 16.,
                 72. | 55. | 52. | 49. => 15.,
+                73. => 16.,
+                44. if a.w == 44. => 22.,
                 53. if a.w == 56. => 26.5,
                 29. | 36. => a.w.min(a.h) * 0.5,
                 43. => 18.,
@@ -399,6 +408,7 @@ impl Scene {
         let mut scene = Self {
             veil: None,
             edges: None,
+            tint: None,
             comp,
             dev,
             root,
@@ -410,8 +420,34 @@ impl Scene {
             _target: target,
         };
         scene.edges = page_edges::brush(&scene).ok();
+        scene.tint = backdrop::panel_light(&scene, hwnd).ok();
         scene.veil = backdrop::Veil::new(&scene, hwnd).ok();
         Ok(scene)
+    }
+    /// Other native surfaces on this UI thread reuse the dock's graphics
+    /// device. They do not need a second D3D context or the dock's veil.
+    pub unsafe fn widget_scene(&self, hwnd: HWND, scale: f32) -> Result<Scene> {
+        let comp = self.comp.clone();
+        let target = comp
+            .cast::<ICompositorDesktopInterop>()?
+            .CreateDesktopWindowTarget(hwnd, false)?;
+        let root = comp.CreateContainerVisual()?;
+        root.SetScale(xyz(scale, scale, 1.))?;
+        target.SetRoot(&root)?;
+        Ok(Self {
+            veil: None,
+            edges: None,
+            tint: None,
+            comp,
+            dev: self.dev.clone(),
+            _target: target,
+            root,
+            contact: Cell::new(None),
+            text: self.text.clone(),
+            formats: RefCell::new(HashMap::new()),
+            scale,
+            motion: self.motion,
+        })
     }
     pub fn shelve(&self, tucked: bool, immediate: bool) -> Result<()> {
         self.backdrop(!tucked, !immediate || !tucked);
@@ -495,15 +531,11 @@ impl Scene {
                 shape.SetCornerRadius(v(r, r))?;
                 body.SetClip(&self.comp.CreateGeometricClipWithGeometry(&shape)?)?;
                 mask = Some(shape);
-                body.SetBrush(
-                    &self
-                        .comp
-                        .CreateColorBrushWithColor(dock_shape::color(dock_shape::INK))?,
-                )?;
+                body.SetBrush(&nightfall::finish(&self.comp, false)?)?;
             }
             let shadow = self.comp.CreateDropShadow()?;
             shadow.SetBlurRadius(if h > 90. { 20. } else { 10. })?;
-            shadow.SetOpacity(0.34)?;
+            shadow.SetOpacity(0.39)?;
             shadow.SetOffset(xyz(0., 3., 0.))?;
             shadow.SetSourcePolicy(CompositionDropShadowSourcePolicy::InheritFromVisualContent)?;
             node.SetShadow(&shadow)?;
@@ -523,6 +555,7 @@ impl Scene {
         }
         Ok(Layer {
             join: RefCell::new(None),
+            marks: Vec::new(),
             edge: None,
             skin,
             content: ink,
@@ -654,8 +687,9 @@ impl Scene {
     }
     fn dock_curve(comp: &Compositor, duration: i64) -> Result<CubicBezierEasingFunction> {
         let (a, b) = match duration {
-            OPEN_MAIN | OPEN_PANEL => (v(0.23, 0.46), v(0.19, 1.117)),
-            CLOSE_PANEL => (v(0.28, 0.10), v(0.15, 1.)),
+            OPEN_TODAY | OPEN_PANEL => (v(0.24, 0.19), v(0.055, 1.152)),
+            OPEN_MAIN => (v(0.23, 0.46), v(0.19, 1.117)),
+            CLOSE_PANEL => (v(0.238, 0.), v(0.561, 0.979)),
             _ => (v(0.21, 0.62), v(0.22, 1.)),
         };
         comp.CreateCubicBezierEasingFunction(a, b)
@@ -742,6 +776,8 @@ impl Scene {
             mask.SetOffset(v(0., 0.))?;
             mask.SetSize(v(l.bounds.w, l.bounds.h))?;
         }
+        l.content.StopAnimation(h!("Opacity"))?;
+        l.content.SetOpacity(1.)?;
         l.content.StopAnimation(h!("Scale"))?;
         l.content.SetScale(xyz(1., 1., 1.))?;
         l.content.StopAnimation(h!("Offset"))?;
@@ -872,6 +908,9 @@ impl Scene {
     }
     pub fn collapse(&self, l: &Layer, to: Box2) -> Result<()> {
         if self.unbind(l, true)? {
+            if !l.marks.is_empty() || !self.motion {
+                return Ok(());
+            }
             // Fade the contents back into the mask before the compact label
             // returns. Keep the current opacity on an interrupted opening.
             let fade = self.comp.CreateScalarKeyFrameAnimation()?;
@@ -907,10 +946,36 @@ pub fn inset(a: Box2, d: f32) -> Box2 {
     b(a.x + d, a.y + d, a.w - d * 2., a.h - d * 2.)
 }
 pub fn tile_surface(c: &Canvas, a: Box2, r: f32) {
+    let r = r + 1.5;
     c.fill(a, r, TILE);
-    c.border(inset(a, 0.45), r - 0.45, 0x0dffffff, 0.9);
+    c.border(inset(a, 0.35), r - 0.35, 0x04ffffff, 0.7);
 }
 impl Canvas<'_> {
+    /// Fit a live card into the gallery. Preserve the surface atlas offset.
+    pub fn preview(&self, target: Box2, w: f32, h: f32, draw: impl FnOnce(&Canvas)) {
+        unsafe {
+            let mut old = Matrix3x2::default();
+            self.rt.GetTransform(&mut old);
+            let k = (target.w / w).min(target.h / h);
+            let x = target.x + (target.w - w * k) * 0.5;
+            let y = target.y + (target.h - h * k) * 0.5;
+            self.rt.SetTransform(&Matrix3x2 {
+                M11: old.M11 * k,
+                M22: old.M22 * k,
+                M31: old.M31 + old.M11 * x,
+                M32: old.M32 + old.M22 * y,
+                ..Default::default()
+            });
+            draw(&Canvas {
+                rt: self.rt.clone(),
+                brush: self.brush.clone(),
+                scene: self.scene,
+                w,
+                h,
+            });
+            self.rt.SetTransform(&old);
+        }
+    }
     fn brush(&self, color: u32) -> &ID2D1SolidColorBrush {
         unsafe { self.brush.SetColor(&c(color)) };
         &self.brush
@@ -1157,6 +1222,12 @@ impl Canvas<'_> {
         self.rounded_image(p, a, 0.)
     }
     pub fn rounded_image(&self, p: &Picture, a: Box2, r: f32) {
+        self.image_fit(p, a, r, false);
+    }
+    pub fn cover_image(&self, p: &Picture, a: Box2, r: f32) {
+        self.image_fit(p, a, r, true);
+    }
+    fn image_fit(&self, p: &Picture, a: Box2, r: f32, crop: bool) {
         if p.w == 0 || p.h == 0 || p.data.len() != p.w as usize * p.h as usize * 4 {
             return;
         }
@@ -1179,11 +1250,17 @@ impl Canvas<'_> {
                 &props,
             ) {
                 if r > 0. {
+                    let (sx, sy) = (a.w / p.w as f32, a.h / p.h as f32);
+                    let (sx, sy) = if crop {
+                        (sx.max(sy), sx.max(sy))
+                    } else {
+                        (sx, sy)
+                    };
                     let matrix = Matrix3x2 {
-                        M11: a.w / p.w as f32,
-                        M22: a.h / p.h as f32,
-                        M31: a.x,
-                        M32: a.y,
+                        M11: sx,
+                        M22: sy,
+                        M31: a.x + (a.w - sx * p.w as f32) * 0.5,
+                        M32: a.y + (a.h - sy * p.h as f32) * 0.5,
                         ..Default::default()
                     };
                     if let Ok(brush) = self.rt.CreateBitmapBrush(&bitmap, None, None) {

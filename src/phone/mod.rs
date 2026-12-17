@@ -136,6 +136,23 @@ pub struct Phone {
     offset: usize,
 }
 impl Phone {
+    pub fn widget_transfer(&self) -> Option<(u64, u64)> {
+        self.view.progress.as_ref().map(|p| (p.done, p.size))
+    }
+    pub fn widget_status(&self) -> &'static str {
+        match self.view.stage {
+            Stage::Idle => "Link phone",
+            Stage::Starting => "Starting",
+            Stage::Scan => "Scan QR",
+            Stage::Confirm => "Confirm",
+            Stage::Paired => match &self.view.progress {
+                Some(p) if p.receiving => "Receiving",
+                Some(_) => "Sending",
+                None if self.view.online => "Connected",
+                None => "Offline",
+            },
+        }
+    }
     pub fn active(&self) -> bool {
         self.view.stage != Stage::Idle
     }

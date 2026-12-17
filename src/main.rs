@@ -4,6 +4,9 @@ mod audio;
 mod banner;
 mod calendar;
 mod desktop;
+mod dock_drag;
+#[cfg(test)]
+mod nightfall_test;
 mod notifications;
 mod typing;
 use desktop::Tool;
@@ -22,15 +25,21 @@ mod screens;
 mod setup;
 use flyout::{Flyout, Owner};
 use grid::Grid;
+mod focus;
 mod model;
 mod paint;
 mod platform;
 mod preview;
+mod workspace;
 use preview::Peek;
+mod icon_flow;
 mod shell;
 mod taskbar;
 mod ui;
 mod update;
+mod widget_art;
+mod widget_host;
+mod widgets;
 mod winkey;
 use model::*;
 use paint::*;
@@ -77,7 +86,7 @@ thread_local! {static PREVIEW_HIT:std::cell::Cell<Option<preview::Footprint>>=co
 thread_local! {static PREVIOUS:std::cell::Cell<HWND>=const{std::cell::Cell::new(HWND(std::ptr::null_mut()))};}
 thread_local! {static EDIT_HIT:std::cell::Cell<Option<Box2>>=const{std::cell::Cell::new(None)};}
 thread_local! {static LIFTED_HIT:std::cell::Cell<Option<Box2>>=const{std::cell::Cell::new(None)};}
-thread_local! {static HIT:RefCell<(f32,Vec<Box2>)>=const{RefCell::new((1.,Vec::new()))};}
+thread_local! {static HIT:RefCell<(f32,Vec<(Box2,f32)>)>=const{RefCell::new((1.,Vec::new()))};}
 fn point(l: LPARAM) -> (f32, f32) {
     (l.0 as i16 as f32, (l.0 >> 16) as i16 as f32)
 }
@@ -110,13 +119,8 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
             let _ = ScreenToClient(h, &mut p);
             let inside = HIT.with_borrow(|(k, z)| {
                 let (x, y) = (p.x as f32 / k, p.y as f32 / k);
-                z.iter().enumerate().any(|(i, a)| {
-                    if i < 6 {
-                        a.round_hit(x, y, if i == 1 { 21. } else { 17.5 })
-                    } else {
-                        a.round_hit(x, y, 18.)
-                    }
-                }) || PREVIEW_HIT.get().is_some_and(|a| a.has(x, y))
+                z.iter().any(|(a, r)| a.round_hit(x, y, *r))
+                    || PREVIEW_HIT.get().is_some_and(|a| a.has(x, y))
                     || LIFTED_HIT.get().is_some_and(|a| a.has(x, y))
             });
             return LRESULT(if inside {
@@ -288,11 +292,13 @@ impl DayHover {
     }
 }
 struct View {
+    visible_pills: u8,
     arrival: Option<Entrance>,
     scene: Scene,
     tucked: bool,
     dock_hover: [Rollover; 5],
     day_hover: Option<DayHover>,
+    workspace_hover: Option<Rollover>,
     screen: Screen,
     layout: Layout,
     hwnd: HWND,
@@ -344,10 +350,12 @@ impl View {
             Rollover::new(&scene, &desk)?,
         ];
         let mut v = Self {
+            visible_pills: focus::ALL,
             arrival: None,
             tucked: false,
             dock_hover,
             day_hover: None,
+            workspace_hover: None,
             scene,
             screen,
             layout,
@@ -383,6 +391,9 @@ impl View {
         v.scene.paint(&v.cpu, |c| ui::cpu(c, s))?;
         if let Some(n) = &s.toast {
             v.show_banner(n)?;
+        }
+        if focus::active(s) {
+            v.focus_mask(focus::CENTER)?;
         }
         v.region(false);
         Ok(v)
@@ -480,7 +491,14 @@ impl View {
         self.arrange(s, next, true)?;
         if changed {
             self.region(self.scene.motion);
-            self.timer(SETTLED, 220);
+            self.timer(
+                SETTLED,
+                if self.closing.is_some() {
+                    (CLOSE_PANEL + 36) as u32
+                } else {
+                    220
+                },
+            );
         }
         Ok(())
     }
@@ -507,10 +525,12 @@ impl View {
         }
         if reflow {
             self.scene.dock_stack(&self.apps, &self.icons)?;
+            self.focus_reflow()?;
         }
         if next != self.layout {
             let duration = match (self.mode, next.mode) {
                 (Mode::Bar, Mode::Bar) => 178,
+                (Mode::Bar, Mode::Day) => OPEN_TODAY,
                 (Mode::Bar, _) => OPEN_MAIN,
                 (_, Mode::Bar) => CLOSE_PANEL,
                 _ => SWITCH_PAGE,
@@ -555,8 +575,10 @@ impl View {
         let scale = self.screen.scale;
         let mut areas = vec![l.date, l.media, l.apps, l.cpu, l.status, l.desk];
         // The compact hit box ceases to exist while its pill is expanded.
-        // Preserve the first six indices for the per-pill radius test.
-        if self.panel.is_some() {
+        // Carry each layer’s real radius into the native hit test.
+        let mut radii = vec![17.5, 21., 17.5, 17.5, 17.5, 17.5];
+        if let Some(panel) = &self.panel {
+            radii.push(panel.radius);
             areas[1] = Box2::default();
             areas.push(l.main);
         }
@@ -572,6 +594,7 @@ impl View {
                 areas[index] = Box2::default();
             }
             areas.push(f.layer.bounds);
+            radii.push(f.layer.radius);
         }
         self.lifted_hit();
         EDIT_HIT.set((self.mode == Mode::Day && self.fly.is_none()).then(|| {
@@ -581,9 +604,15 @@ impl View {
         // The sliding pills have not reached their hit targets yet. Only the
         // center can be clicked until the two tracks reach their stops.
         let hit = if self.arrival.is_some() {
-            vec![Box2::default(), l.media]
+            vec![(l.media, 21.)]
         } else {
-            areas.clone()
+            areas
+                .iter()
+                .copied()
+                .zip(radii)
+                .enumerate()
+                .filter_map(|(i, p)| (i >= 6 || self.visible_pills & (1u8 << i) != 0).then_some(p))
+                .collect()
         };
         HIT.with_borrow_mut(|z| *z = (scale, hit));
         if let Some(p) = &self.peek {
@@ -689,6 +718,13 @@ impl View {
         }
         Ok(())
     }
+    fn select_workspace(&mut self, action: Action) -> Result<()> {
+        if let Some(light) = &mut self.workspace_hover {
+            let rect = self.hits.iter().find(|h| h.1 == action).map(|h| h.0);
+            light.set(&self.scene, rect)?;
+        }
+        Ok(())
+    }
     fn draw(&mut self, s: &State) -> Result<()> {
         if matches!(self.mode, Mode::Home | Mode::All) {
             let grid = if self.mode == Mode::Home {
@@ -701,17 +737,22 @@ impl View {
             }
             return self.select_grid(s.hot, false);
         }
-        if let Some(l) = &self.panel {
+        if let Some(l) = &mut self.panel {
+            if self.mode == Mode::Day {
+                self.scene.today_details(l, s)?;
+            }
             self.scene.paint(l, |c| ui::panel(c, s, &mut self.hits))?;
+            self.scene.paint_details(l, s)?;
             if let Some(day) = &mut self.day_hover {
                 day.field.render(&self.scene, &s.entry)?;
                 day.select(&self.scene, &self.hits, s.hot)?;
             }
         }
-        Ok(())
+        self.select_workspace(s.hot)
     }
     fn transition(&mut self, s: &State) -> Result<()> {
         self.day_hover = None;
+        self.workspace_hover = None;
         self.drop_peek();
         self.pop_down(false)?;
         self.select_grid(Action::None, false)?;
@@ -721,6 +762,13 @@ impl View {
         let layout = self.layout_for(s.mode, s);
         let to = layout.main;
         let same_owner = self.mode != Mode::Bar && s.mode != Mode::Bar;
+        let opening = if same_owner {
+            SWITCH_PAGE
+        } else if s.mode == Mode::Day {
+            OPEN_TODAY
+        } else {
+            OPEN_MAIN
+        };
         self.hits.clear();
         self.lift(None)?;
         let returning = self.media.bounds;
@@ -767,19 +815,18 @@ impl View {
                 frame.bounds = to;
                 self.panel = Some(frame);
             } else {
-                let body = self.scene.sheet(to, 24.)?;
+                let mut body = self.scene.sheet(to, PANEL_RADIUS)?;
                 if s.mode == Mode::Day {
+                    self.scene.today_details(&mut body, s)?;
                     self.day_hover = Some(DayHover::new(&self.scene, &body)?);
+                } else if s.mode == Mode::Workspace {
+                    self.workspace_hover = Some(Rollover::new(&self.scene, &body)?);
                 }
                 self.panel = Some(body);
             }
             self.mode = s.mode;
             let surface = self.panel.as_ref().unwrap();
-            self.scene.expand(
-                surface,
-                &self.media,
-                if same_owner { SWITCH_PAGE } else { OPEN_MAIN },
-            )?;
+            self.scene.expand(surface, &self.media, opening)?;
             self.draw(s)?;
         } else {
             self.mode = Mode::Bar;
@@ -788,9 +835,9 @@ impl View {
         self.timer(
             SETTLED,
             if s.mode == Mode::Bar {
-                224
+                (CLOSE_PANEL + 36) as u32
             } else {
-                (OPEN_MAIN + 36) as u32
+                (opening + 36) as u32
             },
         );
         Ok(())
@@ -816,7 +863,7 @@ impl View {
             if animated && self.scene.motion {
                 self.scene.collapse(&f.layer, f.origin)?;
                 self.retired = Some(f.layer);
-                self.timer(END_FLY, 215);
+                self.timer(END_FLY, (CLOSE_PANEL + 36) as u32);
             } else {
                 self.scene.remove(&f.layer);
             }
@@ -846,7 +893,7 @@ impl View {
         }
         let anchor = if side == Some(Bay::Status) {
             match owner {
-                Owner::Board => self.layout.tools(),
+                Owner::Board | Owner::Widgets => self.layout.tools(),
                 Owner::Controls => self.layout.quick(),
                 _ => anchor,
             }
@@ -910,7 +957,19 @@ impl View {
                 self.place(next, duration)?;
             }
         }
-        self.timer(SETTLED, (OPEN_PANEL + 32) as u32);
+        self.timer(
+            SETTLED,
+            (self
+                .fly
+                .as_ref()
+                .map_or(OPEN_PANEL, |f| f.duration)
+                .max(if self.closing.is_some() {
+                    CLOSE_PANEL
+                } else {
+                    0
+                })
+                + 36) as u32,
+        );
         self.region(self.scene.motion);
         Ok(())
     }
@@ -1007,7 +1066,11 @@ impl View {
         let old = self.hover;
         self.hover = slot;
         self.lifted_hit();
-        let duration = if slot.is_some() { 80 } else { 112 };
+        let duration = match (old, slot) {
+            (_, None) => 112,
+            (Some(_), Some(_)) => 98,
+            (None, Some(_)) => 80,
+        };
         let center = slot.filter(|i| *i < self.layout.cols).map(|i| Crown {
             center: self.layout.icon(i).x + 16. - self.layout.apps.x,
             roundness: self.roundness.get(i).copied().unwrap_or_default(),
@@ -1074,7 +1137,9 @@ impl View {
                 Action::Desktop(Tool::Month)
             }
         } else if self.panel.is_none() && l.media.has(x, y) {
-            if self.banner.is_some() && banner::dismiss_at(l.media).has(x, y) {
+            if self.visible_pills != focus::ALL {
+                focus::control(x - l.media.x)
+            } else if self.banner.is_some() && banner::dismiss_at(l.media).has(x, y) {
                 Action::HideNotice
             } else {
                 Action::Show(Mode::Day)
@@ -1087,7 +1152,7 @@ impl View {
             Action::Control(Quick::Page(QuickPage::Main))
         } else if l.desk.has(x, y) {
             if x < l.desk.x + 36. {
-                Action::Desktop(Tool::TaskView)
+                Action::Show(Mode::Workspace)
             } else {
                 Action::Desk
             }
@@ -1097,8 +1162,11 @@ impl View {
     }
 }
 struct App {
+    flow: icon_flow::Flow,
+    widgets: widget_host::Host,
+    session_audio: focus::Audio,
     listener: Option<notifications::Client>,
-    pending: Option<(Instant, notifications::Notice)>,
+    pending: std::collections::VecDeque<notifications::Notice>,
     v: View,
     s: State,
     rx: Receiver<shell::Update>,
@@ -1112,6 +1180,8 @@ struct App {
     scanned: Instant,
     devices: Option<devices::Service>,
     drag: Option<control::Drag>,
+    dock_drag: Option<dock_drag::Drag>,
+    suppress_dock_release: bool,
     selecting: bool,
     destination: Option<(usize, Instant)>,
     visit: Option<desktop::TrayVisit>,
@@ -1122,6 +1192,7 @@ struct App {
 }
 impl App {
     fn mode(&mut self, m: Mode) -> Result<()> {
+        self.cancel_dock_drag()?;
         self.end_drag();
         self.surrogate = None;
         self.keyboard_tile = None;
@@ -1208,6 +1279,7 @@ impl App {
         self.v.draw(&self.s)
     }
     fn tasks(&mut self) -> Result<()> {
+        self.repaint_widgets((1 << 8) | (1 << 11));
         if !self.s.demo && !shell::save("today.txt", &self.s.tasks) {
             return self.note("Changes couldn’t be saved");
         }
@@ -1256,6 +1328,7 @@ impl App {
         self.focus();
         self.s.hot = Action::None;
 
+        self.v.select_workspace(Action::None)?;
         if let Some(day) = &mut self.v.day_hover {
             day.select(&self.v.scene, &self.v.hits, Action::None)?;
         }
@@ -1283,7 +1356,7 @@ impl App {
             Action::Run(Target::App(i)) => Owner::App(i),
             Action::Control(_) if self.v.layout.date.has(x, y) => Owner::Date,
             Action::Control(_) | Action::Desktop(Tool::Board) => Owner::Tray,
-            Action::Desktop(Tool::TaskView) => Owner::Desktop,
+            Action::Desktop(Tool::TaskView) | Action::Show(Mode::Workspace) => Owner::Desktop,
             Action::Desktop(Tool::Month) => Owner::Date,
             Action::Activity => Owner::Performance,
             Action::Desk => Owner::Desktop,
@@ -1303,6 +1376,9 @@ impl App {
             return Ok(());
         };
         let origin = f.origin;
+        if matches!(action, Action::WidgetTab(_) | Action::Widget(_)) {
+            return self.act(action);
+        }
         if let Action::Date(change) = action {
             return self.calendar_change(change);
         }
@@ -1334,7 +1410,6 @@ impl App {
             Action::Pin(_)
                 | Action::UndoDock
                 | Action::DefaultDock
-                | Action::Reorder(_, _)
                 | Action::WindowsBar
                 | Action::AutoHide
                 | Action::ToggleNotices
@@ -1423,13 +1498,11 @@ impl App {
             return Ok(());
         }
         match action {
-            Action::Reorder(i, d) => self.s.reorder(i, d),
             Action::Pin(i) => self.s.pin(i),
             Action::DefaultDock => self.s.reset_dock(),
             Action::UndoDock => self.s.undo_dock(),
             _ => return Ok(()),
         }
-        self.s.regroup();
         self.s.ensure_icons();
         self.s.hot = Action::None;
         self.v.dock(&self.s)?;
@@ -1453,13 +1526,17 @@ impl App {
         if self.s.demo {
             return Ok(());
         }
+        if focus::active(&self.s) {
+            self.s.focus(focus::SESSION);
+            self.session_change()?;
+            self.v.cancel(CLOCK);
+        }
         self.v.finish_arrival();
         self.return_tray();
         self.mode(Mode::Bar)?;
         self.v.pop_down(false)?;
         self.v.drop_peek();
-        self.dismiss_notice()?;
-        self.pending = None;
+        self.suspend_notice()?;
         self.v.cancel(EDGE);
         self.v.cancel(POLL);
         self.router.take();
@@ -1471,20 +1548,30 @@ impl App {
         unsafe {
             let _ = ShowWindow(hwnd, SW_HIDE);
         }
+        self.widgets.show(false);
         self.v.scene.backdrop(false, false);
         let outcome = setup::show();
         self.hidden = false;
+        self.widgets.show(true);
+        self.arrange_icons();
+        self.repaint_widgets(u32::MAX);
         shell::HIDDEN.store(false, std::sync::atomic::Ordering::Relaxed);
         self.s.name = setup::display_name();
         self.s.auto_hide = !shell::load("autohide.txt").iter().any(|s| s == "pinned");
         self.s.alerts = shell::load("notifications.txt").iter().any(|s| s == "on");
-        if !shell::load("native-start.txt")
+        if !self.s.alerts {
+            self.pending.clear();
+        }
+        let wants_win = !shell::load("native-start.txt")
             .iter()
-            .any(|s| s == "native")
-        {
+            .any(|v| v == "native");
+        if !self.s.demo {
             self.router = winkey::Router::install(hwnd);
         }
-        winkey::ENABLED.store(self.router.is_some(), std::sync::atomic::Ordering::Relaxed);
+        winkey::ENABLED.store(
+            wants_win && self.router.is_some(),
+            std::sync::atomic::Ordering::Relaxed,
+        );
         if let Some(c) = &self.listener {
             c.switch(self.s.alerts);
         }
@@ -1519,6 +1606,8 @@ impl App {
     fn act(&mut self, a: Action) -> Result<()> {
         match a {
             Action::None => (),
+            Action::WidgetTab(tab) => return self.widget_tab(tab),
+            Action::Widget(id) => return self.toggle_widget(id),
             Action::Setup => return self.rerun_setup(),
             Action::AutoUpdate => {
                 if let Some(enabled) = self.s.auto_update {
@@ -1547,6 +1636,11 @@ impl App {
                 return self.desktop_tool(tool, origin);
             }
             Action::Back => return self.key(27),
+            Action::Show(Mode::Workspace) if self.s.mode == Mode::Workspace => {
+                self.mode(Mode::Bar)?;
+                self.restore_focus();
+            }
+            Action::Show(Mode::Workspace) => return self.act(Action::Workspace),
             Action::Show(m) => {
                 self.mode(m)?;
                 if m == Mode::Bar {
@@ -1556,17 +1650,13 @@ impl App {
             Action::Dismiss => return self.clear_fly(true),
             Action::WinKey => {
                 if self.s.key_available {
-                    if self.router.is_some() {
-                        // Dropping the router unregisters the hook and exits its
-                        // message thread. Native Start needs no background hook.
-                        self.router.take();
-                    } else {
+                    if self.router.is_none() {
                         self.router = winkey::Router::install(self.v.hwnd);
                         if self.router.is_none() {
                             return self.note("Windows key unavailable. Use Ctrl + Alt + Space.");
                         }
                     }
-                    let enabled = self.router.is_some();
+                    let enabled = !winkey::ENABLED.load(std::sync::atomic::Ordering::Relaxed);
                     winkey::ENABLED.store(enabled, std::sync::atomic::Ordering::Relaxed);
                     if !self.s.demo {
                         let _ = shell::save(
@@ -1581,9 +1671,7 @@ impl App {
                 }
             }
             Action::Activity => return self.fly(Owner::Activity, self.v.layout.cpu),
-            Action::Reorder(..) | Action::UndoDock | Action::DefaultDock | Action::Pin(_) => {
-                return self.change_dock(a)
-            }
+            Action::UndoDock | Action::DefaultDock | Action::Pin(_) => return self.change_dock(a),
             Action::Exit => unsafe { PostQuitMessage(0) },
             Action::Lift => {
                 self.s.lifted = !self.s.lifted;
@@ -1643,6 +1731,9 @@ impl App {
                     Target::Window(i) => {
                         let Some(h) = self.s.wins.get(i).filter(|w| w.alive()).map(|w| w.hwnd)
                         else {
+                            if self.s.mode == Mode::Workspace {
+                                self.act(Action::Workspace)?;
+                            }
                             return self.note("That window is no longer open");
                         };
                         self.mode(Mode::Bar)?;
@@ -1756,6 +1847,36 @@ impl App {
                 }
             }
 
+            Action::Workspace if self.s.mode == Mode::Workspace => {
+                self.s.hot = Action::None;
+                self.keyboard_tile = None;
+                self.s.note.clear();
+                if self.s.refresh_windows() {
+                    self.reconcile_windows()?;
+                }
+                self.s.page = self
+                    .s
+                    .page
+                    .clamp(0, workspace::pages(self.s.wins.len()) - 1);
+                return self.v.draw(&self.s);
+            }
+            Action::Workspace => {
+                if self.s.refresh_windows() {
+                    self.reconcile_windows()?;
+                }
+                return self.mode(Mode::Workspace);
+            }
+            Action::Page(step) if self.s.mode == Mode::Workspace => {
+                let count = workspace::pages(self.s.wins.len());
+                if count == 1 {
+                    return Ok(());
+                }
+                self.s.page = (self.s.page + step).rem_euclid(count);
+                self.s.hot = Action::None;
+                self.keyboard_tile = None;
+                self.s.note.clear();
+                return self.v.draw(&self.s);
+            }
             Action::Page(step) if self.s.mode == Mode::Day => {
                 let pages = self.s.tasks.len().div_ceil(3).max(1) as i32;
                 self.s.page = (self.s.task_page() as i32 + step).rem_euclid(pages);
@@ -1789,9 +1910,27 @@ impl App {
                     self.tasks()?;
                 }
             }
+            Action::Soundscape => {
+                if focus::active(&self.s) {
+                    self.s.soundscape = self.s.soundscape.next();
+                    self.focus_audio();
+                    self.v
+                        .scene
+                        .paint(&self.v.media, |c| ui::media(c, &self.s))?;
+                }
+            }
             Action::Focus(n) => {
+                let active = focus::active(&self.s);
                 self.s.focus(n);
-                self.v.timer(CLOCK, 1000);
+                self.repaint_widgets((1 << 9) | (1 << 10));
+                if active != focus::active(&self.s) {
+                    self.session_change()?;
+                }
+                if self.s.timer.is_some() {
+                    self.v.timer(CLOCK, 1000);
+                } else {
+                    self.v.cancel(CLOCK);
+                }
                 self.v
                     .scene
                     .paint(&self.v.media, |c| ui::media(c, &self.s))?;
@@ -1799,21 +1938,25 @@ impl App {
             }
             Action::Media(n) => {
                 if !self.s.demo {
-                    shell::control(n);
-                }
-                if n == 0 {
+                    shell::control(n, &self.s.song);
+                } else if n == 0 {
                     self.s.song.playing = !self.s.song.playing;
+                    self.repaint_widgets(1 << 12);
+                    self.v
+                        .scene
+                        .paint(&self.v.media, |c| ui::media(c, &self.s))?;
                     self.v.draw(&self.s)?;
                 }
             }
             Action::Hide => {
                 self.s.quick.phone.stop();
-                self.pending = None;
-                self.dismiss_notice()?;
-                self.v.clear_banner()?;
+                self.suspend_notice()?;
                 self.mode(Mode::Bar)?;
                 self.v.scene.backdrop(false, false);
                 self.hidden = true;
+                self.widgets.show(false);
+                self.arrange_icons();
+                self.focus_audio();
                 self.taskbar.sync(self.v.hwnd, false);
                 shell::HIDDEN.store(true, std::sync::atomic::Ordering::Relaxed);
                 if let Some(c) = &self.listener {
@@ -1913,10 +2056,56 @@ impl App {
         if let Some(day) = &mut self.v.day_hover {
             return day.select(&self.v.scene, &self.v.hits, a);
         }
+        if self.s.mode == Mode::Workspace {
+            return self.v.select_workspace(a);
+        }
         self.v.draw(&self.s)
     }
     fn key(&mut self, key: u16) -> Result<()> {
-        if self.v.fly.is_none() && matches!(self.s.mode, Mode::Home | Mode::All | Mode::Day) {
+        if self.in_widgets() && matches!(key, 33 | 34 | 37 | 39) {
+            return self.move_widgets(matches!(key, 34 | 39));
+        }
+        if self.v.fly.is_none() && self.s.mode == Mode::Workspace {
+            match key {
+                8 => return self.mode(Mode::Day),
+                27 => {
+                    self.mode(Mode::Bar)?;
+                    self.restore_focus();
+                    return Ok(());
+                }
+                33 | 34 | 37 | 39 => {
+                    return self.act(Action::Page(if matches!(key, 33 | 37) { -1 } else { 1 }))
+                }
+                38 | 40 => {
+                    let entries: Vec<_> = self
+                        .v
+                        .hits
+                        .iter()
+                        .copied()
+                        .filter(|(_, a)| matches!(a, Action::Run(Target::Window(_))))
+                        .collect();
+                    if !entries.is_empty() {
+                        let len = entries.len();
+                        let current = entries.iter().position(|h| h.1 == self.s.hot);
+                        let i = if key == 38 {
+                            (current.unwrap_or(0) + len - 1) % len
+                        } else {
+                            current.map_or(0, |n| (n + 1) % len)
+                        };
+                        self.s.hot = entries[i].1;
+                        self.keyboard_tile = Some(entries[i].0);
+                        return self.v.select_workspace(self.s.hot);
+                    }
+                }
+                _ => (),
+            }
+        }
+        if self.v.fly.is_none()
+            && matches!(
+                self.s.mode,
+                Mode::Home | Mode::All | Mode::Day | Mode::Workspace
+            )
+        {
             if key == VK_TAB.0 && !self.v.hits.is_empty() {
                 let n = self.v.hits.len();
                 let backwards = unsafe { GetKeyState(VK_SHIFT.0 as i32) < 0 };
@@ -1941,6 +2130,9 @@ impl App {
                     self.s.entry.focused = action == Action::Entry;
                     day.field.render(&self.v.scene, &self.s.entry)?;
                     return day.select(&self.v.scene, &self.v.hits, action);
+                }
+                if self.s.mode == Mode::Workspace {
+                    return self.v.select_workspace(action);
                 }
                 return self.v.select_grid(action, false);
             }
@@ -2182,8 +2374,12 @@ impl App {
             match update {
                 shell::Update::Access(status) => {
                     self.s.access = status;
-                    if status != notifications::Access::Ready {
-                        self.pending = None;
+                    if status == notifications::Access::Checking {
+                        // Temporarily hiding Glint stops the listener. Keep the queue
+                        // in memory until permission has been checked again.
+                        self.suspend_notice()?;
+                    } else if status != notifications::Access::Ready {
+                        self.pending.clear();
                         if self.s.toast.as_ref().is_some_and(|n| n.id.is_some()) {
                             self.dismiss_notice()?;
                         }
@@ -2193,6 +2389,7 @@ impl App {
                 shell::Update::Withdraw(key) => self.withdraw(key)?,
                 shell::Update::Extra(path, pic) => {
                     if self.s.accept_extra(&path, pic) {
+                        self.repaint_widgets(1 << 22);
                         self.v.dock(&self.s)?;
                     }
                 }
@@ -2212,6 +2409,7 @@ impl App {
                         .filter_map(Group::catalog)
                         .any(|id| ids.contains(&id))
                     {
+                        self.repaint_widgets(1 << 22);
                         self.v.dock(&self.s)?;
                     }
                     if self.s.mode == Mode::Search {
@@ -2219,14 +2417,18 @@ impl App {
                     }
                 }
                 shell::Update::Apps(list, files) => {
-                    if !self.in_controls() {
+                    self.cancel_dock_drag()?;
+                    if !self.in_controls() && !self.in_widgets() {
                         self.v.pop_down(false)?;
                     }
                     self.v.drop_peek();
                     self.s.index(list, files);
                     self.s.stats.sample();
                     self.v.scene.paint(&self.v.cpu, |c| ui::cpu(c, &self.s))?;
-                    self.s.refresh_windows();
+                    if self.s.mode != Mode::Workspace {
+                        self.s.refresh_windows();
+                        self.repaint_widgets(1 << 22);
+                    }
                     if self.s.mode == Mode::Search {
                         self.s.search();
                     }
@@ -2243,6 +2445,7 @@ impl App {
                     // Repaint only the track. A media update must not dim an alert
                     // or restart a transition while the alert is disappearing.
                     self.s.song = track;
+                    self.repaint_widgets(1 << 12);
                     if changed {
                         self.v
                             .scene
@@ -2257,11 +2460,15 @@ impl App {
         Ok(())
     }
     fn update_dock(&mut self) -> Result<()> {
+        if self.dock_drag.is_some() {
+            self.v.timer(WINDOWS_CHANGED, 250);
+            return Ok(());
+        }
         if self.v.arrival.is_some() || self.s.demo || self.s.ordered.is_empty() {
             return Ok(());
         }
         // Do not reassign a menu's window indices under the pointer.
-        if self.s.mode == Mode::Search || self.v.fly.is_some() {
+        if matches!(self.s.mode, Mode::Search | Mode::Workspace) || self.v.fly.is_some() {
             return Ok(());
         }
         self.scanned = Instant::now();
@@ -2271,6 +2478,7 @@ impl App {
         Ok(())
     }
     fn reconcile_windows(&mut self) -> Result<()> {
+        self.repaint_widgets(1 << 22);
         let previous_hover = self.v.hover;
         let was_hot = matches!(self.s.hot, Action::Preview(_) | Action::CloseWin(_));
         self.s.hot = Action::None;
@@ -2321,8 +2529,10 @@ impl App {
             self.v.tucked = false;
             self.v.region(false);
             self.v.scene.shelve(false, instant)?;
-            self.s.sync_clock();
-            if self.s.timer.is_some() || self.s.finished {
+            if self.s.sync_clock() {
+                self.poll_widgets(true)?;
+            }
+            if self.s.song.title.is_empty() || self.s.timer.is_some() || self.s.finished {
                 self.v
                     .scene
                     .paint(&self.v.media, |c| ui::media(c, &self.s))?;
@@ -2340,9 +2550,11 @@ impl App {
         if !self.hidden
             && self.visit.is_none()
             && (self.s.auto_hide
+                || focus::active(&self.s)
                 || (!self.s.demo && self.s.quick.pin.is_empty() && self.s.quick.monitors.len() > 1))
         {
-            self.v.timer(EDGE, EDGE_MS);
+            self.v
+                .timer(EDGE, if focus::active(&self.s) { 32 } else { EDGE_MS });
         } else {
             self.v.cancel(EDGE);
         }
@@ -2360,6 +2572,7 @@ impl App {
             return self.repair_position();
         }
         self.v.finish_arrival();
+        self.cancel_dock_drag()?;
         self.end_drag();
         self.edge.reset();
         self.destination = None;
@@ -2409,6 +2622,7 @@ impl App {
             }
         }
         self.relocate(unsafe { Screen::current(&self.s)? })?;
+        self.reflow_widgets();
         if changed && self.s.quick.page == QuickPage::Display {
             self.paint_controls(false)?;
         }
@@ -2489,12 +2703,18 @@ impl App {
         })
     }
     fn edge_tick(&mut self) -> Result<()> {
-        // The auto-hide grace interval exceeds the complete return motion.
-        // Start it as soon as a panel releases input, even during its exit.
+        if focus::active(&self.s) && !self.hidden && self.visit.is_none() {
+            return self.focus_tick();
+        }
+        // A Nightfall return lasts longer than the idle grace interval.
+        // Never tuck the dock or switch monitors before the pill lands.
         if self.hidden
+            || self.dock_drag.is_some()
             || self.s.welcome
             || self.visit.is_some()
             || self.s.toast.is_some()
+            || self.v.closing.is_some()
+            || self.v.retired.is_some()
             || self.s.mode != Mode::Bar
             || self.v.fly.is_some()
             || self.v.peek.is_some()
@@ -2571,8 +2791,9 @@ impl App {
                         && self.v.hover.is_none()
                         && self.press.is_none()
                         && self.drag.is_none()
+                        && self.dock_drag.is_none()
                         && self.visit.is_none()
-                        && self.pending.is_none()
+                        && self.pending.is_empty()
                         && !self.s.welcome
                         && self.s.toast.is_none()
                         && self.s.timer.is_none()
@@ -2587,11 +2808,23 @@ impl App {
                     }
                 }
                 if self.s.toast.is_some() && !self.s.demo && !notifications::accepting() {
-                    self.dismiss_notice()?;
+                    self.suspend_notice()?;
+                } else if self.s.toast.is_none()
+                    && !self.pending.is_empty()
+                    && !focus::active(&self.s)
+                {
+                    self.present()?;
                 }
                 let prev = (self.s.stats.battery, self.s.stats.ac);
                 self.s.stats.sample();
+                let old_day = calendar::Date::from(self.s.now);
                 let clock_changed = self.s.sync_clock();
+                self.poll_widgets(clock_changed)?;
+                if self.s.song.title.is_empty() && old_day != self.s.now.into() {
+                    self.v
+                        .scene
+                        .paint(&self.v.media, |c| ui::media(c, &self.s))?;
+                }
                 if self.v.tucked {
                     return Ok(());
                 }
@@ -2604,8 +2837,10 @@ impl App {
                 if clock_changed || power_changed {
                     self.v.date.paint(&self.v.scene, &self.s)?;
                 }
-                self.v.scene.paint(&self.v.cpu, |c| ui::cpu(c, &self.s))?;
-                if self.s.mode == Mode::Day && self.s.timer.is_none() {
+                if self.v.visible_pills & 8 != 0 {
+                    self.v.scene.paint(&self.v.cpu, |c| ui::cpu(c, &self.s))?;
+                }
+                if clock_changed && self.s.mode == Mode::Day && self.s.timer.is_none() {
                     self.v.draw(&self.s)?;
                 }
                 if let Some(f) = &mut self.v.fly {
@@ -2622,6 +2857,10 @@ impl App {
             CLOCK => {
                 let timer = self.s.timer;
                 self.s.tick();
+                self.repaint_widgets((1 << 9) | (1 << 10));
+                if timer.is_some_and(|(_, n)| n == focus::SESSION) && self.s.timer.is_none() {
+                    self.session_change()?;
+                }
                 if let Some((_, n)) = timer.filter(|_| self.s.finished) {
                     self.receive(notifications::Notice::timer(n == 1500))?;
                 }
@@ -2691,10 +2930,18 @@ impl App {
         if self.s.welcome
             && matches!(
                 msg.message,
-                WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_HOTKEY | OPEN | winkey::TOGGLE
+                WM_LBUTTONDOWN
+                    | WM_RBUTTONDOWN
+                    | WM_HOTKEY
+                    | OPEN
+                    | winkey::TOGGLE
+                    | winkey::WORKSPACE
             )
         {
             self.finish_welcome()?;
+        }
+        if self.dock_gesture(msg)? {
+            return Ok(());
         }
         if matches!(msg.message, WM_LBUTTONDOWN | WM_RBUTTONDOWN) {
             let (x, y) = point(l);
@@ -2733,7 +2980,9 @@ impl App {
                 let k = self.v.screen.scale;
                 let (x, y) = (x / k, y / k);
                 let a = self.v.hit(x, y);
-                if a == Action::Entry && self.s.mode == Mode::Day {
+                if let Action::Dock(slot @ 1..) = a {
+                    self.arm_dock(slot, x, y);
+                } else if a == Action::Entry && self.s.mode == Mode::Day {
                     self.mouse(x, y)?;
                     self.click(x, y)?;
                     self.selecting = true;
@@ -2815,6 +3064,9 @@ impl App {
                 let step = ((w >> 16) as i16).signum() as i32;
                 self.calendar_change(calendar::Change::Month(-step))?;
             }
+            WM_MOUSEWHEEL if self.in_widgets() => {
+                self.move_widgets(((w >> 16) as i16) < 0)?;
+            }
             WM_MOUSEWHEEL if self.in_controls() => {
                 let (x, y) = point(l);
                 let k = self.v.screen.scale;
@@ -2845,7 +3097,7 @@ impl App {
                 }))?
             }
             WM_MOUSEWHEEL
-                if (self.s.mode == Mode::All
+                if (matches!(self.s.mode, Mode::All | Mode::Workspace)
                     || (self.s.mode == Mode::Day && self.s.tasks.len() > 3))
                     && self.v.fly.is_none() =>
             {
@@ -2862,6 +3114,12 @@ impl App {
                 }
             }
             SETUP => self.rerun_setup()?,
+            winkey::WORKSPACE if !self.hidden => {
+                self.return_tray();
+                self.follow(true)?;
+                self.wake(true)?;
+                self.act(Action::Show(Mode::Workspace))?;
+            }
             WM_HOTKEY | OPEN | winkey::TOGGLE | INTRODUCE => {
                 self.return_tray();
                 if w == 2 && !self.hidden {
@@ -2871,6 +3129,10 @@ impl App {
                     self.wake(true)?;
                     if self.hidden {
                         self.hidden = false;
+                        self.widgets.show(true);
+                        self.arrange_icons();
+                        self.repaint_widgets(u32::MAX);
+                        self.focus_audio();
                         shell::HIDDEN.store(false, std::sync::atomic::Ordering::Relaxed);
                         if let Some(c) = &self.listener {
                             c.switch(self.s.alerts);
@@ -2912,6 +3174,11 @@ impl App {
                 }
             },
             REPOSITION => self.v.timer(REFRESH, 200),
+            icon_flow::BLOCKED => self.uncover_icons(),
+            widget_host::PREVIEW => self.arrange_icons(),
+            widget_host::ACTIVATE | widget_host::REMOVE | widget_host::REFLOW => {
+                self.widget_event(msg.message, w, l)?
+            }
             shell::READY => self.updates()?,
             devices::READY => self.device_updates()?,
             phone::READY => self.phone_update()?,
@@ -3027,19 +3294,25 @@ unsafe fn run() -> Result<()> {
     let wants_win = !shell::load("native-start.txt")
         .iter()
         .any(|v| v == "native");
-    let router = if !demo && wants_win {
+    let router = if !demo {
         winkey::Router::install(hwnd)
     } else {
         None
     };
-    winkey::ENABLED.store(router.is_some(), std::sync::atomic::Ordering::Relaxed);
+    winkey::ENABLED.store(
+        wants_win && router.is_some(),
+        std::sync::atomic::Ordering::Relaxed,
+    );
     s.key_available = !demo || router.is_some();
     let (rx, icons, listener) = shell::workers(hwnd, demo, s.alerts);
     s.icons = Some(icons);
     let v = View::new(hwnd, &s, Screen::current(&s)?)?;
     let mut app = App {
+        flow: icon_flow::Flow::default(),
+        widgets: widget_host::Host::default(),
+        session_audio: focus::Audio::default(),
         listener,
-        pending: None,
+        pending: std::collections::VecDeque::new(),
         v,
         s,
         rx,
@@ -3057,6 +3330,8 @@ unsafe fn run() -> Result<()> {
         scanned: Instant::now(),
         devices: (!demo).then(|| devices::Service::new(hwnd)),
         drag: None,
+        dock_drag: None,
+        suppress_dock_release: false,
         selecting: false,
         destination: None,
         visit: None,
@@ -3067,6 +3342,24 @@ unsafe fn run() -> Result<()> {
     };
     app.query_devices();
     app.reveal_dock(outcome)?;
+    app.sync_widgets();
+    if demo && std::env::args().any(|arg| arg == "--demo-alerts") {
+        for (i, (app_name, title, body)) in [
+            ("Messages", "Maya", "See you at 7?"),
+            ("Chat", "Alex", "I’ll bring the camera."),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            app.receive(notifications::Notice {
+                id: Some(notifications::Stamp(i as u32, 1)),
+                app: app_name.into(),
+                title: title.into(),
+                body: body.into(),
+                logo: Picture::default(),
+            })?;
+        }
+    }
     let mut msg = MSG::default();
     while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
         if msg.hwnd == hwnd {

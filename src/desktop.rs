@@ -17,6 +17,7 @@ pub enum Tool {
     Explorer,
     Notifications,
     Widgets,
+    Gallery,
     TaskView,
     Tray,
     Clipboard,
@@ -33,7 +34,7 @@ impl Tool {
             "glint:tools" => Some(Board),
             "glint:calendar" => Some(Month),
             "glint:notifications" => Some(Notifications),
-            "glint:widgets" => Some(Widgets),
+            "glint:widgets" => Some(Gallery),
             "glint:tasks" => Some(TaskView),
             "glint:tray" => Some(Tray),
             "glint:clipboard" => Some(Clipboard),
@@ -121,7 +122,7 @@ pub fn draw(c: &Canvas, s: &State, h: &mut ui::Hits) {
     }
     for (j, (cmd, g, title, color)) in [
         (Notifications, "\u{ea8f}", "Notifications", 0xffffcb8c),
-        (Widgets, "\u{e737}", "Widgets", 0xffa0ecd8),
+        (Gallery, "\u{e737}", "Widgets", 0xffa0ecd8),
         (Search, "\u{e721}", "Search", 0xffa9d9ff),
         (Clipboard, "\u{e77f}", "Clipboard", 0xffb5d0ff),
         (Cast, "\u{ebc6}", "Cast", 0xffbfb4ff),
@@ -279,8 +280,10 @@ impl App {
     pub fn desktop_tool(&mut self, tool: Tool, origin: Box2) -> Result<()> {
         match tool {
             Board => return self.fly(Owner::Board, origin),
+            Gallery => return self.open_widgets(),
             Month => {
                 self.s.calendar = self.s.now.into();
+                self.s.browsing_month = false;
                 return self.fly(Owner::Calendar, origin);
             }
             _ => (),
@@ -323,6 +326,7 @@ impl App {
         let Some(f) = self.v.fly.as_mut().filter(|f| f.owner == Owner::Calendar) else {
             return Ok(());
         };
+        self.s.browsing_month = matches!(change, calendar::Change::Month(_));
         self.s.calendar.change(change, self.s.now);
         f.navigate(&self.v.scene, None)?;
         f.draw(&self.v.scene, &self.s)

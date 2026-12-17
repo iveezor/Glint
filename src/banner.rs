@@ -149,16 +149,24 @@ impl View {
     }
     pub fn show_banner(&mut self, n: &Notice) -> Result<()> {
         let layer = self.scene.notice_layer(&self.media)?;
-        self.scene.paint(&layer, |c| compact(c, n))?;
-        // A new notice during the return can reuse the retiring label's
-        // remaining fade while the track reverses direction.
-        if self.banner.is_some() {
-            self.retire_banner(ARRIVE_MS)?;
-        } else {
-            self.scene
-                .label_motion(&self.media.content, false, ARRIVE_MS)?;
+        let res = (|| -> Result<()> {
+            self.scene.paint(&layer, |c| compact(c, n))?;
+            // A new notice during the return can reuse the retiring label's
+            // remaining fade while the track reverses direction.
+            if self.banner.is_some() {
+                self.retire_banner(ARRIVE_MS)?;
+            } else {
+                self.scene
+                    .label_motion(&self.media.content, false, ARRIVE_MS)?;
+            }
+            self.scene.label_motion(&layer.node, true, ARRIVE_MS)
+        })();
+        if let Err(err) = res {
+            if let Ok(parent) = layer.node.Parent() {
+                let _ = parent.Children().and_then(|c| c.Remove(&layer.node));
+            }
+            return Err(err);
         }
-        self.scene.label_motion(&layer.node, true, ARRIVE_MS)?;
         self.banner = Some(layer);
         Ok(())
     }
@@ -184,10 +192,16 @@ impl App {
             c.switch(self.s.alerts);
         }
         if !self.s.alerts {
-            self.pending.clear();
-            self.v.cancel(PENDING);
-            self.dismiss_notice()?;
-            self.v.clear_banner()?;
+            self.pending.retain(|n| n.id.is_none());
+            if self.pending.is_empty() {
+                self.v.cancel(PENDING);
+            }
+            if self.s.toast.as_ref().is_some_and(|n| n.id.is_some()) {
+                self.dismiss_notice()?;
+                if self.s.toast.is_none() {
+                    self.v.clear_banner()?;
+                }
+            }
         }
         Ok(())
     }
@@ -235,12 +249,13 @@ impl App {
     }
     pub fn receive(&mut self, n: Notice) -> Result<()> {
         let timer = n.id.is_none();
-        if !self.s.alerts
-            || self.hidden
-            || self.visit.is_some()
+        if self.hidden
             || crate::focus::active(&self.s)
-            || (!timer && !self.s.demo && self.s.access != Access::Ready)
-            || (!self.s.demo && !notifications::accepting())
+            || (!timer
+                && (!self.s.alerts
+                    || self.visit.is_some()
+                    || (!self.s.demo
+                        && (self.s.access != Access::Ready || !notifications::accepting()))))
         {
             if timer {
                 self.clear_finished()?;
@@ -265,10 +280,13 @@ impl App {
     }
     pub fn present(&mut self) -> Result<()> {
         self.v.cancel(PENDING);
-        if self.pending.is_empty()
-            || self.s.toast.is_some()
+        let Some(front) = self.pending.front() else {
+            return Ok(());
+        };
+        let timer = front.id.is_none();
+        if self.s.toast.is_some()
             || self.hidden
-            || !self.s.alerts
+            || (!timer && !self.s.alerts)
             || crate::focus::active(&self.s)
         {
             return Ok(());
@@ -277,6 +295,7 @@ impl App {
             || (self.s.welcome && unsafe { !IsWindowVisible(self.v.hwnd).as_bool() })
             || self.v.fly.is_some()
             || self.visit.is_some()
+            || self.expose.is_some()
             || self.v.peek.is_some()
             || !matches!(self.s.mode, Mode::Bar | Mode::Day)
             || (self.s.mode == Mode::Day
@@ -290,10 +309,7 @@ impl App {
             // The regular dock poll retries when the menu is clear.
             return Ok(());
         }
-        if !self.s.demo
-            && ((self.pending.front().is_some_and(|n| n.id.is_some())
-                && self.s.access != Access::Ready)
-                || !notifications::accepting())
+        if !timer && !self.s.demo && (self.s.access != Access::Ready || !notifications::accepting())
         {
             return Ok(());
         }

@@ -15,7 +15,7 @@ type Pixel = [u8; 3];
 // the vertical pass to read contiguous rows as well.
 fn pass(source: &[Pixel], dest: &mut [Pixel]) {
     const WIDTH: i32 = (RADIUS * 2 + 1) as i32;
-    for (y, row) in source.chunks_exact(SIDE).enumerate() {
+    for (y, row) in source.as_chunks::<SIDE>().0.iter().enumerate() {
         let mut sum = [0i32; 3];
         for x in 0..(2 * RADIUS + 1) {
             for k in 0..3 {
@@ -144,10 +144,10 @@ mod tests {
                 data: pixel.to_vec(),
             });
             assert_eq!(bg.data.len(), SIDE * HEIGHT * 4);
-            for p in bg.data.chunks_exact(4) {
+            for p in bg.data.as_chunks::<4>().0 {
                 assert_eq!(p[3], 255);
                 assert!(p[..3].iter().all(|&n| n <= 103));
-                assert_eq!(p, &bg.data[..4]);
+                assert_eq!(p.as_slice(), &bg.data[..4]);
             }
         }
         assert!(blur(&Picture::default()).data.is_empty());

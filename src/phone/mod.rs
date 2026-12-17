@@ -17,7 +17,7 @@ use std::{
         mpsc::{self, Sender},
         Arc, Mutex,
     },
-    thread::{self, JoinHandle},
+    thread,
 };
 use windows::Win32::{
     Foundation::{HWND, LPARAM, WPARAM},
@@ -100,7 +100,8 @@ struct Relay {
 impl Relay {
     fn post(&self, state: Snapshot) {
         if let Ok(mut slot) = self.slot.lock() {
-            if slot.replace(state).is_none() && self.hwnd != 0 {
+            if slot.replace(state).is_none() && self.hwnd != 0 && Arc::strong_count(&self.slot) > 1
+            {
                 unsafe {
                     let _ = PostMessageW(Some(HWND(self.hwnd as _)), READY, WPARAM(0), LPARAM(0));
                 }
@@ -113,18 +114,14 @@ impl Relay {
 }
 
 struct Service {
-    thread: Option<JoinHandle<()>>,
     relay: Relay,
     tx: Sender<Request>,
     stop: Arc<AtomicBool>,
-    picking: Arc<AtomicBool>,
 }
 impl Drop for Service {
     fn drop(&mut self) {
+        // Wake the worker without blocking the UI thread on slow disk flushes or sockets.
         self.stop.store(true, Ordering::Release);
-        if let Some(worker) = self.thread.take() {
-            let _ = worker.join();
-        }
     }
 }
 
@@ -132,6 +129,7 @@ impl Drop for Service {
 pub struct Phone {
     view: Snapshot,
     service: Option<Service>,
+    picking: Arc<AtomicBool>,
     adapter: usize,
     offset: usize,
 }
@@ -157,9 +155,7 @@ impl Phone {
         self.view.stage != Stage::Idle
     }
     pub fn picking(&self) -> bool {
-        self.service
-            .as_ref()
-            .is_some_and(|s| s.picking.load(Ordering::Acquire))
+        self.picking.load(Ordering::Acquire)
     }
     pub fn stop(&mut self) {
         self.service.take();
@@ -193,14 +189,8 @@ impl Phone {
                 });
             }
         });
-        if let Ok(thread) = worker {
-            self.service = Some(Service {
-                thread: Some(thread),
-                relay,
-                tx,
-                stop,
-                picking: Default::default(),
-            });
+        if worker.is_ok() {
+            self.service = Some(Service { relay, tx, stop });
         } else {
             self.view = Snapshot {
                 message: "Couldn’t start phone transfer.".into(),
@@ -246,7 +236,7 @@ impl Phone {
             }
             Tap::Choose => {
                 if let Some(service) = &self.service {
-                    picker::choose(hwnd, service);
+                    picker::open(&self.picking, &service.tx);
                 }
             }
             other => {

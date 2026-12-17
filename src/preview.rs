@@ -9,11 +9,11 @@ use windows::Win32::System::LibraryLoader::GetProcAddress;
 
 #[derive(Default)]
 pub(super) struct Clock {
-    tx: Option<SyncSender<()>>,
+    tx: Option<SyncSender<u32>>,
     pub(super) waiting: bool,
 }
 impl Clock {
-    fn start(hwnd: HWND) -> Option<SyncSender<()>> {
+    fn start(hwnd: HWND) -> Option<SyncSender<u32>> {
         let handle = hwnd.0 as usize;
         let (tx, rx) = sync_channel(1);
         std::thread::Builder::new()
@@ -32,7 +32,7 @@ impl Clock {
                             std::mem::transmute::<unsafe extern "system" fn() -> isize, Wait>(f)
                         })
                 };
-                while rx.recv().is_ok() {
+                while let Ok(msg) = rx.recv() {
                     let began = Instant::now();
                     unsafe {
                         if let Some(wait) = wait {
@@ -44,8 +44,7 @@ impl Clock {
                         if began.elapsed() < Duration::from_micros(900) {
                             std::thread::sleep(Duration::from_millis(4));
                         }
-                        if PostMessageW(Some(HWND(handle as _)), FRAME_READY, WPARAM(0), LPARAM(0))
-                            .is_err()
+                        if PostMessageW(Some(HWND(handle as _)), msg, WPARAM(0), LPARAM(0)).is_err()
                         {
                             break;
                         }
@@ -56,13 +55,16 @@ impl Clock {
         Some(tx)
     }
     pub(super) fn request(&mut self, hwnd: HWND) -> bool {
+        self.request_msg(hwnd, FRAME_READY)
+    }
+    pub(super) fn request_msg(&mut self, hwnd: HWND, msg: u32) -> bool {
         if self.waiting {
             return true;
         }
         if self.tx.is_none() {
             self.tx = Self::start(hwnd);
         }
-        self.waiting = self.tx.as_ref().is_some_and(|tx| tx.try_send(()).is_ok());
+        self.waiting = self.tx.as_ref().is_some_and(|tx| tx.try_send(msg).is_ok());
         if !self.waiting {
             self.tx = None;
         }
@@ -80,7 +82,13 @@ fn page_target(l: Layout, slot: usize, count: usize, page: usize, width: f32) ->
     // A short last page folds in from both sides. Keep the page controls
     // under the pointer, even if the full row was clamped at a screen edge.
     let full = ui::preview_width(count, 0);
-    let x = (l.icon(slot).x + 16. - full * 0.5).clamp(12., width - full - 12.) + (full - w) * 0.5;
+    let max_x = (width - full - 12.).max(12.);
+    let x = if width >= full + 24. {
+        (l.icon(slot).x + 16. - full * 0.5).clamp(12., max_x) + (full - w) * 0.5
+    } else {
+        let local_max = (width - w - 12.).max(12.);
+        (l.icon(slot).x + 16. - w * 0.5).clamp(12., local_max)
+    };
     b(x, (l.apps.y - h - 23.).max(8.), w, h)
 }
 
@@ -252,9 +260,13 @@ impl Card {
         self.hot = Some(hot);
         Ok(())
     }
-    fn place(&mut self, plate: &Plate, frame: Box2, k: f32, scale: f32) -> Result<()> {
+    fn place(&mut self, plate: &Plate, frame: Box2, k: f32, scale: f32) -> Result<bool> {
         let pos = interpolate(self.from, self.layer.bounds, k);
-        let ratio = pos.w / self.layer.bounds.w;
+        let ratio = if self.layer.bounds.w > 0. {
+            pos.w / self.layer.bounds.w
+        } else {
+            1.
+        };
         let alpha = if self.arriving {
             0.80 + 0.20 * (k * 1.5).min(1.)
         } else {
@@ -262,6 +274,7 @@ impl Card {
         };
         plate.position(&self.layer, pos, alpha)?;
         self.now = pos;
+        let mut lost = false;
         if let Some(thumb) = &mut self.thumb {
             let cell = b(
                 pos.x + 14. * ratio,
@@ -275,9 +288,10 @@ impl Card {
             {
                 self.thumb = None;
                 self.hot = None;
+                lost = true;
             }
         }
-        Ok(())
+        Ok(lost)
     }
     fn hit(&self, x: f32, y: f32) -> Option<Action> {
         if !self.now.has(x, y) || self.now.w < 1. {
@@ -332,16 +346,17 @@ impl Peek {
                 .unwrap_or(Action::None)
         })
     }
-    fn present(&mut self, scale: f32, now: Instant) -> Result<bool> {
+    fn present(&mut self, scale: f32, now: Instant) -> Result<(bool, bool)> {
         let elapsed = now.saturating_duration_since(self.presented).as_secs_f32() * 1000.;
         let (frame, k) = self.slide.sample(elapsed);
         self.frame = frame;
         self.plate.frame(frame)?;
+        let mut dirty = false;
         for card in &mut self.cards {
-            card.place(&self.plate, frame, k, scale)?;
+            dirty |= card.place(&self.plate, frame, k, scale)?;
         }
         PREVIEW_HIT.set(Some(self.footprint()));
-        Ok(elapsed < self.slide.duration)
+        Ok((elapsed < self.slide.duration, dirty))
     }
 }
 // Stable window identity lets a surviving card slide to its new index. A
@@ -410,10 +425,10 @@ impl View {
         let area = page_target(self.layout, i, wins.len(), page, self.screen.width());
         let previous = self.peek.take();
         let animate = self.scene.motion && previous.is_some();
-        let (plate, from, mut pool) = if let Some(p) = previous {
-            (p.plate, p.frame, p.cards)
+        let (plate, from, mut pool, prev_multi, prev_wins) = if let Some(p) = previous {
+            (p.plate, p.frame, p.cards, p.wins.len() > 1, p.wins)
         } else {
-            (Plate::new(&self.scene)?, area, vec![])
+            (Plate::new(&self.scene)?, area, vec![], false, vec![])
         };
         let old: Vec<_> = pool.iter().map(|c| (c.kind, c.now)).collect();
         let indices: Vec<_> = wins
@@ -441,6 +456,7 @@ impl View {
                 .unwrap_or_else(|| b(from.x + from.w * 0.5, from.y + from.h, 0., 0.));
             plan.push((Kind::Footer, usize::MAX, start, end));
         }
+        let multi = wins.len() > 1;
         let mut cards = Vec::with_capacity(plan.len());
         for (kind, index, start, end) in plan {
             // Recycle surfaces across applications, but never reassign a
@@ -452,16 +468,33 @@ impl View {
                         && !indices.iter().any(|(k, _)| *k == c.kind)
                 })
             });
-            let (mut layer, mut thumb, keep) = if let Some(i) = reuse {
+            let (mut layer, mut thumb, keep, hits, hot) = if let Some(i) = reuse {
                 let old = pool.swap_remove(i);
-                (old.layer, old.thumb, old.kind == kind)
+                let keep = old.kind == kind;
+                let unchanged = keep
+                    && old.index == index
+                    && prev_multi == multi
+                    && matches!(kind, Kind::Window { .. })
+                    && prev_wins
+                        .get(old.index)
+                        .zip(wins.get(index))
+                        .is_some_and(|(a, b)| a.name == b.name);
+                (
+                    old.layer,
+                    old.thumb,
+                    keep,
+                    if unchanged { old.hits } else { vec![] },
+                    if unchanged { old.hot } else { None },
+                )
             } else {
-                (plate.page(&self.scene, end)?, None, false)
+                (plate.page(&self.scene, end)?, None, false, vec![], None)
             };
             layer.bounds = end;
             if let Kind::Window { hwnd, .. } = kind {
                 if !keep || thumb.is_none() {
                     thumb = shell::Thumb::new(self.hwnd, hwnd).ok();
+                } else if let Some(t) = &mut thumb {
+                    t.refresh_size();
                 }
             }
             cards.push(Card {
@@ -469,10 +502,10 @@ impl View {
                 index,
                 layer,
                 thumb,
-                hits: vec![],
+                hits,
                 from: start,
                 now: start,
-                hot: None,
+                hot,
                 arriving: animate && !keep,
             });
         }
@@ -493,7 +526,7 @@ impl View {
         });
         self.paint_preview(s)?;
         self.region(false);
-        self.advance_preview()
+        self.advance_preview(s)
     }
     pub(super) fn paint_preview(&mut self, s: &State) -> Result<()> {
         if let Some(p) = &mut self.peek {
@@ -505,15 +538,21 @@ impl View {
         }
         Ok(())
     }
-    pub(super) fn animate_preview(&mut self) -> Result<()> {
+    pub(super) fn animate_preview(&mut self, s: &State) -> Result<()> {
         self.frames.waiting = false;
-        self.advance_preview()
+        self.advance_preview(s)
     }
-    fn advance_preview(&mut self) -> Result<()> {
+    fn advance_preview(&mut self, s: &State) -> Result<()> {
+        let mut dirty = false;
         if let Some(p) = &mut self.peek {
-            if p.present(self.screen.scale, Instant::now())? && !self.frames.request(self.hwnd) {
+            let (more, lost) = p.present(self.screen.scale, Instant::now())?;
+            dirty = lost;
+            if more && !self.frames.request(self.hwnd) {
                 self.timer(FRAME_FALLBACK, 10);
             }
+        }
+        if dirty {
+            self.paint_preview(s)?;
         }
         Ok(())
     }
@@ -720,5 +759,17 @@ mod tests {
             ));
         }
         assert!(!area.has(i.x + 16., l.apps.y));
+    }
+    #[test]
+    fn page_target_never_panics_on_narrow_screens() {
+        for width in [380., 853., 960., 1080., 1097., 1200., 1205., 1206., 1440.] {
+            let l = Layout::new(width, 807., Mode::Bar).with_pins(15);
+            for count in [0usize, 1, 3, 5, 7, 12] {
+                for page in 0..count.div_ceil(5).max(1) {
+                    let r = page_target(l, 1, count, page, width);
+                    assert!(r.x.is_finite() && r.y >= 8. && r.w > 0. && r.h > 0.);
+                }
+            }
+        }
     }
 }

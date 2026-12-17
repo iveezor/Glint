@@ -17,7 +17,7 @@ impl ClockPill {
         Ok(Self {
             base,
             clock,
-            width: 204.,
+            width: layout.date.w,
         })
     }
     pub fn paint(&self, scene: &Scene, s: &State) -> Result<()> {
@@ -28,14 +28,14 @@ impl ClockPill {
         let to = layout.full_date();
         scene.slide(&mut self.base, to.x, to.y, duration)?;
         let width = layout.date.w;
-        if width == self.width {
+        let duration = if scene.motion { duration } else { 0 };
+        if width == self.width && duration > 0 {
             return Ok(());
         }
         let hide = width < to.w;
         self.width = width;
         let label = xyz(if hide { -22. } else { 0. }, 0., 0.);
         let opacity = if hide { 0. } else { 1. };
-        let duration = if scene.motion { duration } else { 0 };
         if let Some(skin) = &self.base.skin {
             skin.resize(&scene.comp, width, duration)?;
         }

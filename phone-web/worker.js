@@ -8,10 +8,11 @@ const rand = n => crypto.getRandomValues(new Uint8Array(n));
 const cat = (a,b) => {const data=new Uint8Array(a.length+b.length); data.set(a); data.set(b,a.length); return data;};
 const keyBytes = text => Uint8Array.from(atob(text.replace(/-/g,'+').replace(/_/g,'/')),c=>c.charCodeAt(0));
 let key, client, device, ws, aad, tx, rx, approved=false, online=false, ended=false;
-let retryAt=0, attempts=0, generation=0, watchdog, lastRx=0;
+let retryAt=0, attempts=0, generation=0, watchdog, retryTimer=null, lastRx=0;
 let chunk=262144, credit=3145728;
 let job=null;
 const jobs=[];
+const completedDownloads=new Map();
 
 function cipher(seq,out){
   const nonce = new Uint8Array(24);
@@ -22,11 +23,12 @@ function cipher(seq,out){
   return GlintCipher.xchacha20poly1305(key,nonce,aad);
 }
 function frame(plain) {
-  if(!ws||ws.readyState!==1||!aad)throw Error('Disconnected');
-  ws.send(cipher(tx++,true).encrypt(plain));
+  if(!ws||ws.readyState!==1||!aad)return false;
+  try{ws.send(cipher(tx++,true).encrypt(plain));return true;}
+  catch{return false;}
 }
 function send(op,properties={}) {
-  frame(cat(new Uint8Array([0]),enc.encode(JSON.stringify({op,...properties}))));
+  return frame(cat(new Uint8Array([0]),enc.encode(JSON.stringify({op,...properties}))));
 }
 function end(message) {
   if(ended)return;
@@ -34,9 +36,11 @@ function end(message) {
   online=false;
   generation++;
   clearInterval(watchdog);
+  clearTimeout(retryTimer);retryTimer=null;
   if(ws)ws.close();
   if(key)key.fill(0);
   jobs.length=0;
+  completedDownloads.clear();
   job=null;
   notify('end',{message});
 }
@@ -52,10 +56,12 @@ function lost(s) {
     return;
   }
   notify('paused');
-  setTimeout(connect,Math.min(3000,250*Math.pow(1.6,attempts++)));
+  clearTimeout(retryTimer);
+  retryTimer=setTimeout(()=>{retryTimer=null;connect();},Math.min(3000,250*Math.pow(1.6,attempts++)));
 }
 function connect() {
   if(ended||ws)return;
+  clearTimeout(retryTimer);retryTimer=null;
   const s=ws=new WebSocket('ws://'+location.host+'/wire');
   s.binaryType='arraybuffer';
   let proved=false;
@@ -71,7 +77,8 @@ function connect() {
         prefix[0]&=127;
         aad=cat(bytes,prefix);
         tx=0;rx=0;
-        s.send(cat(prefix,cipher(tx++,true).encrypt(enc.encode(JSON.stringify({client,device})))));
+        if(s.readyState!==1)return;
+        try{s.send(cat(prefix,cipher(tx++,true).encrypt(enc.encode(JSON.stringify({client,device})))));}catch{}
         return;
       }
       const plain=cipher(rx++,false).decrypt(bytes);
@@ -101,7 +108,13 @@ function control(p) {
       credit=Math.min(4194304,p.window);
       if(chunk<1||credit<chunk)throw Error('bad parameters');
       notify('ready');
-      if(p.active!==null&&p.active!==job?.id)send('cancel',{id:p.active});
+      if(p.active!==null&&p.active!==job?.id){
+        if(completedDownloads.has(p.active)){
+          const offset=completedDownloads.get(p.active);
+          send('get',{id:p.active,offset});
+          send('ack',{id:p.active,offset});
+        }else send('cancel',{id:p.active});
+      }
       if(job)request(job);else next();
       return;
     case 'list': notify('list',{files:p.files});return;
@@ -129,12 +142,15 @@ function control(p) {
   }
 }
 function enqueue(item){
-  if(jobs.length>=255){notify('warning',{message:'Send up to 256 files at a time.'});return;}
   if(jobs.some(j=>j.id===item.id)||job?.id===item.id)return;
-  jobs.push({...item,done:0,cursor:0,parts:[],batch:[],batchSize:0});
+  if((job?1:0)+jobs.length>=256){
+    notify('warning',{message:item.up?'Send up to 256 files at a time.':'Queue up to 256 files at a time.'});
+    return;
+  }
+  jobs.push({...item,done:0,cursor:0,rate:0,parts:[],batch:[],batchSize:0});
 }
 function publish(){
-  const pending=[...(job?[job]:[]),...jobs].map(({id,name,size,up})=>({id,name,size,up}));
+  const pending=[...(job?[job]:[]),...jobs].map(({id,name,size,up,done,rate})=>({id,name,size,up,done:done||0,rate:rate||0}));
   notify('queue',{pending});
 }
 function next(){
@@ -177,7 +193,7 @@ async function pump(j) {
       plain[0]=1;
       new DataView(plain.buffer).setUint32(1,j.id,true);
       plain.set(new Uint8Array(part),5);
-      frame(plain);
+      if(!frame(plain))return;
       j.cursor+=part.byteLength;
     }
   }catch{
@@ -204,6 +220,8 @@ function completeDownload(j) {
   if(j.batchSize)j.parts.push(new Blob(j.batch));
   const blob=new Blob(j.parts,{type:'application/octet-stream'});
   if(blob.size!==j.size)throw Error('file size');
+  completedDownloads.set(j.id,j.size);
+  if(completedDownloads.size>64)completedDownloads.delete(completedDownloads.keys().next().value);
   send('ack',{id:j.id,offset:j.size});
   complete({blob,info:'Ready to save'});
 }
@@ -222,13 +240,14 @@ onmessage=({data:p})=>{
       watchdog=setInterval(()=>{
         if(!approved||!online||!ws)return;
         if(Date.now()-lastRx>28000){const old=ws; old.close();lost(old);}
-        else if(Date.now()-lastRx>8000&&ws.readyState===1)send('ping');
+        else if(Date.now()-lastRx>8000&&ws.readyState===1){try{send('ping');}catch{}}
       },4500);
     }else if(p.op==='stop'){
       if(online&&ws?.readyState===1)send('bye');
       end('Disconnected from Glint.');
-    }else if(p.op==='resume'&&online&&approved&&ws?.readyState===1){
-      send('ping');
+    }else if(p.op==='resume'){
+      if(!ws&&!ended&&key){clearTimeout(retryTimer);retryTimer=null;connect();}
+      else if(online&&approved&&ws?.readyState===1)send('ping');
     }else if(p.op==='upload'&&approved){
       for(const file of p.files){
         const id=(new DataView(rand(4).buffer).getUint32(0)|0x80000000)>>>0;

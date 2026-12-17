@@ -11,8 +11,11 @@ pub struct TaskEntry {
     caret: SpriteVisual,
     format: IDWriteTextFormat,
     layout: Option<IDWriteTextLayout>,
+    metrics: DWRITE_TEXT_METRICS,
+    utf16_len: usize,
+    highlight: Vec<DWRITE_HIT_TEST_METRICS>,
     offset: f32,
-    drawn: Option<Field>,
+    drawn: Option<(Field, bool)>,
 }
 impl TaskEntry {
     pub fn new(scene: &Scene, parent: &Layer) -> Result<Self> {
@@ -44,9 +47,15 @@ impl TaskEntry {
             format,
             caret,
             layout: None,
+            metrics: DWRITE_TEXT_METRICS::default(),
+            utf16_len: 0,
+            highlight: Vec::new(),
             offset: 0.,
             drawn: None,
         })
+    }
+    pub fn set_visible(&self, visible: bool) -> Result<()> {
+        self.layer.node.SetIsVisible(visible)
     }
     pub fn at(&self, local_x: f32) -> u32 {
         let Some(layout) = &self.layout else { return 0 };
@@ -69,49 +78,75 @@ impl TaskEntry {
         where_.textPosition + if after.as_bool() { where_.length } else { 0 }
     }
     pub fn render(&mut self, scene: &Scene, value: &Field) -> Result<()> {
-        if self.drawn.as_ref() == Some(value) {
+        if self
+            .drawn
+            .as_ref()
+            .is_some_and(|(f, motion)| f == value && *motion == scene.motion)
+        {
             return Ok(());
         }
         let rect = field_rect();
         let width = rect.w - 2. * PAD;
         let mut x = 0.;
-        let mut metrics = DWRITE_TEXT_METRICS::default();
         let (start, len) = value.selection();
-        let mut highlight = Vec::new();
+        self.highlight.clear();
         if value.text.is_empty() {
             self.layout = None;
+            self.metrics = DWRITE_TEXT_METRICS::default();
+            self.utf16_len = 0;
             self.offset = 0.;
         } else {
+            let text_changed = self
+                .drawn
+                .as_ref()
+                .is_none_or(|(prev, _)| prev.text != value.text)
+                || self.layout.is_none();
             unsafe {
-                let txt: Vec<_> = value.text.encode_utf16().collect();
-                let l = scene
-                    .text
-                    .CreateTextLayout(&txt, &self.format, 8192., rect.h)?;
-                l.GetMetrics(&mut metrics)?;
-                l.HitTestTextPosition(
-                    value.caret(),
-                    false,
-                    &mut x,
-                    &mut 0.,
-                    &mut DWRITE_HIT_TEST_METRICS::default(),
-                )?;
-                if value.focused && len != 0 {
-                    highlight.resize(txt.len() + 1, DWRITE_HIT_TEST_METRICS::default());
-                    let mut count = 0;
-                    l.HitTestTextRange(start, len, 0., 0., Some(&mut highlight), &mut count)?;
-                    highlight.truncate(count as usize);
+                if text_changed {
+                    let txt: Vec<u16> = value.text.encode_utf16().collect();
+                    let l = scene
+                        .text
+                        .CreateTextLayout(&txt, &self.format, 8192., rect.h)?;
+                    l.GetMetrics(&mut self.metrics)?;
+                    self.utf16_len = txt.len();
+                    self.layout = Some(l);
                 }
-                self.offset = if value.focused {
-                    self.offset.max(x - width).min(x).clamp(
-                        0.,
-                        (metrics.widthIncludingTrailingWhitespace - width).max(0.),
-                    )
-                } else {
-                    0.
-                };
-                self.layout = Some(l);
+                if let Some(l) = &self.layout {
+                    l.HitTestTextPosition(
+                        value.caret(),
+                        false,
+                        &mut x,
+                        &mut 0.,
+                        &mut DWRITE_HIT_TEST_METRICS::default(),
+                    )?;
+                    if value.focused && len != 0 {
+                        self.highlight
+                            .resize(self.utf16_len + 1, DWRITE_HIT_TEST_METRICS::default());
+                        let mut count = 0;
+                        l.HitTestTextRange(
+                            start,
+                            len,
+                            0.,
+                            0.,
+                            Some(&mut self.highlight),
+                            &mut count,
+                        )?;
+                        self.highlight.truncate(count as usize);
+                    }
+                    self.offset = if value.focused {
+                        self.offset.max(x - width).min(x).clamp(
+                            0.,
+                            (self.metrics.widthIncludingTrailingWhitespace - width).max(0.),
+                        )
+                    } else {
+                        0.
+                    };
+                }
             }
         }
+        let layout = self.layout.as_ref();
+        let highlight = &self.highlight;
+        let offset = self.offset;
         scene.paint(&self.layer, |c| {
             let r = b(0., 0., rect.w, rect.h);
             c.fill(r, 10., 0x10ffffff);
@@ -119,11 +154,11 @@ impl TaskEntry {
                 c.border(inset(r, 0.65), 9.4, 0x9973bdff, 1.2);
             }
             let body = b(PAD, 0., width, rect.h);
-            if let Some(l) = &self.layout {
-                let left = PAD - self.offset;
+            if let Some(l) = layout {
+                let left = PAD - offset;
                 unsafe {
                     c.rt.PushAxisAlignedClip(&body.rect(), D2D1_ANTIALIAS_MODE_ALIASED);
-                    for range in &highlight {
+                    for range in highlight {
                         c.fill(
                             b(left + range.left, range.top, range.width, range.height),
                             1.,
@@ -168,7 +203,7 @@ impl TaskEntry {
                 self.caret.StartAnimation(h!("Opacity"), &blink)?;
             }
         }
-        self.drawn = Some(value.clone());
+        self.drawn = Some((value.clone(), scene.motion));
         Ok(())
     }
 }

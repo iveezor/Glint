@@ -10,7 +10,7 @@ use std::{
         atomic::Ordering,
         mpsc::{self, Receiver, RecvTimeoutError, Sender},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 use windows::{
     core::*,
@@ -96,7 +96,12 @@ impl Notice {
         if logo.w == 0 {
             if let Ok(aumid) = info.AppUserModelId() {
                 let key = aumid.to_string_lossy();
-                if !key.is_empty() && !key.starts_with('\\') && !key.contains("://") {
+                if !key.is_empty()
+                    && !key.contains("..")
+                    && !key.contains('/')
+                    && !key.contains('\\')
+                    && !key.contains("://")
+                {
                     // Only ask the local AppsFolder namespace for the registered
                     // identity. Never use paths or URLs from notification text.
                     logo = shell::path_icon(&format!(r"shell:AppsFolder\{key}"));
@@ -117,13 +122,48 @@ impl Notice {
     }
 }
 fn clean(text: &str, limit: usize) -> String {
-    text.split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .chars()
-        .filter(|c| !c.is_control() && !matches!(c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}'))
-        .take(limit)
-        .collect()
+    if limit == 0 {
+        return String::new();
+    }
+    let mut out = String::with_capacity(text.len().min(limit));
+    let mut count = 0;
+    let mut pending_space = false;
+    for c in text.chars() {
+        if c.is_whitespace() {
+            if count > 0 {
+                pending_space = true;
+            }
+            continue;
+        }
+        if c.is_control()
+            || matches!(
+                c,
+                '\u{202a}'..='\u{202e}'
+                    | '\u{2066}'..='\u{2069}'
+                    | '\u{200e}'
+                    | '\u{200f}'
+                    | '\u{061c}'
+                    | '\u{200b}'
+                    | '\u{feff}'
+            )
+        {
+            continue;
+        }
+        if pending_space {
+            if count + 1 >= limit {
+                break;
+            }
+            out.push(' ');
+            count += 1;
+            pending_space = false;
+        }
+        if count >= limit {
+            break;
+        }
+        out.push(c);
+        count += 1;
+    }
+    out
 }
 fn now_ticks() -> i64 {
     let t = unsafe { GetSystemTimeAsFileTime() };
@@ -145,7 +185,7 @@ pub fn accepting() -> bool {
 #[derive(Default)]
 struct Feed {
     seen: Option<HashSet<Stamp>>,
-    issued: HashSet<Stamp>,
+    issued: HashMap<Stamp, Instant>,
     // Retain only stamps, never message content, across shell regrouping.
     recent: VecDeque<Stamp>,
 }
@@ -163,9 +203,11 @@ impl Feed {
         let last = prev.unwrap_or_default();
         let fresh = self.seen.as_ref().unwrap();
         let mut changes = Vec::new();
+        let cutoff = Duration::from_secs(90);
+        self.issued.retain(|_, at| at.elapsed() < cutoff);
         let mut arrivals: Vec<_> = fresh
             .difference(&last)
-            .filter(|key| (-10_000_000..=90_000_000).contains(&now.saturating_sub(key.1)))
+            .filter(|key| (-600_000_000..=1_200_000_000).contains(&now.saturating_sub(key.1)))
             .filter(|key| !self.recent.contains(key))
             .copied()
             .collect();
@@ -176,13 +218,24 @@ impl Feed {
             }
             self.recent.push_back(id);
             if allow && changes.len() < CAPACITY {
-                self.issued.insert(id);
+                self.issued.insert(id, Instant::now());
+                while self.issued.len() > CAPACITY {
+                    let Some(oldest) = self
+                        .issued
+                        .iter()
+                        .min_by_key(|(_, at)| **at)
+                        .map(|(k, _)| *k)
+                    else {
+                        break;
+                    };
+                    self.issued.remove(&oldest);
+                }
                 changes.push(Delta::Show(id));
             }
         }
         // This signal only prompts a privacy check in the UI. A shell
         // withdrawal never acknowledges Glint's copy of an unread message.
-        self.issued.retain(|id| {
+        self.issued.retain(|id, _| {
             let keep = allow && fresh.contains(id);
             if !keep {
                 changes.push(Delta::Withdraw(*id));
@@ -201,12 +254,14 @@ impl Feed {
                 items.insert(Stamp(id, t.UniversalTime), n);
             }
         }
+        let keys = items.keys().copied().collect();
         Ok(self
-            .compare(items.keys().copied().collect(), now_ticks(), accepting())
+            .compare(keys, now_ticks(), accepting())
             .into_iter()
             .filter_map(|change| match change {
-                Delta::Show(id) => Notice::from_toast(items.get(&id)?, id)
-                    .ok()
+                Delta::Show(id) => items
+                    .remove(&id)
+                    .and_then(|n| Notice::from_toast(&n, id).ok())
                     .map(Update::Toast),
                 Delta::Withdraw(id) => Some(Update::Withdraw(id)),
             })
@@ -248,9 +303,12 @@ impl Hint {
     fn connect(sender: &Sender<Command>) -> Option<Self> {
         let channel = w!("Microsoft-Windows-PushNotification-Platform/Operational");
         let filter=w!("*[System[(EventID=3012 or EventID=3050 or EventID=3051 or EventID=3052 or EventID=3054 or EventID=3055 or EventID=3153)]]");
-        let mut slot = HINT.lock().ok()?;
-        if slot.is_some() {
-            return None;
+        {
+            let mut slot = HINT.lock().ok()?;
+            if slot.is_some() {
+                return None;
+            }
+            *slot = Some(sender.clone());
         }
         let handle = unsafe {
             EvtSubscribe(
@@ -263,14 +321,21 @@ impl Hint {
                 Some(hint),
                 EvtSubscribeToFutureEvents.0,
             )
+        };
+        match handle {
+            Ok(handle) => Some(Self(handle)),
+            Err(_) => {
+                if let Ok(mut slot) = HINT.lock() {
+                    *slot = None;
+                }
+                None
+            }
         }
-        .ok()?;
-        *slot = Some(sender.clone());
-        Some(Self(handle))
     }
 }
 impl Drop for Hint {
     fn drop(&mut self) {
+        // Release HINT before EvtClose waits for any in-flight callback.
         if let Ok(mut slot) = HINT.lock() {
             *slot = None;
         }
@@ -304,7 +369,7 @@ impl Client {
     pub fn request(&self) -> Result<()> {
         let tx = self.0.clone();
         Listener::Current()?.RequestAccessAsync()?.when(move |_| {
-            let _ = tx.send(Command::Enabled(true));
+            let _ = tx.send(Command::Refresh);
         })
     }
 }
@@ -319,7 +384,8 @@ pub fn listen(h: usize, tx: Sender<Update>, enabled: bool) -> Client {
             if tx.send(update).is_err() {
                 return false;
             }
-            PostMessageW(Some(HWND(h as _)), shell::READY, WPARAM(0), LPARAM(0)).is_ok()
+            let _ = PostMessageW(Some(HWND(h as _)), shell::READY, WPARAM(0), LPARAM(0));
+            true
         });
         RoUninitialize();
     });
@@ -337,6 +403,7 @@ fn watch(
     let mut listener = None;
     let mut subscription = None;
     let mut hint = None;
+    let mut hint_retry_after: Option<Instant> = None;
     let seconds = Duration::from_secs;
     'watch: loop {
         let mut timeout = seconds(45);
@@ -353,6 +420,7 @@ fn watch(
         }
         if status != next {
             hint = None;
+            hint_retry_after = None;
             if let (Some(l), Some(token)) = (listener.as_ref(), subscription.take()) {
                 let _ = l.RemoveNotificationChanged(token);
             }
@@ -372,6 +440,9 @@ fn watch(
                 });
                 if subscription.is_none() {
                     hint = Hint::connect(&wake);
+                    if hint.is_none() {
+                        hint_retry_after = Some(Instant::now() + seconds(30));
+                    }
                 }
             }
         }
@@ -380,6 +451,17 @@ fn watch(
                 feed = Feed::default();
                 timeout = seconds(if focused { 45 } else { 3 });
             } else if let Some(l) = &listener {
+                if subscription.is_none()
+                    && hint.is_none()
+                    && hint_retry_after.is_some_and(|at| Instant::now() >= at)
+                {
+                    hint = Hint::connect(&wake);
+                    hint_retry_after = if hint.is_some() {
+                        None
+                    } else {
+                        Some(Instant::now() + seconds(30))
+                    };
+                }
                 // Keep a slow recovery check for missed signals. Falling back
                 // to regular polling is necessary only if both listeners fail.
                 timeout = if subscription.is_some() {
@@ -402,6 +484,7 @@ fn watch(
                             let _ = l.RemoveNotificationChanged(key);
                         }
                         hint = None;
+                        hint_retry_after = None;
                         listener = None;
                         status = Access::Checking;
                         timeout = seconds(8);
@@ -424,7 +507,7 @@ fn watch(
                 if matches!(c, Command::Refresh) {
                     std::thread::sleep(Duration::from_millis(80));
                 }
-                for c in std::iter::once(c).chain(rx.try_iter().take(64)) {
+                for c in std::iter::once(c).chain(rx.try_iter()) {
                     match c {
                         Command::Enabled(on) => {
                             enabled = on;
@@ -441,6 +524,7 @@ fn watch(
                         Command::Refresh => {}
                         Command::Lost => {
                             hint = None;
+                            hint_retry_after = Some(Instant::now() + seconds(30));
                         }
                         Command::Stop => break 'watch,
                     }
@@ -475,7 +559,7 @@ mod tests {
         assert_eq!(f.compare([b, a].into(), now, false), [Delta::Withdraw(b)]);
         assert!(f.compare([a, b].into(), now, true).is_empty());
         assert!(f
-            .compare([a, b, c].into(), now + 100_000_000, true)
+            .compare([a, b, c].into(), now + 1_300_000_000, true)
             .is_empty());
     }
     #[test]
@@ -530,5 +614,9 @@ mod tests {
         assert_eq!(f.compare([two].into(), 590, true), [Delta::Show(two)]);
         assert_eq!(f.compare([two].into(), 592, false), [Delta::Withdraw(two)]);
         assert_eq!(clean("  Hello \r\n   world\u{202e}  ", 24), "Hello world");
+        assert_eq!(
+            clean("\u{feff}\u{200e} Hello \u{200f} \u{061c}world\u{200b} ", 24),
+            "Hello world"
+        );
     }
 }

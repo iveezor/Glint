@@ -6,8 +6,10 @@ use crate::{
     radios::{self, Kind, Network, Permission, Wireless},
 };
 use std::{
+    cell::Cell,
     sync::mpsc::{self, Receiver, Sender},
     thread,
+    time::{Duration, Instant},
 };
 use windows::Win32::{
     Foundation::{E_ACCESSDENIED, HWND, LPARAM, WPARAM},
@@ -34,14 +36,19 @@ enum RadioJob {
     Networks,
     Join(Network),
 }
+const LANE_AUDIO: usize = 0;
+const LANE_LIGHT: usize = 1;
+const LANE_RADIO: usize = 2;
+const LANE_NETWORKS: usize = 3;
+const LANE_JOIN: usize = 4;
+
 type Seq = u64;
 type Delivery = (usize, Seq, Update);
 type Queue<T> = Sender<(Seq, T)>;
 fn start<T: Send + 'static>(
     hwnd: usize,
     tx: Sender<Delivery>,
-    lane: usize,
-    worker: impl FnOnce(Receiver<(Seq, T)>, Box<dyn Fn(Seq, Update)>) + Send + 'static,
+    worker: impl FnOnce(Receiver<(Seq, T)>, Box<dyn Fn(usize, Seq, Update)>) + Send + 'static,
 ) -> Queue<T> {
     let (send, rx) = mpsc::channel();
     thread::spawn(move || unsafe {
@@ -50,7 +57,7 @@ fn start<T: Send + 'static>(
         }
         worker(
             rx,
-            Box::new(move |seq, data| {
+            Box::new(move |lane, seq, data| {
                 if tx.send((lane, seq, data)).is_ok() {
                     let _ = PostMessageW(Some(HWND(hwnd as _)), READY, WPARAM(0), LPARAM(0));
                 }
@@ -68,7 +75,7 @@ pub struct Service {
     audio: Queue<AudioJob>,
     light: Option<Queue<(Option<u8>, bool)>>,
     radio: Queue<RadioJob>,
-    latest: [Seq; 3],
+    latest: [Cell<Seq>; 5],
 }
 fn merge(list: &mut Vec<(Channel, String, Edit)>, next: (Channel, String, Edit)) {
     // Coalesce only writes of the same kind to the very same device.
@@ -86,20 +93,37 @@ impl Service {
     pub fn new(hwnd: HWND) -> Self {
         let hwnd = hwnd.0 as usize;
         let (tx, rx) = mpsc::channel();
-        let audio = start::<AudioJob>(hwnd, tx.clone(), 0, |jobs, send| {
+        let audio = start::<AudioJob>(hwnd, tx.clone(), |jobs, send| {
+            let mut enum_dev = None;
             while let Ok(first) = jobs.recv() {
                 let mut edits = vec![];
                 let (mut last, mut full, mut mixer, mut streaming) = (0, false, false, false);
                 for (seq, job) in std::iter::once(first).chain(jobs.try_iter()) {
-                    (last, full, mixer, streaming) = (seq, job.full, job.mixer, job.streaming);
+                    last = seq;
+                    full |= job.full;
+                    mixer |= job.mixer;
+                    streaming = job.streaming;
                     if let Some(edit) = job.edit {
                         merge(&mut edits, edit);
                     }
                 }
+                let was_cached = enum_dev.is_some();
+                if !was_cached {
+                    enum_dev = audio::enumerator().ok();
+                }
                 let mut error = None;
                 for (channel, id, edit) in edits {
-                    if audio::apply(channel, &id, edit).is_err() {
-                        error = Some("Audio device changed or became unavailable.");
+                    let applied = enum_dev
+                        .as_ref()
+                        .is_some_and(|dev| audio::apply_with(dev, channel, &id, edit).is_ok());
+                    if !applied {
+                        enum_dev = audio::enumerator().ok();
+                        let retry = enum_dev
+                            .as_ref()
+                            .is_some_and(|dev| audio::apply_with(dev, channel, &id, edit).is_ok());
+                        if !retry {
+                            error = Some("Audio device changed or became unavailable.");
+                        }
                     }
                 }
                 // Pointer-up always enqueues a non-streaming read. Avoid listing
@@ -107,21 +131,52 @@ impl Service {
                 if streaming && error.is_none() {
                     continue;
                 }
-                send(
-                    last,
-                    Update::Audio(audio::read(full, mixer), full, mixer, error),
-                );
+                let mut sound = enum_dev
+                    .as_ref()
+                    .map(|dev| audio::read_with(dev, full, mixer))
+                    .unwrap_or_default();
+                if sound.output.is_none() && (!full || sound.mic.is_none()) {
+                    enum_dev = None;
+                    if let Some(Ok(dev)) = was_cached.then(audio::enumerator) {
+                        sound = audio::read_with(&dev, full, mixer);
+                        if sound.output.is_some() || (full && sound.mic.is_some()) {
+                            enum_dev = Some(dev);
+                        }
+                    }
+                }
+                send(LANE_AUDIO, last, Update::Audio(sound, full, mixer, error));
             }
         });
-        let radio = start::<RadioJob>(hwnd, tx.clone(), 2, |jobs, send| {
-            while let Ok((seq, job)) = jobs.recv() {
+        let radio = start::<RadioJob>(hwnd, tx.clone(), |jobs, send| {
+            let mut pending: Option<(Seq, RadioJob)> = None;
+            loop {
+                let Some((mut seq, job)) = pending.take().or_else(|| jobs.recv().ok()) else {
+                    break;
+                };
                 match job {
-                    RadioJob::Read(detail) => {
-                        send(seq, Update::Radio(radios::read(detail), detail, None))
+                    RadioJob::Read(mut detail) => {
+                        while let Ok((newer, incoming)) = jobs.try_recv() {
+                            match incoming {
+                                RadioJob::Read(more) => {
+                                    seq = newer;
+                                    detail |= more;
+                                }
+                                other => {
+                                    pending = Some((newer, other));
+                                    break;
+                                }
+                            }
+                        }
+                        send(
+                            LANE_RADIO,
+                            seq,
+                            Update::Radio(radios::read(detail), detail, None),
+                        );
                     }
                     RadioJob::Set(kind, on, permission) => {
                         let err = radios::toggle(kind, on, permission);
                         send(
+                            LANE_RADIO,
                             seq,
                             Update::Radio(
                                 radios::read(kind == Kind::Bluetooth),
@@ -131,6 +186,7 @@ impl Service {
                         );
                     }
                     RadioJob::Networks => send(
+                        LANE_NETWORKS,
                         seq,
                         Update::Networks(radios::nearby().map_err(|e| {
                             if e.code() == E_ACCESSDENIED {
@@ -144,7 +200,7 @@ impl Service {
                         let err = radios::connect(&network)
                             .err()
                             .map(|_| "Couldn’t connect. Check Windows Wi-Fi.");
-                        send(seq, Update::Joined(err));
+                        send(LANE_JOIN, seq, Update::Joined(err));
                     }
                 }
             }
@@ -156,8 +212,13 @@ impl Service {
             audio,
             radio,
             light: None,
-            latest: [0; 3],
+            latest: std::array::from_fn(|_| Cell::new(0)),
         }
+    }
+    fn bump(&self, lane: usize) -> Seq {
+        let next = self.latest[lane].get() + 1;
+        self.latest[lane].set(next);
+        next
     }
     pub fn audio(
         &mut self,
@@ -166,12 +227,14 @@ impl Service {
         streaming: bool,
         edit: Option<(Channel, String, Edit)>,
     ) -> bool {
-        if edit.is_some() {
-            self.latest[0] += 1;
-        }
+        let seq = if edit.is_some() {
+            self.bump(LANE_AUDIO)
+        } else {
+            self.latest[LANE_AUDIO].get()
+        };
         self.audio
             .send((
-                self.latest[0],
+                seq,
                 AudioJob {
                     full,
                     mixer,
@@ -182,18 +245,28 @@ impl Service {
             .is_ok()
     }
     pub fn light(&mut self, level: Option<u8>, streaming: bool) -> bool {
-        if level.is_some() {
-            self.latest[1] += 1;
-        }
+        let seq = if level.is_some() {
+            self.bump(LANE_LIGHT)
+        } else {
+            self.latest[LANE_LIGHT].get()
+        };
         // WMI is only initialized when Quick settings actually needs it.
         let lane = self.light.get_or_insert_with(|| {
-            start::<(Option<u8>, bool)>(self.hwnd, self.tx.clone(), 1, |jobs, send| {
-                let mut wmi = None;
+            start::<(Option<u8>, bool)>(self.hwnd, self.tx.clone(), |jobs, send| {
+                let mut wmi: Option<Backlight> = None;
+                let mut missing_until: Option<Instant> = None;
                 while let Ok((mut seq, (mut change, mut moving))) = jobs.recv() {
                     for (newer, (value, dragging)) in jobs.try_iter() {
                         moving = dragging;
                         seq = newer;
                         change = value.or(change);
+                    }
+                    if change.is_none()
+                        && !moving
+                        && missing_until.is_some_and(|until| Instant::now() < until)
+                    {
+                        send(LANE_LIGHT, seq, Update::Light(None, None));
+                        continue;
                     }
                     if wmi.is_none() {
                         wmi = Backlight::open().ok();
@@ -209,39 +282,52 @@ impl Service {
                         if moving && error.is_none() {
                             continue;
                         }
-                        value = panel.read().ok();
+                        match panel.read() {
+                            Ok(n) => {
+                                value = Some(n);
+                                missing_until = None;
+                            }
+                            Err(e) if Backlight::is_missing(&e) => {
+                                missing_until = Some(Instant::now() + Duration::from_secs(60));
+                            }
+                            Err(_) => {
+                                wmi = None;
+                                missing_until = None;
+                            }
+                        }
+                    } else if change.is_some() {
+                        error = Some("Brightness couldn’t be changed.");
+                    } else {
+                        missing_until = Some(Instant::now() + Duration::from_secs(60));
                     }
-                    if value.is_none() {
-                        wmi = None;
-                    }
-                    send(seq, Update::Light(value, error));
+                    send(LANE_LIGHT, seq, Update::Light(value, error));
                 }
             })
         });
-        lane.send((self.latest[1], (level, streaming))).is_ok()
+        lane.send((seq, (level, streaming))).is_ok()
     }
     pub fn wireless(&self, detail: bool) {
-        let _ = self.radio.send((self.latest[2], RadioJob::Read(detail)));
+        let _ = self
+            .radio
+            .send((self.latest[LANE_RADIO].get(), RadioJob::Read(detail)));
     }
     pub fn radio(&mut self, kind: Kind, on: bool) -> bool {
-        self.latest[2] += 1;
+        let seq = self.bump(LANE_RADIO);
         self.radio
-            .send((self.latest[2], RadioJob::Set(kind, on, radios::request())))
+            .send((seq, RadioJob::Set(kind, on, radios::request())))
             .is_ok()
     }
     pub fn networks(&self) -> bool {
-        self.radio
-            .send((self.latest[2], RadioJob::Networks))
-            .is_ok()
+        let seq = self.bump(LANE_NETWORKS);
+        self.radio.send((seq, RadioJob::Networks)).is_ok()
     }
     pub fn join(&self, net: Network) -> bool {
-        self.radio
-            .send((self.latest[2], RadioJob::Join(net)))
-            .is_ok()
+        let seq = self.bump(LANE_JOIN);
+        self.radio.send((seq, RadioJob::Join(net))).is_ok()
     }
     pub fn next(&self) -> Option<Update> {
         while let Ok((lane, seq, update)) = self.rx.try_recv() {
-            if self.latest[lane] == seq {
+            if self.latest[lane].get() == seq {
                 return Some(update);
             }
         }

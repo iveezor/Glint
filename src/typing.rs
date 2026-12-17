@@ -41,11 +41,14 @@ pub fn paste(hwnd: HWND, text: &mut String) -> bool {
         let mut changed = false;
         if let Ok(h) = GetClipboardData(CF_UNICODETEXT.0 as u32) {
             let mem = HGLOBAL(h.0);
-            let len = (GlobalSize(mem) / 2).min(2 * LIMIT + 2);
+            let len = (GlobalSize(mem) / 2).min(4 * LIMIT + 4);
             let data = GlobalLock(mem).cast::<u16>();
             if !data.is_null() {
                 let slice = std::slice::from_raw_parts(data, len);
-                let end = slice.iter().position(|&u| u == 0).unwrap_or(len);
+                let mut end = slice.iter().position(|&u| u == 0).unwrap_or(len);
+                if end > 0 && (0xd800..=0xdbff).contains(&slice[end - 1]) {
+                    end -= 1;
+                }
                 changed = append(text, &String::from_utf16_lossy(&slice[..end]));
                 let _ = GlobalUnlock(mem);
             }
@@ -133,8 +136,12 @@ impl Field {
         }
         self.erase();
         let room = LIMIT.saturating_sub(self.text.chars().count());
-        let addition: String = clean.chars().take(room).collect();
-        self.text.insert_str(self.pos, &addition);
+        let cut = clean
+            .char_indices()
+            .nth(room)
+            .map_or(clean.len(), |(idx, _)| idx);
+        let addition = &clean[..cut];
+        self.text.insert_str(self.pos, addition);
         self.set(self.pos + addition.len(), false);
     }
     fn prev(&self) -> usize {
@@ -163,6 +170,15 @@ impl Field {
             VK_A if ctrl => {
                 self.anchor = 0;
                 self.set(self.text.len(), true);
+            }
+            VK_BACK if ctrl => {
+                if selection.is_empty() {
+                    self.anchor = self.text[..self.pos]
+                        .trim_end()
+                        .trim_end_matches(|c: char| !c.is_whitespace())
+                        .len();
+                }
+                self.erase();
             }
             VK_DELETE => {
                 if selection.is_empty() {

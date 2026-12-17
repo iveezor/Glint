@@ -2,7 +2,7 @@ use windows::Win32::System::SystemInformation::{GetVersionExW, OSVERSIONINFOEXW}
 
 fn supported(major: u32, minor: u32, build: u32, product_type: u8) -> bool {
     // Desktop Windows 11 reports NT 10.0. Server editions use other product types.
-    major == 10 && minor == 0 && build >= 22000 && product_type == 1
+    (major > 10 || (major == 10 && (minor > 0 || build >= 22000))) && product_type == 1
 }
 
 pub fn windows_11() -> bool {
@@ -31,6 +31,9 @@ mod tests {
     fn windows_11_workstation_only() {
         assert!(supported(10, 0, 22000, 1));
         assert!(supported(10, 0, 26100, 1));
+        assert!(supported(10, 1, 0, 1));
+        assert!(supported(11, 0, 0, 1));
+        assert!(!supported(11, 0, 0, 3));
         assert!(!supported(10, 0, 19045, 1));
         assert!(!supported(10, 0, 26100, 2));
         assert!(!supported(10, 0, 26100, 3));

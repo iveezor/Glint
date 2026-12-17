@@ -210,7 +210,8 @@ impl Menu {
             }
             Owner::Desktop => {
                 let mut m = Menu::new("Desktop", "Windows");
-                m.add("\u{e7c4}", "Workspace", Show(Mode::Workspace));
+                m.add("\u{e7c4}", "Workspace Exposé", Expose);
+                m.add("\u{e8fd}", "Window list", Show(Mode::Workspace));
                 m.add("\u{e7c4}", "Windows Task View", Desktop(Tool::TaskView));
                 m.add("\u{e80f}", "Desktop tools", Desktop(Tool::Board));
                 m.add("\u{e737}", "Desktop widgets", Desktop(Tool::Gallery));
@@ -353,17 +354,17 @@ pub struct Flyout {
     selected: Option<usize>,
 }
 pub fn above(origin: Box2, w: f32, h: f32, width: f32) -> Box2 {
-    let y = if origin.y >= h + 20. {
-        origin.y - h - 9.
+    let y = if origin.y >= h + 8. {
+        (origin.y - h - 9.).max(8.)
     } else if origin.y + origin.h + 9. + h <= 807. {
-        origin.y + origin.h + 9.
+        (origin.y + origin.h + 9.).max(8.)
     } else {
-        (origin.y + origin.h * 0.5 - h * 0.5).clamp(12., 807. - h)
+        let max_y = (807. - h).max(8.);
+        (origin.y + origin.h * 0.5 - h * 0.5).clamp(8., max_y)
     };
+    let max_x = (width - w - 12.).max(12.);
     b(
-        (origin.x + (origin.w - w) * 0.5)
-            .round()
-            .clamp(12., width - w - 12.),
+        (origin.x + (origin.w - w) * 0.5).round().clamp(12., max_x),
         y.round(),
         w,
         h,
@@ -411,10 +412,10 @@ impl Flyout {
                 // Over an open launcher keep the rest of the dock in place.
                 let pill = parent.base_bounds();
                 bounds = above(pill, w, h, width);
-                bounds.y = pill.y + pill.h - h;
+                bounds.y = (pill.y + pill.h - h).max(8.);
             }
         } else if owner == Owner::Activity && origin.w > 300. {
-            bounds.y = origin.y.min(807. - h);
+            bounds.y = origin.y.min((807. - h).max(8.));
         }
         let source = source.map(|(_, p)| p);
         let switching = source.is_some_and(Layer::holding_panel);
@@ -610,15 +611,13 @@ impl Flyout {
                 let a = self.hits[i].0;
                 if self.selected.is_none() {
                     highlight.bounds = a;
+                    scene.glide(highlight, a.x, a.y, 0)?;
+                    scene.opacity(highlight, 1., 36)?;
+                } else if (highlight.bounds.y - a.y).abs() > 49. {
+                    highlight.bounds = a;
                     scene.reset(highlight)?;
-                    scene.fade(highlight, 0., 1., if scene.motion { 36 } else { 1 })?;
                 } else {
-                    if (highlight.bounds.y - a.y).abs() > 49. {
-                        highlight.bounds = a;
-                        scene.reset(highlight)?;
-                    } else {
-                        scene.glide(highlight, a.x, a.y, 36)?;
-                    }
+                    scene.glide(highlight, a.x, a.y, 36)?;
                 }
             } else {
                 scene.opacity(highlight, 0., 48)?;
@@ -704,5 +703,18 @@ mod tests {
         assert_eq!(s.dock, before);
         assert!(m.rows.iter().any(|r| r.action == Action::Pin(3)));
         assert_eq!(m.rows.len(), 2);
+    }
+    #[test]
+    fn above_never_panics_on_narrow_screens_and_clears_wrapped_dock() {
+        for w in [380., 445., 960., 1080., 1440.] {
+            let l = Layout::new(w, 807., Mode::Bar).with_pins(28);
+            for (fw, fh) in [(272., 690.), (422., 478.), (272., 801.)] {
+                let r = above(l.icon(0), fw, fh, w);
+                assert!(r.x.is_finite() && r.y >= 8. && r.w == fw && r.h == fh);
+            }
+        }
+        let l = Layout::new(1440., 807., Mode::Bar).with_pins(28);
+        let start = above(l.icon(0), 272., 690., 1440.);
+        assert!(start.y >= 8. && start.y + start.h <= l.apps.y);
     }
 }

@@ -70,7 +70,16 @@ fn loopback_browser() {
                 "received":snapshot.received,"sent":snapshot.sent,"offers":snapshot.offers,
                 "bytes":snapshot.progress.as_ref().map(|p|p.done),"message":snapshot.message
             });
-            fs::write(root.join("state.json"), status.to_string()).unwrap();
+            let tmp = root.join("state.json.tmp");
+            let state = root.join("state.json");
+            fs::write(&tmp, status.to_string()).unwrap();
+            for attempt in 0..20 {
+                match fs::rename(&tmp, &state) {
+                    Ok(()) => break,
+                    Err(e) if attempt == 19 => panic!("rename state.json: {e}"),
+                    Err(_) => thread::sleep(Duration::from_millis(5)),
+                }
+            }
         }
         let signal = root.join("action");
         if let Ok(command) = fs::read_to_string(&signal) {

@@ -129,7 +129,7 @@ pub fn draw(c: &Canvas, s: &State, h: &mut Hits) {
             today.month_name(),
             today.day
         ),
-        b(134., 15., 181., 39.),
+        b(134., 15., 170., 39.),
         14,
         DIM,
     );

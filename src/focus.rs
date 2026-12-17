@@ -290,6 +290,7 @@ impl App {
         self.edge.reset();
         self.track_edges();
         if active(&self.s) {
+            self.close_expose(false);
             self.suspend_notice()?;
             if self.s.mode != Mode::Bar {
                 self.mode(Mode::Bar)?;
@@ -346,8 +347,10 @@ mod tests {
             assert_eq!(wav.len(), 44 + SAMPLES * 2);
             assert_eq!(&wav[8..12], b"WAVE");
             let x: Vec<f32> = wav[44..]
-                .chunks_exact(2)
-                .map(|p| i16::from_le_bytes([p[0], p[1]]) as f32)
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&p| i16::from_le_bytes(p) as f32)
                 .collect();
             let energy = x.iter().map(|v| v * v).sum::<f32>();
             let correlation = x.windows(2).map(|w| w[0] * w[1]).sum::<f32>() / energy;

@@ -34,22 +34,18 @@ fn round_trip() -> Result<()> {
 
 unsafe fn exercise(hwnd: HWND) -> Result<()> {
     let mut state = State::new(true, true);
-    let screen = Screen::fit(
-        RECT {
-            left: 0,
-            top: 0,
-            right: 1800,
-            bottom: 1125,
-        },
-        1125,
-        120,
-        false,
-    );
+    let area = RECT {
+        left: 0,
+        top: 0,
+        right: 1800,
+        bottom: 1125,
+    };
+    let screen = Screen::fit(area, area, 1125, 120, false);
     let mut view = View::new(hwnd, &state, screen)?;
     let idle = view.layout;
     assert_eq!(
         view.hit(idle.desk.x + 16., idle.desk.y + 17.),
-        Action::Show(Mode::Workspace)
+        Action::Expose
     );
     assert_eq!(view.hit(idle.desk.x + 57., idle.desk.y + 17.), Action::Desk);
     for motion in [true, false] {
@@ -176,10 +172,7 @@ unsafe fn exercise(hwnd: HWND) -> Result<()> {
         state.mode = Mode::Workspace;
         view.transition(&state)?;
         assert!(view.media.holding_panel());
-        assert!(view
-            .hits
-            .iter()
-            .any(|h| h.1 == Action::Desktop(Tool::TaskView)));
+        assert!(view.hits.iter().any(|h| h.1 == Action::Expose));
         state.wins = (0..13)
             .map(|i| shell::Window {
                 hwnd: HWND::default(),

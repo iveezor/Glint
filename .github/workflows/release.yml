@@ -1,0 +1,96 @@
+name: Publish GitHub Release
+on:
+  workflow_dispatch:
+    inputs:
+      notes:
+        description: Optional custom release highlights (markdown bullets)
+        required: false
+        type: string
+        default: ''
+      prerelease:
+        description: Mark as pre-release
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: glint-release
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: Publish signed build from glint-updates
+    if: github.repository == 'iveezor/Glint' && github.repository_id == '1498347150'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          ref: glint-updates
+          persist-credentials: false
+      - name: Verify signed installer and publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CUSTOM_NOTES: ${{ inputs.notes }}
+          IS_PRERELEASE: ${{ inputs.prerelease }}
+        run: |
+          set -euo pipefail
+          version=$(jq -er '.version' windows-x64.json)
+          commit=$(jq -er '.commit' windows-x64.json)
+          expected_sha=$(jq -er '.sha256' windows-x64.json)
+          expected_size=$(jq -er '.size' windows-x64.json)
+
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          [[ "$commit" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$expected_sha" =~ ^[0-9a-f]{64}$ ]]
+
+          actual_size=$(stat -c%s Glint-Windows11-x64.msi)
+          actual_sha=$(sha256sum Glint-Windows11-x64.msi | awk '{print $1}')
+          test "$actual_size" = "$expected_size"
+          test "$actual_sha" = "$expected_sha"
+
+          tag="v${version}"
+          msi="Glint-${version}-Windows11-x64.msi"
+          cp Glint-Windows11-x64.msi "$msi"
+          printf '%s  %s\n' "$actual_sha" "$msi" > release-SHA256SUMS.txt
+          mv release-SHA256SUMS.txt SHA256SUMS.txt
+
+          if gh release view "$tag" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release $tag already exists."
+            exit 0
+          fi
+
+          notes_file="$RUNNER_TEMP/notes.md"
+          {
+            echo "## Glint ${version} for Windows 11"
+            echo ""
+            if [[ -n "$CUSTOM_NOTES" ]]; then
+              printf '%s\n' "$CUSTOM_NOTES"
+            else
+              echo "Signed Windows 11 x64 build published from commit \`${commit:0:7}\`."
+            fi
+            echo ""
+            echo "### Install"
+            echo ""
+            echo "1. Use **Windows 11 x64**. Existing Glint installs with automatic updates enabled will pull **${version}** automatically."
+            echo "2. To install manually, quit Glint, download [${msi}](https://github.com/${GITHUB_REPOSITORY}/releases/download/${tag}/${msi}) and [SHA256SUMS.txt](https://github.com/${GITHUB_REPOSITORY}/releases/download/${tag}/SHA256SUMS.txt), verify with \`Get-FileHash -Algorithm SHA256 .\\${msi}\`, and run the MSI."
+          } > "$notes_file"
+
+          args=(
+            release create "$tag"
+            "$msi"
+            "SHA256SUMS.txt"
+            -R "$GITHUB_REPOSITORY"
+            --target "$commit"
+            --title "Glint ${version} for Windows 11"
+            --notes-file "$notes_file"
+          )
+          if [[ "$IS_PRERELEASE" == "true" ]]; then
+            args+=(--prerelease)
+          else
+            args+=(--latest)
+          fi
+          gh "${args[@]}"

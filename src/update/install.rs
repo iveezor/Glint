@@ -49,8 +49,19 @@ fn executable() -> Option<PathBuf> {
     dir.is_absolute()
         .then(|| dir.join("Programs").join("Glint").join("Glint.exe"))
 }
+fn normalize(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    let stripped = if let Some(unc) = text.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else if let Some(rest) = text.strip_prefix(r"\\?\") {
+        rest.to_owned()
+    } else {
+        text.into_owned()
+    };
+    stripped.trim_end_matches(['\\', '/']).to_owned()
+}
 fn same(a: &Path, b: &Path) -> bool {
-    a.as_os_str().eq_ignore_ascii_case(b.as_os_str())
+    normalize(a).eq_ignore_ascii_case(&normalize(b))
 }
 // A direct deployment can leave a signed copy of its exact installer here
 // after ERROR_INSTALL_ALREADY_RUNNING. A portable executable, an unsigned
@@ -116,10 +127,12 @@ fn updates() -> PathBuf {
     shell::data_file("Updates")
 }
 fn direct(dir: &Path) -> bool {
+    let root = updates();
     let name = dir.file_name().and_then(|v| v.to_str()).unwrap_or_default();
     name.len() == 32
         && name.bytes().all(|c| c.is_ascii_hexdigit())
-        && dir.parent().is_some_and(|p| same(p, &updates()))
+        && dir.parent().is_some_and(|p| same(p, &root))
+        && real_directory(&root)
         && real_directory(dir)
 }
 pub fn new_stage() -> Option<PathBuf> {
@@ -130,9 +143,22 @@ pub fn new_stage() -> Option<PathBuf> {
         return None;
     }
     fs::create_dir_all(&root).ok()?;
+    if !real_directory(&root) {
+        return None;
+    }
     let dir = root.join(data_encoding::HEXLOWER.encode(&nonce));
     fs::create_dir(&dir).ok()?;
-    Some(dir)
+    real_directory(&dir).then_some(dir)
+}
+pub fn remove_stage(dir: &Path) {
+    if !direct(dir) {
+        return;
+    }
+    // Never recursively remove the contents of a user-controlled path.
+    for name in [MSI, META, HELPER, LOADER, "ready", "commit"] {
+        let _ = fs::remove_file(dir.join(name));
+    }
+    let _ = fs::remove_dir(dir);
 }
 fn older(path: &Path, secs: u64) -> bool {
     fs::metadata(path)
@@ -148,11 +174,7 @@ pub fn clean() {
     for entry in dirs.flatten() {
         let dir = entry.path();
         if direct(&dir) && older(&dir, 3600) {
-            // Never recursively remove the contents of a user-controlled path.
-            for name in [MSI, META, HELPER, LOADER, "ready", "commit"] {
-                let _ = fs::remove_file(dir.join(name));
-            }
-            let _ = fs::remove_dir(dir);
+            remove_stage(&dir);
         }
     }
 }
@@ -179,6 +201,9 @@ fn read_locked(path: &Path, max: usize) -> Option<(File, Vec<u8>)> {
     }
     let mut bytes = Vec::with_capacity(meta.len() as usize);
     (&file).take(max as u64 + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() > max {
+        return None;
+    }
     Some((file, bytes))
 }
 pub fn verified(dir: &Path) -> Option<(Manifest, File)> {
@@ -215,8 +240,8 @@ impl Parent {
             same(Path::new(&found), exe).then_some(p)
         }
     }
-    fn exited(&self) -> bool {
-        unsafe { WaitForSingleObject(self.0, 90_000) == WAIT_OBJECT_0 }
+    fn exited(&self, timeout_ms: u32) -> bool {
+        unsafe { WaitForSingleObject(self.0, timeout_ms) == WAIT_OBJECT_0 }
     }
 }
 fn installer() -> Option<PathBuf> {
@@ -237,6 +262,16 @@ fn install_package(msiexec: &Path, dir: &Path) -> Option<i32> {
         .status()
         .ok()
         .and_then(|s| s.code())
+}
+fn relaunch(app: &Path) {
+    if app.is_file() {
+        if let Some(dir) = app.parent() {
+            let _ = Command::new(app)
+                .current_dir(dir)
+                .arg("--after-update")
+                .spawn();
+        }
+    }
 }
 
 // The exact same executable is already in place. MSI can register it without
@@ -297,37 +332,55 @@ pub fn apply(pid: u32) {
     let Some((m, lock)) = verified(dir) else {
         return;
     };
-    if !m.newer()
-        || File::create_new(dir.join("ready")).is_err()
-        || !parent.exited()
-        || !dir.join("commit").is_file()
-        || installed_version().as_deref() != Some(VERSION)
-    {
+    if !m.newer() || File::create_new(dir.join("ready")).is_err() {
+        return;
+    }
+    let mut exited = parent.exited(90_000);
+    if !dir.join("commit").is_file() {
+        return;
+    }
+    if !exited {
+        exited = parent.exited(30_000);
+    }
+    let current = installed_version();
+    if !exited || current.as_deref() != Some(VERSION) {
+        drop(lock);
+        if current.is_some() {
+            relaunch(&app);
+        }
         return;
     }
     // The primary dock has exited. The taskbar restorer also holds the
     // executable while it finishes handing control back to Explorer.
+    let mut writable = false;
     for _ in 0..50 {
         if OpenOptions::new().write(true).open(&app).is_ok() {
+            writable = true;
             break;
         }
         std::thread::sleep(Duration::from_millis(80));
+    }
+    if !writable {
+        drop(lock);
+        if installed_version().is_some() {
+            relaunch(&app);
+        }
+        return;
     }
     let _ = fs::write(last_attempt(), &m.sha256);
     let status = install_package(&msiexec, dir);
     drop(lock);
     let current = installed_version();
-    if matches!(status, Some(0 | 3010)) && current.as_deref() == Some(&m.version) {
+    if status == Some(1618)
+        || (matches!(status, Some(0 | 3010)) && current.as_deref() == Some(&m.version))
+    {
         let _ = fs::remove_file(last_attempt());
     }
     let _ = fs::remove_file(dir.join(MSI));
     // On installer contention or rollback, bring back the previous dock.
     // Never override a user who removed Glint during the handoff.
-    if current.is_some() && app.is_file() {
-        let _ = Command::new(&app)
-            .current_dir(app.parent().unwrap())
-            .arg("--after-update")
-            .spawn();
+    if current.is_some() {
+        relaunch(&app);
     }
 }
 #[cfg(test)]
@@ -337,12 +390,21 @@ mod tests {
     fn pending_registration_requires_an_exact_target_and_signed_current_version() {
         use Deployment::*;
         let app = Path::new(r"C:\Local\Programs\Glint\Glint.exe");
+        let verbatim = Path::new(r"\\?\C:\Local\Programs\Glint\Glint.exe");
         let portable = Path::new(r"C:\Downloads\Glint.exe");
         let good = || Some(VERSION.to_owned());
         assert_eq!(
             identify(app, app, Some(VERSION), || panic!()),
             Some(Registered)
         );
+        assert_eq!(
+            identify(verbatim, app, Some(VERSION), || panic!()),
+            Some(Registered)
+        );
+        assert!(same(
+            Path::new(r"\\?\C:\Updates\"),
+            Path::new(r"c:\updates")
+        ));
         assert_eq!(identify(app, app, None, good), Some(Pending));
         assert_eq!(identify(app, app, Some("0.1.0"), good), None);
         assert_eq!(identify(app, app, None, || None), None);

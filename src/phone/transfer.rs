@@ -128,13 +128,22 @@ impl Transfer {
             p.done = done;
             let elapsed = self.last_activity.duration_since(self.sample.0);
             if elapsed >= Duration::from_millis(250) {
-                let rate = ((done - self.sample.1) as f64 / elapsed.as_secs_f64()) as u64;
+                let rate =
+                    (done.saturating_sub(self.sample.1) as f64 / elapsed.as_secs_f64()) as u64;
                 p.rate = if p.rate == 0 {
                     rate
                 } else {
                     (2 * p.rate + rate) / 3
                 };
                 self.sample = (self.last_activity, done);
+            }
+        }
+    }
+    fn stop_upload(&mut self, id: u32) {
+        if !self.stopped_uploads.contains(&id) {
+            self.stopped_uploads.push_back(id);
+            if self.stopped_uploads.len() > 48 {
+                self.stopped_uploads.pop_front();
             }
         }
     }
@@ -145,10 +154,7 @@ impl Transfer {
         if self.incoming.take().is_some() {
             // An approval can outlive a network hiccup. Never resurrect a
             // file the user cancelled on the PC while the phone was offline.
-            self.stopped_uploads.push_back(id);
-            if self.stopped_uploads.len() > 48 {
-                self.stopped_uploads.pop_front();
-            }
+            self.stop_upload(id);
         }
         self.credit = false;
         self.state.progress = None;
@@ -202,7 +208,10 @@ impl Transfer {
         };
         let id = file.id;
         match file.commit() {
-            Err(e) => self.failed(peer, id, e),
+            Err(e) => {
+                self.stop_upload(id);
+                self.failed(peer, id, e)
+            }
             Ok(name) => {
                 self.state.progress = None;
                 self.state.received += 1;

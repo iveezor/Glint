@@ -2,29 +2,123 @@
 //! Never activate the dock on arrival. Never take a menu out from under the mouse.
 use super::*;
 use notifications::{Access, Notice};
-use std::collections::VecDeque;
+use std::{collections::VecDeque, time::Duration};
+use windows::{Foundation::TimeSpan, UI::Composition::*};
+use windows_numerics::{Vector2, Vector3};
 
 pub const EXPIRE: usize = 17;
 pub const CLEAR: usize = 18;
 pub const PENDING: usize = 19;
 const HOLD_MS: u32 = 5800;
+const PEEK_HOLD_MS: u64 = 4200;
+const ARRIVE_MS: i64 = 285;
+const RETURN_MS: i64 = 340;
+const STACK_MS: i64 = 280;
+const MAX_STACK: usize = 3;
+// Receding poses behind the front pill (top-center anchored so width shrinks
+// symmetrically while each card peeks cleanly above the main media capsule).
+const STACK_POSES: [(f32, f32, f32); MAX_STACK] =
+    [(0.94, -7.5, 0.78), (0.88, -14.0, 0.54), (0.82, -19.5, 0.32)];
+const MARQUEE_LEFT_FADE: f32 = 8.;
+const MARQUEE_RIGHT_FADE: f32 = 14.;
+const MARQUEE_GAP: f32 = 36.;
+const MARQUEE_SPEED: f32 = 42.;
+const MARQUEE_DELAY_MS: i64 = 1000;
+const MARQUEE_LOOP_REST_MS: i64 = 750;
+const MARQUEE_MAX_TEXT_W: f32 = 1150.;
 
-// The visible notice counts against the cap. A privacy transition can always
-// put it back at the front without evicting another unread message.
-fn enqueue(queue: &mut VecDeque<Notice>, current: Option<&Notice>, n: Notice) -> bool {
-    if queue.len() + usize::from(current.is_some()) >= notifications::CAPACITY
-        || current.is_some_and(|v| v.id == n.id)
-        || queue.iter().any(|v| v.id == n.id)
-    {
+fn v2(x: f32, y: f32) -> Vector2 {
+    Vector2 { X: x, Y: y }
+}
+fn v3(x: f32, y: f32, z: f32) -> Vector3 {
+    Vector3 { X: x, Y: y, Z: z }
+}
+fn ts_ms(n: i64) -> TimeSpan {
+    TimeSpan {
+        Duration: n * 10_000,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StackShift {
+    PushBack,
+    PopForward,
+    Steady,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct TitleSpan {
+    title_x: f32,
+    inner_w: f32,
+    vp_x: f32,
+    vp_w: f32,
+}
+
+fn title_span(pill_w: f32, app_label_w: f32) -> TitleSpan {
+    let app_width = app_label_w.ceil().clamp(21., 95.) + 2.;
+    let title_x = 52. + app_width;
+    let right_edge = (pill_w - 39.).max(title_x + 16.);
+    let inner_w = (right_edge - title_x).max(16.);
+    let vp_x = (title_x - MARQUEE_LEFT_FADE).max(44.);
+    let vp_w = (right_edge - vp_x).max(24.);
+    TitleSpan {
+        title_x,
+        inner_w,
+        vp_x,
+        vp_w,
+    }
+}
+
+fn needs_marquee(text_w: f32, span: TitleSpan) -> bool {
+    text_w > span.inner_w + 1.
+}
+
+fn is_duplicate(queue: &VecDeque<Notice>, current: Option<&Notice>, n: &Notice) -> bool {
+    current.is_some_and(|v| v.id == n.id) || queue.iter().any(|v| v.id == n.id)
+}
+
+// Push a newly arriving notification directly to the front while preserving
+// the previous front at index 0 of the LIFO receding stack (capped at CAPACITY).
+fn push_front_active(
+    queue: &mut VecDeque<Notice>,
+    current: &mut Option<Notice>,
+    n: Notice,
+) -> bool {
+    if is_duplicate(queue, current.as_ref(), &n) {
         return false;
     }
-    queue.push_back(n);
+    if let Some(old) = current.replace(n) {
+        while queue.len() >= notifications::CAPACITY.saturating_sub(1) {
+            queue.pop_back();
+        }
+        queue.push_front(old);
+    }
+    true
+}
+
+// Enqueue while presentation is deferred (menu/flyout/Exposé open), preserving
+// LIFO recency so the newest alert surfaces first with older ones stacked behind.
+fn enqueue_lifo(queue: &mut VecDeque<Notice>, current: Option<&Notice>, n: Notice) -> bool {
+    if is_duplicate(queue, current, &n) {
+        return false;
+    }
+    let limit = notifications::CAPACITY.saturating_sub(usize::from(current.is_some()));
+    if limit == 0 {
+        return false;
+    }
+    while queue.len() >= limit {
+        queue.pop_back();
+    }
+    queue.push_front(n);
     true
 }
 
 fn pause(queue: &mut VecDeque<Notice>, current: &mut Option<Notice>) {
     queue.retain(|n| n.id.is_some());
     if let Some(n) = current.take().filter(|n| n.id.is_some()) {
+        while queue.len() >= notifications::CAPACITY {
+            queue.pop_back();
+        }
         queue.push_front(n);
     }
 }
@@ -33,9 +127,11 @@ fn expired(queue: &mut VecDeque<Notice>, current: Option<&Notice>) -> bool {
     queue.retain(|n| n.id.is_some());
     current.is_some_and(|n| n.id.is_none())
 }
+
 pub fn dismiss_at(a: Box2) -> Box2 {
     b(a.x + a.w - 39., a.y + 5., 32., a.h - 10.)
 }
+
 fn mark(c: &Canvas, n: &Notice, a: Box2) {
     if n.logo.w > 0 {
         c.rounded_image(&n.logo, a, a.w * 0.3);
@@ -46,7 +142,8 @@ fn mark(c: &Canvas, n: &Notice, a: Box2) {
         c.sym(if timer { "\u{e916}" } else { "\u{ea8f}" }, a, 15, tint);
     }
 }
-fn compact(c: &Canvas, n: &Notice) {
+
+fn compact(c: &Canvas, n: &Notice, draw_title: bool) {
     let a = b(0., 0., c.w, c.h);
     let timer = n.id.is_none();
     c.reflection(
@@ -54,17 +151,42 @@ fn compact(c: &Canvas, n: &Notice) {
         21.,
         (12., 28.),
         (85., 53.),
-        if timer { 0x2dffb857 } else { 0x29539eff },
+        if timer { 0x2dffb857 } else { 0x295ba4ff },
     );
     mark(c, n, b(9., 7., 28., 28.));
     let app_width = c.label_width(&n.app, 14).ceil().clamp(21., 95.) + 2.;
     c.bold(&n.app, b(46., 0., app_width, 41.), 14, WHITE);
-    let x = 52. + app_width;
-    c.text(&n.title, b(x, 0., c.w - 37. - x, 41.), 13, 0xffd4dae5);
+    if draw_title {
+        let x = 52. + app_width;
+        c.text(
+            &n.title,
+            b(x, 0., (c.w - 37. - x).max(0.), 41.),
+            13,
+            0xffd4dae5,
+        );
+    }
     let end = dismiss_at(a);
     c.fill(inset(end, 5.), 11., 0x11ffffff);
     c.sym("\u{e711}", end, 10, DIM);
 }
+
+fn paint_stack_card(c: &Canvas, n: &Notice, slot: usize) {
+    let a = b(0., 0., c.w, c.h);
+    let timer = n.id.is_none();
+    let tint = match (timer, slot) {
+        (true, 0) => 0x24ffb857,
+        (true, _) => 0x16ffb857,
+        (false, 0) => 0x226cb4ff,
+        (false, _) => 0x146cb4ff,
+    };
+    c.reflection(a, 21., (c.w * 0.5, 4.), (c.w * 0.44, 18.), tint);
+    // Crisp top-edge glass sheen so the peeking lip above the front pill reads cleanly.
+    c.line(22., 1.2, (c.w - 22.).max(22.), 1.2, 0x22deeeff, 1.);
+    mark(c, n, b(9., 7., 28., 28.));
+    let app_width = c.label_width(&n.app, 14).ceil().clamp(21., 95.) + 2.;
+    c.bold(&n.app, b(46., 0., app_width, 41.), 14, 0xb0ffffff);
+}
+
 pub fn detail(c: &Canvas, n: &Notice, a: Box2, h: &mut ui::Hits) {
     mark(c, n, b(a.x + 12., a.y + 10., 29., 29.));
     let x = a.x + 51.;
@@ -97,8 +219,166 @@ pub fn detail(c: &Canvas, n: &Notice, a: Box2, h: &mut ui::Hits) {
     c.sym("\u{e711}", close, 11, DIM);
     h.push((close, Action::HideNotice));
 }
-const ARRIVE_MS: i64 = 285;
-const RETURN_MS: i64 = 340;
+
+/// GPU-composited seamless horizontal marquee with alpha-faded proportional edges
+/// and an exact 1-second initial dwell before panning. Zero CPU wakeups while running.
+pub(crate) struct Marquee {
+    _strip: Layer,
+    source: CompositionSurfaceBrush,
+    period: f32,
+    running: bool,
+}
+
+impl Marquee {
+    fn new(
+        scene: &Scene,
+        host: &Layer,
+        title: &str,
+        text_w: f32,
+        span: TitleSpan,
+        start_now: bool,
+    ) -> Result<Self> {
+        let comp = &scene.comp;
+        let h = host.bounds.h;
+        let left_pad = (span.title_x - span.vp_x).max(0.);
+        let eff_w = text_w.ceil().min(MARQUEE_MAX_TEXT_W);
+        let period = eff_w + MARQUEE_GAP;
+        let strip_w = (left_pad + period + eff_w + 16.).ceil().min(2400.);
+        let strip = scene.detached_surface(b(0., 0., strip_w, h), scene.scale)?;
+        scene.paint(&strip, |c| {
+            c.text(title, b(left_pad, 0., eff_w + 4., 41.), 13, 0xffd4dae5);
+            c.text(
+                title,
+                b(left_pad + period, 0., eff_w + 4., 41.),
+                13,
+                0xffd4dae5,
+            );
+        })?;
+
+        let source: CompositionSurfaceBrush = strip.node.Brush()?.cast()?;
+        source.SetStretch(CompositionStretch::None)?;
+        source.SetHorizontalAlignmentRatio(0.)?;
+        source.SetVerticalAlignmentRatio(0.)?;
+        source.SetCenterPoint(v2(0., 0.))?;
+        let inv = 1. / scene.scale.max(0.5);
+        source.SetScale(v2(inv, inv))?;
+        source.SetOffset(v2(0., 0.))?;
+        source.SetBitmapInterpolationMode(CompositionBitmapInterpolationMode::Linear)?;
+
+        let mask = comp.CreateLinearGradientBrush()?;
+        mask.SetMappingMode(CompositionMappingMode::Relative)?;
+        mask.SetStartPoint(v2(0., 0.))?;
+        mask.SetEndPoint(v2(1., 0.))?;
+        let l_stop = (left_pad / span.vp_w).clamp(0.02, 0.28);
+        let r_stop = (1. - MARQUEE_RIGHT_FADE / span.vp_w).clamp(0.72, 0.98);
+        for (pos, argb) in [
+            (0., 0x00ff_ffff),
+            (l_stop, 0xffff_ffff),
+            (r_stop, 0xffff_ffff),
+            (1., 0x00ff_ffff),
+        ] {
+            mask.ColorStops()?
+                .Append(&comp.CreateColorGradientStopWithOffsetAndColor(pos, comp_color(argb))?)?;
+        }
+
+        let masked = comp.CreateMaskBrush()?;
+        masked.SetSource(&source)?;
+        masked.SetMask(&mask)?;
+
+        let node = comp.CreateSpriteVisual()?;
+        node.SetSize(v2(span.vp_w, h))?;
+        node.SetOffset(v3(span.vp_x, 0., 0.))?;
+        node.SetBrush(&masked)?;
+        host.node.Children()?.InsertAtTop(&node)?;
+
+        let mut marquee = Self {
+            _strip: strip,
+            source,
+            period,
+            running: false,
+        };
+        if start_now {
+            marquee.start(scene);
+        }
+        Ok(marquee)
+    }
+
+    fn start(&mut self, scene: &Scene) {
+        if !scene.motion || self.period <= 0. {
+            self.pause();
+            return;
+        }
+        let pan_ms = ((self.period / MARQUEE_SPEED) * 1000.).round().max(800.) as i64;
+        let total_ms = MARQUEE_LOOP_REST_MS + pan_ms;
+        let rest_frac = (MARQUEE_LOOP_REST_MS as f32 / total_ms as f32).clamp(0.02, 0.45);
+        let ok = (|| -> Result<()> {
+            let comp = &scene.comp;
+            let linear = comp.CreateLinearEasingFunction()?;
+            let anim = comp.CreateVector2KeyFrameAnimation()?;
+            anim.SetDuration(ts_ms(total_ms))?;
+            anim.SetDelayTime(ts_ms(MARQUEE_DELAY_MS - MARQUEE_LOOP_REST_MS))?;
+            anim.SetIterationBehavior(AnimationIterationBehavior::Forever)?;
+            anim.InsertKeyFrame(0., v2(0., 0.))?;
+            anim.InsertKeyFrameWithEasingFunction(rest_frac, v2(0., 0.), &linear)?;
+            anim.InsertKeyFrameWithEasingFunction(1., v2(-self.period, 0.), &linear)?;
+            self.source.StartAnimation(h!("Offset"), &anim)
+        })();
+        self.running = ok.is_ok();
+    }
+
+    fn pause(&mut self) {
+        let _ = self.source.StopAnimation(h!("Offset"));
+        let _ = self.source.SetOffset(v2(0., 0.));
+        self.running = false;
+    }
+
+    fn resume(&mut self, scene: &Scene) {
+        if !self.running {
+            self.start(scene);
+        }
+    }
+}
+
+fn animate_stack_pose(
+    scene: &Scene,
+    card: &mut Layer,
+    x: f32,
+    y: f32,
+    scale: f32,
+    opacity: f32,
+    animate: bool,
+) -> Result<()> {
+    card.bounds.x = x;
+    card.bounds.y = y;
+    let to_pos = v3(x, y, 0.);
+    let to_scale = v3(scale, scale, 1.);
+    if !animate || !scene.motion {
+        for prop in [h!("Offset"), h!("Scale"), h!("Opacity")] {
+            card.node.StopAnimation(prop)?;
+        }
+        card.node.SetOffset(to_pos)?;
+        card.node.SetScale(to_scale)?;
+        return card.node.SetOpacity(opacity);
+    }
+    let comp = &scene.comp;
+    let ease = comp.CreateCubicBezierEasingFunction(v2(0.19, 0.83), v2(0.20, 1.))?;
+
+    let pos = comp.CreateVector3KeyFrameAnimation()?;
+    pos.SetDuration(ts_ms(STACK_MS))?;
+    pos.InsertKeyFrameWithEasingFunction(1., to_pos, &ease)?;
+    card.node.StartAnimation(h!("Offset"), &pos)?;
+
+    let sc = comp.CreateVector3KeyFrameAnimation()?;
+    sc.SetDuration(ts_ms(STACK_MS))?;
+    sc.InsertKeyFrameWithEasingFunction(1., to_scale, &ease)?;
+    card.node.StartAnimation(h!("Scale"), &sc)?;
+
+    let op = comp.CreateScalarKeyFrameAnimation()?;
+    op.SetDuration(ts_ms(STACK_MS))?;
+    op.InsertKeyFrameWithEasingFunction(1., opacity, &ease)?;
+    card.node.StartAnimation(h!("Opacity"), &op)
+}
+
 impl View {
     // Fade the greeting into the live track inside the existing clip. A real
     // alert already animating here owns the transition and must stay visible.
@@ -113,14 +393,11 @@ impl View {
         self.outgoing_banner = Some(old);
         self.timer(CLEAR, RETURN_MS as u32 + 32);
         self.scene.label_motion(&self.media.content, false, 0)?;
-        self.media.content.SetOffset(windows_numerics::Vector3 {
-            X: 0.,
-            Y: 7.,
-            Z: 0.,
-        })?;
+        self.media.content.SetOffset(v3(0., 7., 0.))?;
         self.scene
             .label_motion(&self.media.content, true, RETURN_MS)
     }
+
     pub fn finish_banner(&mut self) -> Result<()> {
         self.cancel(CLEAR);
         if let Some(layer) = self.outgoing_banner.take() {
@@ -128,10 +405,14 @@ impl View {
         }
         Ok(())
     }
+
     // Keep at most one retiring notice. A timer for an old label must never
     // remove a new alert, even if it arrives halfway through the return.
     fn retire_banner(&mut self, duration: i64) -> Result<()> {
         self.finish_banner()?;
+        if let Some(mut m) = self.marquee.take() {
+            m.pause();
+        }
         if let Some(layer) = self.banner.take() {
             if duration == 0 || !self.scene.motion {
                 layer.node.Parent()?.Children()?.Remove(&layer.node)?;
@@ -143,14 +424,32 @@ impl View {
         }
         Ok(())
     }
+
     pub fn clear_banner(&mut self) -> Result<()> {
         self.retire_banner(0)?;
+        self.clear_notice_stack();
         self.scene.label_motion(&self.media.content, true, 0)
     }
+
     pub fn show_banner(&mut self, n: &Notice) -> Result<()> {
         let layer = self.scene.notice_layer(&self.media)?;
+        let span = title_span(layer.bounds.w, self.scene.text_width(&n.app, 14, true));
+        let text_w = self.scene.text_width(&n.title, 13, false);
+        let scroll = needs_marquee(text_w, span);
+        let start_now = self.scene.motion && !self.tucked && self.panel.is_none();
+        let mut next_marquee = None;
         let res = (|| -> Result<()> {
-            self.scene.paint(&layer, |c| compact(c, n))?;
+            self.scene.paint(&layer, |c| compact(c, n, !scroll))?;
+            if scroll {
+                next_marquee = Some(Marquee::new(
+                    &self.scene,
+                    &layer,
+                    &n.title,
+                    text_w,
+                    span,
+                    start_now,
+                )?);
+            }
             // A new notice during the return can reuse the retiring label's
             // remaining fade while the track reverses direction.
             if self.banner.is_some() {
@@ -168,10 +467,224 @@ impl View {
             return Err(err);
         }
         self.banner = Some(layer);
+        self.marquee = next_marquee;
+        Ok(())
+    }
+
+    pub(crate) fn pause_marquee(&mut self) {
+        if let Some(m) = &mut self.marquee {
+            m.pause();
+        }
+    }
+
+    pub(crate) fn resume_marquee(&mut self) {
+        if let Some(m) = &mut self.marquee {
+            m.resume(&self.scene);
+        }
+    }
+
+    pub(crate) fn notice_stack_depth(&self) -> usize {
+        self.notice_stack.len()
+    }
+
+    fn clear_notice_stack(&mut self) {
+        for card in self.notice_stack.drain(..) {
+            self.scene.remove(&card);
+        }
+    }
+
+    fn spawn_stack_card(&self, media: Box2, scale: f32, dy: f32, opacity: f32) -> Result<Layer> {
+        let mut card = self
+            .scene
+            .layer(b(media.x, media.y + dy, media.w, media.h), 21.)?;
+        card.node.SetCenterPoint(v3(media.w * 0.5, 0., 0.))?;
+        card.node.SetScale(v3(scale, scale, 1.))?;
+        card.node.SetOpacity(opacity)?;
+        card.bounds.x = media.x;
+        card.bounds.y = media.y + dy;
+        Ok(card)
+    }
+
+    fn order_notice_stack(&self) -> Result<()> {
+        if self.notice_stack.is_empty() {
+            return Ok(());
+        }
+        let kids = self.media.node.Parent()?.Children()?;
+        let mut above = self.media.node.clone();
+        for card in &self.notice_stack {
+            let _ = kids.Remove(&card.node);
+            kids.InsertBelow(&card.node, &above)?;
+            above = card.node.clone();
+        }
+        Ok(())
+    }
+
+    fn sync_notice_stack_inner(
+        &mut self,
+        pending: &VecDeque<Notice>,
+        media: Box2,
+        animate: bool,
+        shift: StackShift,
+    ) -> Result<()> {
+        let want = if self.banner.is_some() {
+            pending.len().min(MAX_STACK)
+        } else {
+            0
+        };
+        if want == 0 {
+            self.clear_notice_stack();
+            return Ok(());
+        }
+        // Rebuild stack cleanly if pill dimensions changed (e.g. layout/DPI reset).
+        let resized = self
+            .notice_stack
+            .iter()
+            .any(|c| (c.bounds.w - media.w).abs() > 0.5 || (c.bounds.h - media.h).abs() > 0.5);
+        if resized {
+            self.clear_notice_stack();
+        }
+
+        let visible = self.panel.is_none();
+        match shift {
+            StackShift::PushBack if animate && !resized && self.scene.motion => {
+                // Insert the displaced front alert at slot 0 starting from the
+                // front pill's exact pose so every existing card glides backward.
+                let start_op = if visible { 0.94 } else { 0. };
+                let card = self.spawn_stack_card(media, 1., 0., start_op)?;
+                self.notice_stack.insert(0, card);
+                if self.notice_stack.len() > want {
+                    for old in self.notice_stack.drain(want..) {
+                        self.scene.remove(&old);
+                    }
+                }
+            }
+            StackShift::PopForward if animate && !resized && self.scene.motion => {
+                // Slot 0 promoted to the front pill; shift remaining cards forward.
+                if !self.notice_stack.is_empty() {
+                    let promoted = self.notice_stack.remove(0);
+                    self.scene.remove(&promoted);
+                }
+                if self.notice_stack.len() > want {
+                    for old in self.notice_stack.drain(want..) {
+                        self.scene.remove(&old);
+                    }
+                }
+                while self.notice_stack.len() < want {
+                    let card = self.spawn_stack_card(media, 0.76, -24., 0.)?;
+                    self.notice_stack.push(card);
+                }
+            }
+            _ => {
+                if self.notice_stack.len() > want {
+                    for old in self.notice_stack.drain(want..) {
+                        self.scene.remove(&old);
+                    }
+                }
+                while self.notice_stack.len() < want {
+                    let slot = self.notice_stack.len();
+                    let (sc, dy, op) = STACK_POSES[slot];
+                    let (init_sc, init_dy, init_op) = if animate && self.scene.motion {
+                        (sc - 0.05, dy - 6., 0.)
+                    } else {
+                        (sc, dy, if visible { op } else { 0. })
+                    };
+                    let card = self.spawn_stack_card(media, init_sc, init_dy, init_op)?;
+                    self.notice_stack.push(card);
+                }
+            }
+        }
+
+        for (i, card) in self.notice_stack.iter().enumerate() {
+            if let Some(notice) = pending.get(i) {
+                self.scene.paint(card, |c| paint_stack_card(c, notice, i))?;
+            }
+        }
+        self.order_notice_stack()?;
+
+        for (i, card) in self.notice_stack.iter_mut().enumerate() {
+            let (sc, dy, op) = STACK_POSES[i];
+            animate_stack_pose(
+                &self.scene,
+                card,
+                media.x,
+                media.y + dy,
+                sc,
+                if visible { op } else { 0. },
+                animate,
+            )?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn sync_notice_stack(
+        &mut self,
+        pending: &VecDeque<Notice>,
+        l: &Layout,
+        animate: bool,
+    ) -> Result<()> {
+        self.sync_notice_stack_inner(pending, l.media, animate, StackShift::Steady)
+    }
+
+    pub(crate) fn place_notice_stack(&mut self, media: Box2, duration: i64) -> Result<()> {
+        for (i, card) in self.notice_stack.iter_mut().enumerate() {
+            let (_, dy, _) = STACK_POSES[i.min(MAX_STACK - 1)];
+            self.scene.slide(card, media.x, media.y + dy, duration)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn show_notice_stack(&mut self, visible: bool, duration: i64) -> Result<()> {
+        for (i, card) in self.notice_stack.iter().enumerate() {
+            let (_, _, op) = STACK_POSES[i.min(MAX_STACK - 1)];
+            let target = if visible { op } else { 0. };
+            if duration == 0 || !self.scene.motion {
+                card.node.StopAnimation(h!("Opacity"))?;
+                card.node.SetOpacity(target)?;
+            } else {
+                self.scene.opacity(card, target, duration)?;
+            }
+        }
         Ok(())
     }
 }
+
+fn resolve_logo(s: &State, n: &mut Notice) {
+    if n.logo.w == 0 && n.id.is_some() {
+        if let Some(source) = s
+            .apps
+            .iter()
+            .find(|a| a.name.eq_ignore_ascii_case(&n.app) && a.image.w > 0)
+        {
+            n.logo = source.image.clone();
+        }
+    }
+}
+
 impl App {
+    fn can_present_notice(&self) -> bool {
+        if self.hidden || crate::focus::active(&self.s) {
+            return false;
+        }
+        if self.v.arrival.is_some()
+            || (self.s.welcome && unsafe { !IsWindowVisible(self.v.hwnd).as_bool() })
+            || self.v.fly.is_some()
+            || self.visit.is_some()
+            || self.expose.is_some()
+            || self.v.peek.is_some()
+            || !matches!(self.s.mode, Mode::Bar | Mode::Day)
+            || (self.s.mode == Mode::Day
+                && self.s.hot != Action::HideNotice
+                && self
+                    .v
+                    .hits
+                    .iter()
+                    .any(|(r, action)| *action == self.s.hot && r.y < 430.))
+        {
+            return false;
+        }
+        true
+    }
+
     pub fn toggle_notices(&mut self) -> Result<()> {
         if self.s.alerts && self.s.access == Access::Ask {
             if let Some(c) = &self.listener {
@@ -201,10 +714,19 @@ impl App {
                 if self.s.toast.is_none() {
                     self.v.clear_banner()?;
                 }
+            } else {
+                self.v.sync_notice_stack_inner(
+                    &self.pending,
+                    self.v.layout.media,
+                    true,
+                    StackShift::Steady,
+                )?;
+                self.v.region(false);
             }
         }
         Ok(())
     }
+
     fn clear_finished(&mut self) -> Result<()> {
         if std::mem::take(&mut self.s.finished) {
             self.v
@@ -213,17 +735,21 @@ impl App {
         }
         Ok(())
     }
+
     pub fn suspend_notice(&mut self) -> Result<()> {
         self.v.cancel(PENDING);
         self.v.cancel(EXPIRE);
+        self.notice_peek_until = None;
         pause(&mut self.pending, &mut self.s.toast);
         self.v.clear_banner()?;
+        self.v.region(false);
         self.clear_finished()?;
         if self.s.mode == Mode::Day {
             self.v.draw(&self.s)?;
         }
         Ok(())
     }
+
     pub fn dismiss_notice(&mut self) -> Result<()> {
         self.s.toast = None;
         if !self.pending.iter().any(|n| n.id.is_none()) {
@@ -231,10 +757,13 @@ impl App {
             self.clear_finished()?;
         }
         if !self.pending.is_empty() {
-            self.present()?;
+            self.present_shifted(StackShift::PopForward)?;
             if self.s.toast.is_some() {
                 return Ok(());
             }
+        }
+        if self.pending.is_empty() {
+            self.notice_peek_until = None;
         }
         if self.v.banner.is_some() {
             self.v.retire_banner(RETURN_MS)?;
@@ -242,12 +771,20 @@ impl App {
                 .scene
                 .label_motion(&self.v.media.content, true, RETURN_MS)?;
         }
+        self.v.sync_notice_stack_inner(
+            &self.pending,
+            self.v.layout.media,
+            true,
+            StackShift::PopForward,
+        )?;
+        self.v.region(false);
         if self.s.mode == Mode::Day {
             self.v.draw(&self.s)?;
         }
         Ok(())
     }
-    pub fn receive(&mut self, n: Notice) -> Result<()> {
+
+    pub fn receive(&mut self, mut n: Notice) -> Result<()> {
         let timer = n.id.is_none();
         if self.hidden
             || crate::focus::active(&self.s)
@@ -262,23 +799,58 @@ impl App {
             }
             return Ok(());
         }
-        if !enqueue(&mut self.pending, self.s.toast.as_ref(), n) {
-            if timer && !self.pending.iter().any(|n| n.id.is_none()) {
+        if is_duplicate(&self.pending, self.s.toast.as_ref(), &n) {
+            if timer && !self.pending.iter().any(|x| x.id.is_none()) {
                 self.clear_finished()?;
             }
             return Ok(());
         }
+        resolve_logo(&self.s, &mut n);
         // The only short-lived alerts are Glint's own timer completions.
         // Count from arrival even when a menu or an unread message is in front.
         if timer {
             self.v.timer(EXPIRE, HOLD_MS);
         }
-        if self.s.toast.is_none() && self.pending.len() == 1 {
+        if self.s.toast.is_some() && self.can_present_notice() {
+            if self.v.tucked {
+                self.wake(false)?;
+            }
+            if !push_front_active(&mut self.pending, &mut self.s.toast, n) {
+                return Ok(());
+            }
+            self.notice_peek_until = Some(Instant::now() + Duration::from_millis(PEEK_HOLD_MS));
+            if let Some(front) = self.s.toast.as_ref() {
+                self.v.show_banner(front)?;
+            }
+            self.v.sync_notice_stack_inner(
+                &self.pending,
+                self.v.layout.media,
+                true,
+                StackShift::PushBack,
+            )?;
+            self.v.region(false);
+            if self.s.mode == Mode::Day {
+                self.v.draw(&self.s)?;
+            }
+            return Ok(());
+        }
+        if !enqueue_lifo(&mut self.pending, self.s.toast.as_ref(), n) {
+            if timer && !self.pending.iter().any(|x| x.id.is_none()) {
+                self.clear_finished()?;
+            }
+            return Ok(());
+        }
+        if self.s.toast.is_none() {
             self.present()?;
         }
         Ok(())
     }
+
     pub fn present(&mut self) -> Result<()> {
+        self.present_shifted(StackShift::Steady)
+    }
+
+    fn present_shifted(&mut self, shift: StackShift) -> Result<()> {
         self.v.cancel(PENDING);
         let Some(front) = self.pending.front() else {
             return Ok(());
@@ -291,21 +863,7 @@ impl App {
         {
             return Ok(());
         }
-        if self.v.arrival.is_some()
-            || (self.s.welcome && unsafe { !IsWindowVisible(self.v.hwnd).as_bool() })
-            || self.v.fly.is_some()
-            || self.visit.is_some()
-            || self.expose.is_some()
-            || self.v.peek.is_some()
-            || !matches!(self.s.mode, Mode::Bar | Mode::Day)
-            || (self.s.mode == Mode::Day
-                && self.s.hot != Action::HideNotice
-                && self
-                    .v
-                    .hits
-                    .iter()
-                    .any(|(r, action)| *action == self.s.hot && r.y < 430.))
-        {
+        if !self.can_present_notice() {
             // The regular dock poll retries when the menu is clear.
             return Ok(());
         }
@@ -319,23 +877,19 @@ impl App {
         let Some(n) = self.pending.front_mut() else {
             return Ok(());
         };
-        if n.logo.w == 0 && n.id.is_some() {
-            if let Some(source) = self
-                .s
-                .apps
-                .iter()
-                .find(|a| a.name.eq_ignore_ascii_case(&n.app) && a.image.w > 0)
-            {
-                n.logo = source.image.clone();
-            }
-        }
+        resolve_logo(&self.s, n);
         self.v.show_banner(n)?;
         self.s.toast = self.pending.pop_front();
+        self.notice_peek_until = Some(Instant::now() + Duration::from_millis(PEEK_HOLD_MS));
+        self.v
+            .sync_notice_stack_inner(&self.pending, self.v.layout.media, true, shift)?;
+        self.v.region(false);
         if self.s.mode == Mode::Day {
             self.v.draw(&self.s)?;
         }
         Ok(())
     }
+
     pub fn expire_notice(&mut self) -> Result<()> {
         self.v.cancel(EXPIRE);
         if expired(&mut self.pending, self.s.toast.as_ref()) {
@@ -343,6 +897,7 @@ impl App {
         }
         self.clear_finished()
     }
+
     pub fn withdraw(&mut self, id: notifications::Stamp) -> Result<()> {
         // Notification Center removal (including Windows' automatic expiry)
         // is not a click on Glint's close button. Only react to privacy loss.
@@ -369,21 +924,56 @@ mod tests {
     }
 
     #[test]
-    fn visible_message_is_not_overwritten_and_suspension_preserves_order() {
+    fn lifo_stack_pushes_newest_to_front_caps_visible_at_four_and_advances_on_dismiss() {
+        let mut current: Option<Notice> = None;
+        let mut queue = VecDeque::new();
+        for id in 1..=5 {
+            assert!(push_front_active(&mut queue, &mut current, app(id)));
+        }
+        // Duplicate rejected whether at front or buried in queue.
+        assert!(!push_front_active(&mut queue, &mut current, app(5)));
+        assert!(!push_front_active(&mut queue, &mut current, app(2)));
+
+        // Newest (5) is front; 4, 3, 2 form the 3 visible receding stack cards; 1 is retained offstage.
+        assert_eq!(current.as_ref().unwrap().id, Some(Stamp(5, 10)));
+        assert_eq!(queue.len(), 4);
+        assert_eq!(queue.len().min(MAX_STACK), 3);
+        let visible_stack: Vec<_> = queue.iter().take(MAX_STACK).map(|n| n.id).collect();
+        assert_eq!(
+            visible_stack,
+            vec![Some(Stamp(4, 10)), Some(Stamp(3, 10)), Some(Stamp(2, 10))]
+        );
+
+        // Dismissing front promotes 4 -> front, and retained 1 enters the 3rd receding slot.
+        current = queue.pop_front();
+        assert_eq!(current.as_ref().unwrap().id, Some(Stamp(4, 10)));
+        let after_dismiss: Vec<_> = queue.iter().take(MAX_STACK).map(|n| n.id).collect();
+        assert_eq!(
+            after_dismiss,
+            vec![Some(Stamp(3, 10)), Some(Stamp(2, 10)), Some(Stamp(1, 10))]
+        );
+    }
+
+    #[test]
+    fn suspension_and_deferred_lifo_enqueue_preserve_stack_order() {
         let mut current = Some(app(1));
         let mut queue = VecDeque::new();
-        assert!(!enqueue(&mut queue, current.as_ref(), app(1)));
-        assert!(enqueue(&mut queue, current.as_ref(), app(2)));
-        assert!(!enqueue(&mut queue, current.as_ref(), app(2)));
-        assert!(enqueue(&mut queue, current.as_ref(), app(3)));
+        assert!(!enqueue_lifo(&mut queue, current.as_ref(), app(1)));
+        assert!(enqueue_lifo(&mut queue, current.as_ref(), app(2)));
+        assert!(!enqueue_lifo(&mut queue, current.as_ref(), app(2)));
+        assert!(enqueue_lifo(&mut queue, current.as_ref(), app(3)));
+        // Deferred LIFO puts 3 ahead of 2 behind current (1).
+        assert_eq!(queue.front().unwrap().id, Some(Stamp(3, 10)));
         assert!(!expired(&mut queue, current.as_ref()));
+
         pause(&mut queue, &mut current);
         pause(&mut queue, &mut current);
         assert!(current.is_none());
-        for id in 1..=3 {
-            assert_eq!(queue.pop_front().unwrap().id, Some(Stamp(id, 10)));
-        }
-        assert!(queue.is_empty());
+        let restored: Vec<_> = queue.drain(..).map(|n| n.id).collect();
+        assert_eq!(
+            restored,
+            vec![Some(Stamp(1, 10)), Some(Stamp(3, 10)), Some(Stamp(2, 10))]
+        );
     }
 
     #[test]
@@ -400,16 +990,36 @@ mod tests {
     }
 
     #[test]
-    fn full_queue_preserves_oldest_unread_and_current_during_suspension() {
+    fn full_queue_respects_capacity_and_evicts_oldest_on_overflow() {
         let mut queue = VecDeque::new();
         let mut current = Some(app(0));
         for id in 1..notifications::CAPACITY {
-            assert!(enqueue(&mut queue, current.as_ref(), app(id as u32)));
+            assert!(push_front_active(&mut queue, &mut current, app(id as u32)));
         }
-        assert!(!enqueue(&mut queue, current.as_ref(), app(99)));
+        assert_eq!(queue.len() + 1, notifications::CAPACITY);
+        assert_eq!(
+            current.as_ref().unwrap().id,
+            Some(Stamp((notifications::CAPACITY - 1) as u32, 10))
+        );
+        // Pushing one more evicts the oldest back item (0) while preserving newest at front.
+        assert!(push_front_active(&mut queue, &mut current, app(99)));
+        assert_eq!(queue.len() + 1, notifications::CAPACITY);
+        assert_eq!(current.as_ref().unwrap().id, Some(Stamp(99, 10)));
+        assert!(queue.iter().all(|n| n.id != Some(Stamp(0, 10))));
         pause(&mut queue, &mut current);
         assert_eq!(queue.len(), notifications::CAPACITY);
-        assert_eq!(queue.front().unwrap().id, Some(Stamp(0, 10)));
-        assert!(!enqueue(&mut queue, None, app(100)));
+        assert_eq!(queue.front().unwrap().id, Some(Stamp(99, 10)));
+    }
+
+    #[test]
+    fn marquee_viewport_and_overflow_detection_leave_fade_margins() {
+        let span = title_span(324., 54.);
+        // Viewport starts left of title_x by MARQUEE_LEFT_FADE so static rest text is 100% opaque.
+        assert!((span.title_x - span.vp_x - MARQUEE_LEFT_FADE).abs() < 0.01);
+        assert!(span.vp_x + span.vp_w <= 324. - 39. + 0.01);
+        assert!(!needs_marquee(span.inner_w - 4., span));
+        assert!(!needs_marquee(span.inner_w + 0.5, span));
+        assert!(needs_marquee(span.inner_w + 2., span));
+        assert!(needs_marquee(420., span));
     }
 }

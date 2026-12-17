@@ -74,6 +74,9 @@ unsafe fn exercise(hwnd: HWND) -> Result<()> {
                 f.layer.bounds.y + f.layer.bounds.h,
                 idle.media.y + idle.media.h
             );
+            if owner == Owner::Activity {
+                assert_eq!(f.layer.bounds.h, 432.);
+            }
             if owner == Owner::Widgets {
                 for tab in 0..6 {
                     state.widgets.tab = tab;
@@ -224,4 +227,97 @@ unsafe fn exercise(hwnd: HWND) -> Result<()> {
         view.scene.paint(&view.media, |c| ui::media(c, &state))?;
     }
     Ok(())
+}
+
+#[test]
+fn active_group_tracks_foreground_hwnd_and_demo_default() {
+    let mut state = State::new(true, true);
+    assert_eq!(state.active_group(), Some(0));
+
+    state.demo = false;
+    let h0 = HWND(0x1001 as _);
+    let h1 = HWND(0x1002 as _);
+    let other = HWND(0x9999 as _);
+    state.wins = vec![
+        shell::Window {
+            hwnd: h0,
+            pid: 101,
+            name: "Editor".into(),
+            exe: "code".into(),
+            path: String::new(),
+        },
+        shell::Window {
+            hwnd: h1,
+            pid: 102,
+            name: "Browser".into(),
+            exe: "firefox".into(),
+            path: String::new(),
+        },
+    ];
+    for g in &mut state.groups {
+        g.wins.clear();
+    }
+    state.groups[0].wins = vec![0];
+    state.groups[1].wins = vec![1];
+
+    assert_eq!(state.active_group(), None);
+    assert!(state.sync_foreground(h0));
+    assert_eq!(state.active_group(), Some(0));
+    assert!(!state.sync_foreground(h0));
+    assert!(state.sync_foreground(h1));
+    assert_eq!(state.active_group(), Some(1));
+    assert!(state.sync_foreground(other));
+    assert_eq!(state.active_group(), None);
+}
+
+#[test]
+fn stats_peak_cpu_tracks_active_history_window() {
+    let mut stats = shell::Stats::default();
+    stats.cpu = 18;
+    assert_eq!(stats.peak_cpu(), 18);
+
+    // Entries outside the active tail window [26 - samples..] must be ignored.
+    stats.history[0] = 95;
+    stats.history[22] = 24;
+    stats.history[23] = 42;
+    stats.history[24] = 31;
+    stats.history[25] = 19;
+    stats.samples = 4;
+    assert_eq!(stats.peak_cpu(), 42);
+
+    stats.samples = 26;
+    assert_eq!(stats.peak_cpu(), 95);
+
+    let demo = shell::Stats::demo();
+    assert_eq!(demo.samples, 26);
+    assert!(demo.peak_cpu() >= demo.cpu);
+}
+
+#[test]
+fn cpu_load_color_tiers_split_at_55_and_85() {
+    let low = ui::load_color(18);
+    let mid = ui::load_color(70);
+    let high = ui::load_color(92);
+
+    assert_eq!(ui::load_color(0), low);
+    assert_eq!(ui::load_color(54), low);
+    assert_eq!(ui::load_color(55), mid);
+    assert_eq!(ui::load_color(84), mid);
+    assert_eq!(ui::load_color(85), high);
+    assert_eq!(ui::load_color(100), high);
+
+    assert_ne!(low, mid);
+    assert_ne!(mid, high);
+    assert_ne!(low, high);
+
+    for c in [low, mid, high] {
+        assert_eq!(c >> 24, 0xff);
+    }
+    let ch = |c: u32| ((c >> 16) & 0xff, (c >> 8) & 0xff, c & 0xff);
+    let (lr, _, lb) = ch(low);
+    let (mr, mg, mb) = ch(mid);
+    let (hr, hg, hb) = ch(high);
+    assert!(lb > lr); // ice-blue
+    assert!(mr > mg && mg > mb); // warm amber
+    assert!(hr > hg && hr > hb); // coral-red
 }

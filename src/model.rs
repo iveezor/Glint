@@ -3,7 +3,10 @@ use crate::{
     shell::{self, Item, Music, Stats, Window},
 };
 use std::time::{Duration, Instant};
-use windows::Win32::{Foundation::SYSTEMTIME, System::SystemInformation::GetLocalTime};
+use windows::Win32::{
+    Foundation::{HWND, SYSTEMTIME},
+    System::SystemInformation::GetLocalTime,
+};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
     Bar,
@@ -471,6 +474,7 @@ pub struct State {
     pub apps: Vec<Item>,
     pub files: Vec<Item>,
     pub wins: Vec<Window>,
+    pub active_hwnd: HWND,
     pub dock: Vec<usize>,
     pub groups: Vec<Group>,
     pub prior_dock: Option<DockSnapshot>,
@@ -508,8 +512,13 @@ pub struct State {
 }
 impl State {
     pub fn new(demo: bool, motion: bool) -> Self {
-        let mut stats = Stats::default();
-        stats.sample();
+        let stats = if demo {
+            Stats::demo()
+        } else {
+            let mut stats = Stats::default();
+            stats.sample();
+            stats
+        };
         let name = if demo {
             "Alex".into()
         } else {
@@ -536,6 +545,7 @@ impl State {
             apps: shell::fallback(),
             files: vec![],
             wins: vec![],
+            active_hwnd: HWND::default(),
             dock: (0..6).collect(),
             groups: (0..6).map(Group::installed).collect(),
             prior_dock: None,
@@ -856,6 +866,26 @@ impl State {
     }
     pub fn group(&self, slot: usize) -> Option<&Group> {
         self.groups.get(slot.checked_sub(1)?)
+    }
+    pub fn active_group(&self) -> Option<usize> {
+        if !self.active_hwnd.0.is_null() {
+            return self.groups.iter().position(|g| {
+                g.wins.iter().any(|&idx| {
+                    self.wins
+                        .get(idx)
+                        .is_some_and(|w| w.hwnd == self.active_hwnd)
+                })
+            });
+        }
+        if self.demo && !self.groups.is_empty() {
+            return Some(0);
+        }
+        None
+    }
+    pub fn sync_foreground(&mut self, hwnd: HWND) -> bool {
+        let before = self.active_group();
+        self.active_hwnd = hwnd;
+        self.active_group() != before
     }
     pub fn window_item(&self, win_idx: usize) -> Option<&Item> {
         self.groups
@@ -1536,5 +1566,29 @@ mod tests {
         assert!(s.results.is_empty());
         assert_eq!(s.page, 0);
         assert_eq!(s.hot, Action::None);
+    }
+    #[test]
+    fn active_group_tracks_foreground_hwnd_and_survives_reorder() {
+        let mut s = State::new(true, true);
+        assert_eq!(s.active_group(), Some(0));
+        s.demo = false;
+        assert_eq!(s.active_group(), None);
+        s.apps = vec![
+            Item::new("File Explorer", "explorer.exe"),
+            Item::new("Terminal", "terminal"),
+        ];
+        s.dock = vec![0];
+        let term = window(11, "windowsterminal");
+        let exp = window(22, "explorer");
+        s.update_windows(vec![term.clone(), exp.clone()]);
+        assert!(s.sync_foreground(term.hwnd));
+        assert_eq!(s.active_group(), Some(1));
+        assert!(!s.sync_foreground(term.hwnd));
+        assert!(s.reorder(2, 1));
+        assert_eq!(s.active_group(), Some(0));
+        assert!(s.sync_foreground(exp.hwnd));
+        assert_eq!(s.active_group(), Some(1));
+        assert!(s.sync_foreground(HWND::default()));
+        assert_eq!(s.active_group(), None);
     }
 }

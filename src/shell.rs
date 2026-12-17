@@ -679,6 +679,37 @@ pub fn windows() -> Vec<Window> {
         result
     }
 }
+pub fn foreground(dock: HWND, previous: HWND) -> HWND {
+    unsafe {
+        let own = std::process::id();
+        let external = |h: HWND| -> Option<HWND> {
+            if h.0.is_null() || h == dock || !IsWindow(Some(h)).as_bool() {
+                return None;
+            }
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(h, Some(&mut pid));
+            if pid == 0 || pid == own {
+                return None;
+            }
+            let root = GetAncestor(h, GA_ROOTOWNER);
+            let target = if !root.0.is_null() { root } else { h };
+            if !IsWindowVisible(target).as_bool() || IsIconic(target).as_bool() {
+                return None;
+            }
+            Some(target)
+        };
+        let fg = GetForegroundWindow();
+        if fg.0.is_null() || fg == dock {
+            return external(previous).unwrap_or_default();
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(fg, Some(&mut pid));
+        if pid == own {
+            return external(previous).unwrap_or_default();
+        }
+        external(fg).unwrap_or_default()
+    }
+}
 pub fn minimize_active(dock: HWND, previous: HWND, target: HWND) -> bool {
     unsafe {
         let focus = GetForegroundWindow();
@@ -785,6 +816,32 @@ pub struct Stats {
     pub ac: bool,
 }
 impl Stats {
+    pub fn demo() -> Self {
+        let history = [
+            14, 16, 15, 18, 22, 20, 19, 24, 29, 27, 23, 21, 25, 31, 34, 28, 24, 22, 26, 30, 27, 23,
+            20, 22, 24, 21,
+        ];
+        Self {
+            prev: None,
+            cpu: 21,
+            mem: 48,
+            used: 15.4,
+            total: 32.0,
+            own: 34.2,
+            history,
+            samples: history.len(),
+            battery: 82,
+            ac: true,
+        }
+    }
+    pub fn peak_cpu(&self) -> u32 {
+        let start = self.history.len().saturating_sub(self.samples);
+        self.history[start..]
+            .iter()
+            .copied()
+            .max()
+            .unwrap_or(self.cpu)
+    }
     pub fn sample(&mut self) {
         unsafe {
             let mut i = FILETIME::default();
@@ -838,5 +895,26 @@ impl Stats {
                 self.ac = power.ACLineStatus == 1;
             }
         }
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn stats_peak_cpu_tracks_active_window_and_demo_curve() {
+        let mut s = Stats {
+            cpu: 17,
+            ..Default::default()
+        };
+        assert_eq!(s.peak_cpu(), 17);
+        s.samples = 3;
+        s.history[23] = 12;
+        s.history[24] = 68;
+        s.history[25] = 24;
+        s.history[0] = 99;
+        assert_eq!(s.peak_cpu(), 68);
+        let demo = Stats::demo();
+        assert_eq!(demo.samples, 26);
+        assert_eq!(demo.peak_cpu(), 34);
     }
 }

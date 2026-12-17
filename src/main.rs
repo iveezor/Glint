@@ -60,6 +60,7 @@ const OPEN: u32 = WM_APP + 4;
 const INTRODUCE: u32 = WM_APP + 10;
 const WELCOME: usize = 21;
 const ARRIVED: usize = 22;
+const DEMO_ALERT: usize = 23;
 const WELCOME_MS: u32 = 5_000;
 const SETUP: u32 = WM_APP + 12;
 const LEAVE: u32 = 0x02a3;
@@ -91,6 +92,18 @@ thread_local! {static LIFTED_HIT:std::cell::Cell<Option<Box2>>=const{std::cell::
 thread_local! {static HIT:RefCell<(f32,Vec<(Box2,f32)>)>=const{RefCell::new((1.,Vec::new()))};}
 fn point(l: LPARAM) -> (f32, f32) {
     (l.0 as i16 as f32, (l.0 >> 16) as i16 as f32)
+}
+fn remember_previous(h: HWND) {
+    if h.0.is_null() {
+        return;
+    }
+    let mut pid = 0u32;
+    unsafe {
+        GetWindowThreadProcessId(h, Some(&mut pid));
+    }
+    if pid != 0 && pid != std::process::id() {
+        PREVIOUS.set(h);
+    }
 }
 unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     let post = |msg| {
@@ -133,7 +146,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
         }
         WM_CAPTURECHANGED | WM_CANCELMODE => post(CANCEL_DRAG),
         WM_ACTIVATE if w.0 & 65535 == 0 => post(LOST),
-        WM_ACTIVATE if l.0 != 0 => PREVIOUS.set(HWND(l.0 as _)),
+        WM_ACTIVATE if l.0 != 0 => remember_previous(HWND(l.0 as _)),
         WM_DISPLAYCHANGE | WM_DPICHANGED | WM_SETTINGCHANGE => post(REPOSITION),
         WM_ERASEBKGND => return LRESULT(1),
         WM_DESTROY => PostQuitMessage(0),
@@ -273,6 +286,7 @@ struct DayHover {
     field: TaskEntry,
     light: Rollover,
     check: Layer,
+    check_rect: Option<Box2>,
 }
 impl DayHover {
     fn new(scene: &Scene, parent: &Layer) -> Result<Self> {
@@ -284,10 +298,24 @@ impl DayHover {
             field: TaskEntry::new(scene, parent)?,
             light,
             check,
+            check_rect: None,
         })
     }
     fn track(&mut self, scene: &Scene, local: (f32, f32)) -> Result<()> {
-        self.light.track(scene, local)
+        self.light.track(scene, local)?;
+        if let Some(t) = self.check_rect {
+            let (nx, ny) = if scene.motion {
+                paint::magnetic_pull(t, local)
+            } else {
+                (0., 0.)
+            };
+            self.check.node.SetOffset(windows_numerics::Vector3 {
+                X: t.x + 9. + nx * 2.5,
+                Y: t.y + ny * 1.8,
+                Z: 0.,
+            })?;
+        }
+        Ok(())
     }
     fn select(&mut self, scene: &Scene, hits: &ui::Hits, a: Action) -> Result<()> {
         let target = hits
@@ -296,6 +324,7 @@ impl DayHover {
             .map(|h| h.0);
         self.light.set(scene, target)?;
         if let Some(t) = target.filter(|_| matches!(a, Action::Done(_))) {
+            self.check_rect = Some(t);
             self.check.node.SetOffset(windows_numerics::Vector3 {
                 X: t.x + 9.,
                 Y: t.y,
@@ -303,6 +332,7 @@ impl DayHover {
             })?;
             self.check.node.SetIsVisible(true)
         } else {
+            self.check_rect = None;
             self.check.node.SetIsVisible(false)
         }
     }
@@ -328,6 +358,7 @@ struct View {
     banner: Option<Layer>,
     outgoing_banner: Option<Layer>,
     pub(crate) notice_stack: Vec<Layer>,
+    pub(crate) outgoing_stack: Option<Layer>,
     pub(crate) marquee: Option<banner::Marquee>,
     apps: Layer,
     cpu: Layer,
@@ -396,6 +427,7 @@ impl View {
             banner: None,
             outgoing_banner: None,
             notice_stack: Vec::new(),
+            outgoing_stack: None,
             marquee: None,
             apps,
             cpu,
@@ -565,10 +597,12 @@ impl View {
         let resized = next.apps.w != self.apps.bounds.w || next.apps.h != self.apps.bounds.h;
         let reflow = resized || self.icons.len() < next.slots;
         if resized {
+            if let Some(old) = self.magnetic_icon.take() {
+                self.clear_icon_magnet(old, false)?;
+            }
             self.scene.remove(&self.apps);
             self.apps = self.scene.pill(next.apps, 17.5)?;
             self.apps_hover = Rollover::new_pill_glow(&self.scene, &self.apps)?;
-            self.magnetic_icon = None;
         }
         while self.icons.len() > next.slots {
             let icon = self.icons.pop().unwrap();
@@ -891,8 +925,13 @@ impl View {
         self.hits.clear();
         self.lift(None)?;
         let returning = self.media.bounds;
+        if !same_owner {
+            self.apps_hover.clear()?;
+            for h in &mut self.dock_hover {
+                h.clear()?;
+            }
+        }
         if !same_owner && s.mode != Mode::Bar {
-            self.dock_hover[2].clear()?;
             self.scene.raise(&self.media)?;
         }
         let old = self.panel.take();
@@ -1220,8 +1259,8 @@ impl View {
                 Z: 0.,
             })?;
             icon.content.SetScale(windows_numerics::Vector3 {
-                X: 1.08,
-                Y: 1.08,
+                X: 1.04,
+                Y: 1.04,
                 Z: 1.,
             })?;
             self.magnetic_icon = Some(i);
@@ -1415,6 +1454,7 @@ struct App {
     session_audio: focus::Audio,
     listener: Option<notifications::Client>,
     pending: std::collections::VecDeque<notifications::Notice>,
+    demo_alerts: std::collections::VecDeque<notifications::Notice>,
     pub(crate) notice_peek_until: Option<Instant>,
     notice_touched: bool,
     v: View,
@@ -1443,7 +1483,10 @@ struct App {
 }
 impl App {
     pub(crate) fn sync_bt_badge(&mut self) -> Result<()> {
-        let paused = self.hidden || self.v.tucked || (self.v.visible_pills & 16 == 0);
+        let paused = self.hidden
+            || self.v.tucked
+            || (self.v.visible_pills & 16 == 0)
+            || self.v.status.holding_panel();
         self.v.bt_badge.sync(
             &self.v.scene,
             self.s.quick.bluetooth_phase(),
@@ -1486,6 +1529,7 @@ impl App {
         self.cancel_dock_drag()?;
         self.mode(Mode::Bar)?;
         self.v.pop_down(false)?;
+        self.sync_bt_badge()?;
         self.v.drop_peek();
         if !self.s.demo && self.s.refresh_windows() {
             self.v.dock(&self.s)?;
@@ -1582,6 +1626,7 @@ impl App {
         self.surrogate = None;
         self.keyboard_tile = None;
         self.v.pop_down(false)?;
+        self.sync_bt_badge()?;
         // Launcher opens from retained content. Enumerating other processes
         // or extracting icons here would block first paint.
         if m != Mode::Search {
@@ -1681,10 +1726,7 @@ impl App {
         unsafe {
             let h = self.v.hwnd;
             if GetForegroundWindow() != h {
-                let previous = GetForegroundWindow();
-                if !previous.0.is_null() {
-                    PREVIOUS.set(previous);
-                }
+                remember_previous(GetForegroundWindow());
                 let _ = SetForegroundWindow(h);
             }
             let _ = SetFocus(Some(h));
@@ -1709,6 +1751,7 @@ impl App {
         self.v.lift(None)?;
         self.s.hot = Action::None;
         self.v.pop_down(animated)?;
+        self.sync_bt_badge()?;
         if self.s.mode == Mode::Bar {
             self.restore_focus();
         } else if matches!(self.s.mode, Mode::Day | Mode::Search) {
@@ -1733,6 +1776,7 @@ impl App {
             self.v.draw(&self.s)?;
         }
         self.v.open_fly(&self.s, owner, anchor)?;
+        self.sync_bt_badge()?;
         if self.v.fly.is_none() && self.s.mode == Mode::Bar {
             self.restore_focus();
         }
@@ -1807,6 +1851,7 @@ impl App {
         self.s.hot = Action::None;
         self.v
             .pop_down(!matches!(action, Action::Show(_) | Action::Expose))?;
+        self.sync_bt_badge()?;
         self.act(action)?;
         if matches!(
             action,
@@ -1843,6 +1888,7 @@ impl App {
             ) || !self.v.shares_fly_pill(anchor)
             {
                 self.v.pop_down(true)?;
+                self.sync_bt_badge()?;
                 let l = self.v.layout;
                 anchor = match action {
                     Action::Control(Quick::Page(QuickPage::Power)) => l.battery(),
@@ -1942,6 +1988,7 @@ impl App {
         self.return_tray();
         self.mode(Mode::Bar)?;
         self.v.pop_down(false)?;
+        self.sync_bt_badge()?;
         self.v.drop_peek();
         self.suspend_notice()?;
         self.v.cancel(EDGE);
@@ -2282,6 +2329,8 @@ impl App {
             }
             Action::Workspace if self.s.mode == Mode::Workspace => {
                 self.s.hot = Action::None;
+                self.v.panel_hover = None;
+                self.v.last_panel_magnet = None;
                 self.keyboard_tile = None;
                 self.s.note.clear();
                 if self.s.refresh_windows() {
@@ -2306,6 +2355,8 @@ impl App {
                 }
                 self.s.page = (self.s.page + step).rem_euclid(count);
                 self.s.hot = Action::None;
+                self.v.panel_hover = None;
+                self.v.last_panel_magnet = None;
                 self.keyboard_tile = None;
                 self.s.note.clear();
                 return self.v.draw(&self.s);
@@ -2314,6 +2365,8 @@ impl App {
                 let pages = self.s.tasks.len().div_ceil(3).max(1) as i32;
                 self.s.page = (self.s.task_page() as i32 + step).rem_euclid(pages);
                 self.s.hot = Action::None;
+                self.v.panel_hover = None;
+                self.v.last_panel_magnet = None;
                 self.v.draw(&self.s)?;
             }
             Action::Page(step) => {
@@ -2344,6 +2397,8 @@ impl App {
                 if i < self.s.tasks.len() {
                     self.s.tasks.remove(i);
                     self.s.hot = Action::None;
+                    self.v.panel_hover = None;
+                    self.v.last_panel_magnet = None;
                     self.s.page = self.s.task_page() as i32;
                     self.tasks()?;
                 }
@@ -2414,6 +2469,7 @@ impl App {
                     CLOCK,
                     WELCOME,
                     ARRIVED,
+                    DEMO_ALERT,
                     TRIM,
                     SETTLED,
                     END_FLY,
@@ -2458,13 +2514,11 @@ impl App {
 
         if let Some(f) = &self.v.fly {
             let inside = f.layer.bounds.has(x, y);
-            let hit = f.hit(x, y);
             let local = (x - f.layer.bounds.x, y - f.layer.bounds.y);
             let slot = if inside { None } else { self.v.dock_slot(x, y) };
             self.v.lift(slot)?;
             self.s.hot = Action::None;
             let f = self.v.fly.as_mut().unwrap();
-            f.navigate(&self.v.scene, hit)?;
             return f.track(&self.v.scene, local, &self.s);
         }
         let a = self.v.hit(x, y);
@@ -2734,6 +2788,7 @@ impl App {
                         key == 38 || (key == 9 && unsafe { GetKeyState(VK_SHIFT.0 as i32) < 0 });
                     let idx = f.step(if backwards { -1 } else { 1 });
                     self.s.hot = Action::None;
+                    f.clear_hover(&self.v.scene, &self.s)?;
                     f.navigate(&self.v.scene, Some(idx))
                 }
                 13 | 32 => self.choose_fly(self.v.fly.as_ref().and_then(Flyout::selected)),
@@ -3266,10 +3321,15 @@ impl App {
                 .any(|key| GetAsyncKeyState(key.0 as i32) < 0)
         };
         let x = (p.x - s.r.left) as f32 / s.scale;
+        let stack_lift = if self.v.panel.is_none() {
+            self.v.notice_stack_depth() as f32 * 7.
+        } else {
+            0.
+        };
         Some(edge::Pointer {
             in_span: x >= l.date.x - 20. && x <= l.desk.x + l.desk.w + 20.,
             bottom: (s.edge_bottom - p.y) as f32 / s.scale,
-            lift: (s.edge_bottom - s.r.bottom) as f32 / s.scale + l.apps.h - 35.,
+            lift: (s.edge_bottom - s.r.bottom) as f32 / s.scale + l.apps.h - 35. + stack_lift,
             pressed,
         })
     }
@@ -3350,6 +3410,14 @@ impl App {
                 self.v.finish_arrival();
                 self.updates()?;
                 self.update_dock()?;
+            }
+            DEMO_ALERT => {
+                if let Some(next) = self.demo_alerts.pop_front() {
+                    self.receive(next)?;
+                    if !self.demo_alerts.is_empty() {
+                        self.v.timer(DEMO_ALERT, 650);
+                    }
+                }
             }
             banner::EXPIRE => self.expire_notice()?,
             banner::PENDING => self.present()?,
@@ -3826,6 +3894,7 @@ impl App {
                     self.end_drag();
                     self.close_expose(false);
                     self.v.pop_down(true)?;
+                    self.sync_bt_badge()?;
                     self.v.drop_peek();
                     if self.s.mode != Mode::Bar {
                         self.mode(Mode::Bar)?;
@@ -3992,6 +4061,7 @@ unsafe fn run() -> Result<()> {
         session_audio: focus::Audio::default(),
         listener,
         pending: std::collections::VecDeque::new(),
+        demo_alerts: std::collections::VecDeque::new(),
         notice_peek_until: None,
         notice_touched: false,
         v,
@@ -4027,20 +4097,35 @@ unsafe fn run() -> Result<()> {
     app.sync_widgets();
     app.sync_foreground()?;
     if demo && std::env::args().any(|arg| arg == "--demo-alerts") {
-        for (i, (app_name, title, body)) in [
-            ("Messages", "Maya", "See you at 7?"),
-            ("Chat", "Alex", "I’ll bring the camera."),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            app.receive(notifications::Notice {
+        let samples = [
+            ("Calendar", "Standup in 5 minutes", "Room 4B · Product sync"),
+            (
+                "Mail",
+                "Invoice #4821 approved",
+                "Finance team confirmed transfer",
+            ),
+            ("Messages", "Maya", "See you at 7 by the harbor?"),
+            ("Chat", "Alex", "I’ll bring the camera and lenses."),
+            (
+                "Slack",
+                "Design review moved to 3:30 PM — bring the latest Nightfall motion prototypes and dock polish notes",
+                "Updated room and review agenda",
+            ),
+        ];
+        for (i, (app_name, title, body)) in samples.into_iter().enumerate() {
+            app.demo_alerts.push_back(notifications::Notice {
                 id: Some(notifications::Stamp(i as u32, 1)),
                 app: app_name.into(),
                 title: title.into(),
                 body: body.into(),
                 logo: Picture::default(),
-            })?;
+            });
+        }
+        if let Some(first) = app.demo_alerts.pop_front() {
+            app.receive(first)?;
+            if !app.demo_alerts.is_empty() {
+                app.v.timer(DEMO_ALERT, 650);
+            }
         }
     }
     let mut msg = MSG::default();

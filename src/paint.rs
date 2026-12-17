@@ -358,7 +358,7 @@ impl Rollover {
             44. if a.w == 44. => 22.,
             43. => 16.,
             39. if a.w == 40. => 19.5,
-            39. => 14.,
+            39. => 15.5,
             34. => 17.,
             30. => 9.,
             28. if a.w > 40. => 10.,
@@ -389,6 +389,17 @@ impl Rollover {
                 &self.comp,
                 &self.rim_brush,
                 &[(0., 0xe6ffb4be), (0.42, 0x68ff6884), (1., 0x0aff8090)],
+            )
+        } else if !self.show_rim {
+            Self::set_stops(
+                &self.comp,
+                &self.fill_brush,
+                &[
+                    (0., 0x5cc4f8ff),
+                    (0.4, 0x3282c2ff),
+                    (0.74, 0x1ab28eff),
+                    (1., 0x00ffffff),
+                ],
             )
         } else {
             Self::set_stops(
@@ -493,7 +504,7 @@ impl Rollover {
         let r = if self.show_rim {
             (a.w.max(a.h) * 0.72).clamp(32., 164.)
         } else {
-            76.
+            66.
         };
         let ry = if self.show_rim { r * 0.72 } else { 32. };
         self.fill_brush.SetEllipseCenter(v(cx, cy))?;
@@ -522,7 +533,7 @@ impl Rollover {
         let r = if self.show_rim {
             (a.w.max(a.h) * 0.72).clamp(32., 164.)
         } else {
-            76.
+            66.
         };
         let rx = r * (1.05 + vx.abs() * 0.035);
         let ry = if self.show_rim {
@@ -664,7 +675,7 @@ impl Scene {
     }
     pub fn shelve(&self, tucked: bool, immediate: bool) -> Result<()> {
         self.backdrop(!tucked, !immediate);
-        let pos = xyz(0., if tucked { 74. * self.scale } else { 0. }, 0.);
+        let pos = xyz(0., if tucked { 80. * self.scale } else { 0. }, 0.);
         let alpha = if tucked { 0. } else { 1. };
         if immediate || !self.motion {
             self.root.StopAnimation(h!("Offset"))?;
@@ -1588,7 +1599,7 @@ impl Canvas<'_> {
                                     (1., rgb),
                                 ]
                             } else {
-                                &[(0., rgb | 0x3400_0000), (1., rgb)]
+                                &[(0., rgb | 0x4c00_0000), (1., rgb)]
                             };
                             if let Ok(coll) = self.stops(grad_stops) {
                                 let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
@@ -1675,6 +1686,49 @@ impl Canvas<'_> {
             if sink.Close().is_ok() {
                 self.rt.DrawGeometry(&path, self.brush(edge), 0.52, None);
                 self.rt.FillGeometry(&path, self.brush(fill), None);
+            }
+        }
+    }
+    pub fn triangle(&self, cx: f32, cy: f32, w: f32, h: f32, up: bool, col: u32) {
+        let (tip_y, base_y) = if up {
+            (cy - h * 0.5, cy + h * 0.5)
+        } else {
+            (cy + h * 0.5, cy - h * 0.5)
+        };
+        let pts = [
+            v(cx, tip_y),
+            v(cx - w * 0.5, base_y),
+            v(cx + w * 0.5, base_y),
+        ];
+        unsafe {
+            let Ok(path) = self.rt.GetFactory().and_then(|f| f.CreatePathGeometry()) else {
+                return;
+            };
+            let Ok(sink) = path.Open() else { return };
+            sink.BeginFigure(pts[0], D2D1_FIGURE_BEGIN_FILLED);
+            sink.AddLines(&pts[1..]);
+            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+            if sink.Close().is_ok() {
+                self.rt.FillGeometry(&path, self.brush(col), None);
+            }
+        }
+    }
+    pub fn polyline(&self, pts: &[(f32, f32)], col: u32, width: f32) {
+        if pts.len() < 2 {
+            return;
+        }
+        unsafe {
+            let Ok(path) = self.rt.GetFactory().and_then(|f| f.CreatePathGeometry()) else {
+                return;
+            };
+            let Ok(sink) = path.Open() else { return };
+            sink.BeginFigure(v(pts[0].0, pts[0].1), D2D1_FIGURE_BEGIN_HOLLOW);
+            for &(x, y) in &pts[1..] {
+                sink.AddLine(v(x, y));
+            }
+            sink.EndFigure(D2D1_FIGURE_END_OPEN);
+            if sink.Close().is_ok() {
+                self.rt.DrawGeometry(&path, self.brush(col), width, None);
             }
         }
     }

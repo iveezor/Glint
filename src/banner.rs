@@ -18,7 +18,7 @@ const MAX_STACK: usize = 3;
 // Receding poses behind the front pill (top-center anchored so width shrinks
 // symmetrically while each card peeks cleanly above the main media capsule).
 const STACK_POSES: [(f32, f32, f32); MAX_STACK] =
-    [(0.94, -7.5, 0.78), (0.88, -14.0, 0.54), (0.82, -19.5, 0.32)];
+    [(0.94, -8.0, 0.86), (0.88, -15.0, 0.64), (0.82, -21.0, 0.42)];
 const MARQUEE_LEFT_FADE: f32 = 8.;
 const MARQUEE_RIGHT_FADE: f32 = 14.;
 const MARQUEE_GAP: f32 = 36.;
@@ -37,6 +37,26 @@ fn ts_ms(n: i64) -> TimeSpan {
     TimeSpan {
         Duration: n * 10_000,
     }
+}
+fn smoothstep(t: f32) -> f32 {
+    let u = t.clamp(0., 1.);
+    u * u * (3. - 2. * u)
+}
+fn marquee_mask_alpha(x: f32, width: f32, left_pad: f32, right_fade: f32) -> f32 {
+    if width <= 0. {
+        return 0.;
+    }
+    let left = if left_pad > 0. {
+        smoothstep(x / left_pad)
+    } else {
+        1.
+    };
+    let right = if right_fade > 0. {
+        smoothstep((width - x) / right_fade)
+    } else {
+        1.
+    };
+    left.min(right)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -173,18 +193,16 @@ fn compact(c: &Canvas, n: &Notice, draw_title: bool) {
 fn paint_stack_card(c: &Canvas, n: &Notice, slot: usize) {
     let a = b(0., 0., c.w, c.h);
     let timer = n.id.is_none();
-    let tint = match (timer, slot) {
-        (true, 0) => 0x24ffb857,
-        (true, _) => 0x16ffb857,
-        (false, 0) => 0x226cb4ff,
-        (false, _) => 0x146cb4ff,
+    let (tint, rim) = match (timer, slot) {
+        (true, 0) => (0x28ffb857, 0x3adeeeff),
+        (true, 1) => (0x1affb857, 0x2cdeeeff),
+        (true, _) => (0x12ffb857, 0x20deeeff),
+        (false, 0) => (0x2674bcff, 0x3adeeeff),
+        (false, 1) => (0x1874bcff, 0x2cdeeeff),
+        (false, _) => (0x1074bcff, 0x20deeeff),
     };
-    c.reflection(a, 21., (c.w * 0.5, 4.), (c.w * 0.44, 18.), tint);
-    // Crisp top-edge glass sheen so the peeking lip above the front pill reads cleanly.
-    c.line(22., 1.2, (c.w - 22.).max(22.), 1.2, 0x22deeeff, 1.);
-    mark(c, n, b(9., 7., 28., 28.));
-    let app_width = c.label_width(&n.app, 14).ceil().clamp(21., 95.) + 2.;
-    c.bold(&n.app, b(46., 0., app_width, 41.), 14, 0xb0ffffff);
+    c.reflection(a, 21., (c.w * 0.5, 4.), (c.w * 0.46, 19.), tint);
+    c.border(inset(a, 0.5), 20.5, rim, 1.);
 }
 
 pub fn detail(c: &Canvas, n: &Notice, a: Box2, h: &mut ui::Hits) {
@@ -220,10 +238,12 @@ pub fn detail(c: &Canvas, n: &Notice, a: Box2, h: &mut ui::Hits) {
     h.push((close, Action::HideNotice));
 }
 
-/// GPU-composited seamless horizontal marquee with alpha-faded proportional edges
-/// and an exact 1-second initial dwell before panning. Zero CPU wakeups while running.
+/// GPU-composited seamless horizontal marquee with smoothstep alpha-faded
+/// proportional edges and an exact 1-second initial dwell before panning.
+/// Zero CPU wakeups while running.
 pub(crate) struct Marquee {
     _strip: Layer,
+    _mask: Layer,
     source: CompositionSurfaceBrush,
     period: f32,
     running: bool,
@@ -265,25 +285,45 @@ impl Marquee {
         source.SetOffset(v2(0., 0.))?;
         source.SetBitmapInterpolationMode(CompositionBitmapInterpolationMode::Linear)?;
 
-        let mask = comp.CreateLinearGradientBrush()?;
-        mask.SetMappingMode(CompositionMappingMode::Relative)?;
-        mask.SetStartPoint(v2(0., 0.))?;
-        mask.SetEndPoint(v2(1., 0.))?;
-        let l_stop = (left_pad / span.vp_w).clamp(0.02, 0.28);
-        let r_stop = (1. - MARQUEE_RIGHT_FADE / span.vp_w).clamp(0.72, 0.98);
-        for (pos, argb) in [
-            (0., 0x00ff_ffff),
-            (l_stop, 0xffff_ffff),
-            (r_stop, 0xffff_ffff),
-            (1., 0x00ff_ffff),
-        ] {
-            mask.ColorStops()?
-                .Append(&comp.CreateColorGradientStopWithOffsetAndColor(pos, comp_color(argb))?)?;
-        }
+        // `CompositionMaskBrush.Mask` only accepts `CompositionSurfaceBrush` (or
+        // `CompositionNineGridBrush`) on Windows Composition — rasterize the
+        // smoothstep horizontal alpha ramp onto a tiny 1-DIP-scale `vp_w × 2` surface.
+        let mask_w = span.vp_w.ceil().max(4.);
+        let mask_layer = scene.detached_surface(b(0., 0., mask_w, 2.), 1.)?;
+        scene.paint(&mask_layer, |c| {
+            let l_end = left_pad.ceil().min(mask_w);
+            let r_start = (mask_w - MARQUEE_RIGHT_FADE).floor().max(l_end);
+            let mut x = 0;
+            while (x as f32) < l_end {
+                let a = (marquee_mask_alpha(x as f32 + 0.5, mask_w, left_pad, MARQUEE_RIGHT_FADE)
+                    * 255.)
+                    .round() as u32;
+                if a > 0 {
+                    c.fill(b(x as f32, 0., 1., 2.), 0., (a << 24) | 0x00ff_ffff);
+                }
+                x += 1;
+            }
+            if r_start > l_end {
+                c.fill(b(l_end, 0., r_start - l_end, 2.), 0., 0xffff_ffff);
+            }
+            let mut rx = r_start as i32;
+            while (rx as f32) < mask_w {
+                let a = (marquee_mask_alpha(rx as f32 + 0.5, mask_w, left_pad, MARQUEE_RIGHT_FADE)
+                    * 255.)
+                    .round() as u32;
+                if a > 0 {
+                    c.fill(b(rx as f32, 0., 1., 2.), 0., (a << 24) | 0x00ff_ffff);
+                }
+                rx += 1;
+            }
+        })?;
+        let mask_brush: CompositionSurfaceBrush = mask_layer.node.Brush()?.cast()?;
+        mask_brush.SetStretch(CompositionStretch::Fill)?;
+        mask_brush.SetBitmapInterpolationMode(CompositionBitmapInterpolationMode::Linear)?;
 
         let masked = comp.CreateMaskBrush()?;
         masked.SetSource(&source)?;
-        masked.SetMask(&mask)?;
+        masked.SetMask(&mask_brush)?;
 
         let node = comp.CreateSpriteVisual()?;
         node.SetSize(v2(span.vp_w, h))?;
@@ -293,6 +333,7 @@ impl Marquee {
 
         let mut marquee = Self {
             _strip: strip,
+            _mask: mask_layer,
             source,
             period,
             running: false,
@@ -403,6 +444,9 @@ impl View {
         if let Some(layer) = self.outgoing_banner.take() {
             layer.node.Parent()?.Children()?.Remove(&layer.node)?;
         }
+        if let Some(card) = self.outgoing_stack.take() {
+            self.scene.remove(&card);
+        }
         Ok(())
     }
 
@@ -411,7 +455,9 @@ impl View {
     fn retire_banner(&mut self, duration: i64) -> Result<()> {
         self.finish_banner()?;
         if let Some(mut m) = self.marquee.take() {
-            m.pause();
+            if duration == 0 || !self.scene.motion {
+                m.pause();
+            }
         }
         if let Some(layer) = self.banner.take() {
             if duration == 0 || !self.scene.motion {
@@ -432,24 +478,28 @@ impl View {
     }
 
     pub fn show_banner(&mut self, n: &Notice) -> Result<()> {
+        self.show_banner_inner(n, false)
+    }
+
+    fn show_banner_inner(&mut self, n: &Notice, from_above: bool) -> Result<()> {
         let layer = self.scene.notice_layer(&self.media)?;
+        if from_above {
+            layer.node.SetOffset(v3(0., -6., 0.))?;
+        }
         let span = title_span(layer.bounds.w, self.scene.text_width(&n.app, 14, true));
         let text_w = self.scene.text_width(&n.title, 13, false);
         let scroll = needs_marquee(text_w, span);
         let start_now = self.scene.motion && !self.tucked && self.panel.is_none();
         let mut next_marquee = None;
         let res = (|| -> Result<()> {
-            self.scene.paint(&layer, |c| compact(c, n, !scroll))?;
+            let mut draw_title = !scroll;
             if scroll {
-                next_marquee = Some(Marquee::new(
-                    &self.scene,
-                    &layer,
-                    &n.title,
-                    text_w,
-                    span,
-                    start_now,
-                )?);
+                match Marquee::new(&self.scene, &layer, &n.title, text_w, span, start_now) {
+                    Ok(m) => next_marquee = Some(m),
+                    Err(_) => draw_title = true,
+                }
             }
+            self.scene.paint(&layer, |c| compact(c, n, draw_title))?;
             // A new notice during the return can reuse the retiring label's
             // remaining fade while the track reverses direction.
             if self.banner.is_some() {
@@ -478,6 +528,9 @@ impl View {
     }
 
     pub(crate) fn resume_marquee(&mut self) {
+        if self.tucked || self.panel.is_some() {
+            return;
+        }
         if let Some(m) = &mut self.marquee {
             m.resume(&self.scene);
         }
@@ -488,9 +541,33 @@ impl View {
     }
 
     fn clear_notice_stack(&mut self) {
+        if let Some(card) = self.outgoing_stack.take() {
+            self.scene.remove(&card);
+        }
         for card in self.notice_stack.drain(..) {
             self.scene.remove(&card);
         }
+    }
+
+    fn retire_stack_card(
+        &mut self,
+        mut card: Layer,
+        x: f32,
+        y: f32,
+        scale: f32,
+        animate: bool,
+    ) -> Result<()> {
+        if let Some(old) = self.outgoing_stack.take() {
+            self.scene.remove(&old);
+        }
+        if !animate || !self.scene.motion {
+            self.scene.remove(&card);
+            return Ok(());
+        }
+        animate_stack_pose(&self.scene, &mut card, x, y, scale, 0., true)?;
+        self.outgoing_stack = Some(card);
+        self.timer(CLEAR, STACK_MS.max(ARRIVE_MS) as u32 + 36);
+        Ok(())
     }
 
     fn spawn_stack_card(&self, media: Box2, scale: f32, dy: f32, opacity: f32) -> Result<Layer> {
@@ -531,8 +608,19 @@ impl View {
         } else {
             0
         };
+        let visible = self.panel.is_none();
         if want == 0 {
-            self.clear_notice_stack();
+            if shift == StackShift::PopForward
+                && animate
+                && visible
+                && self.scene.motion
+                && self.notice_stack.len() == 1
+            {
+                let promoted = self.notice_stack.remove(0);
+                self.retire_stack_card(promoted, media.x, media.y, 1., true)?;
+            } else {
+                self.clear_notice_stack();
+            }
             return Ok(());
         }
         // Rebuild stack cleanly if pill dimensions changed (e.g. layout/DPI reset).
@@ -544,25 +632,30 @@ impl View {
             self.clear_notice_stack();
         }
 
-        let visible = self.panel.is_none();
         match shift {
             StackShift::PushBack if animate && !resized && self.scene.motion => {
                 // Insert the displaced front alert at slot 0 starting from the
                 // front pill's exact pose so every existing card glides backward.
-                let start_op = if visible { 0.94 } else { 0. };
+                let start_op = if visible { 0.96 } else { 0. };
                 let card = self.spawn_stack_card(media, 1., 0., start_op)?;
                 self.notice_stack.insert(0, card);
                 if self.notice_stack.len() > want {
-                    for old in self.notice_stack.drain(want..) {
+                    let evicted: Vec<_> = self.notice_stack.drain(want..).collect();
+                    let mut iter = evicted.into_iter();
+                    if let Some(first) = iter.next() {
+                        self.retire_stack_card(first, media.x, media.y - 25.5, 0.76, visible)?;
+                    }
+                    for old in iter {
                         self.scene.remove(&old);
                     }
                 }
             }
             StackShift::PopForward if animate && !resized && self.scene.motion => {
-                // Slot 0 promoted to the front pill; shift remaining cards forward.
+                // Slot 0 promoted to the front pill; glide it forward into media
+                // while shifting remaining stack cards smoothly forward.
                 if !self.notice_stack.is_empty() {
                     let promoted = self.notice_stack.remove(0);
-                    self.scene.remove(&promoted);
+                    self.retire_stack_card(promoted, media.x, media.y, 1., visible)?;
                 }
                 if self.notice_stack.len() > want {
                     for old in self.notice_stack.drain(want..) {
@@ -570,7 +663,7 @@ impl View {
                     }
                 }
                 while self.notice_stack.len() < want {
-                    let card = self.spawn_stack_card(media, 0.76, -24., 0.)?;
+                    let card = self.spawn_stack_card(media, 0.76, -25.5, 0.)?;
                     self.notice_stack.push(card);
                 }
             }
@@ -600,6 +693,18 @@ impl View {
             }
         }
         self.order_notice_stack()?;
+        if let Some(out) = &self.outgoing_stack {
+            let kids = self.media.node.Parent()?.Children()?;
+            let _ = kids.Remove(&out.node);
+            let anchor = match shift {
+                StackShift::PopForward => &self.media.node,
+                _ => self
+                    .notice_stack
+                    .last()
+                    .map_or(&self.media.node, |c| &c.node),
+            };
+            kids.InsertBelow(&out.node, anchor)?;
+        }
 
         for (i, card) in self.notice_stack.iter_mut().enumerate() {
             let (sc, dy, op) = STACK_POSES[i];
@@ -820,7 +925,7 @@ impl App {
             }
             self.notice_peek_until = Some(Instant::now() + Duration::from_millis(PEEK_HOLD_MS));
             if let Some(front) = self.s.toast.as_ref() {
-                self.v.show_banner(front)?;
+                self.v.show_banner_inner(front, false)?;
             }
             self.v.sync_notice_stack_inner(
                 &self.pending,
@@ -842,6 +947,11 @@ impl App {
         }
         if self.s.toast.is_none() {
             self.present()?;
+        } else {
+            let layout = self.v.layout;
+            let animate = self.v.panel.is_none() && self.expose.is_none();
+            self.v.sync_notice_stack(&self.pending, &layout, animate)?;
+            self.v.region(false);
         }
         Ok(())
     }
@@ -878,7 +988,8 @@ impl App {
             return Ok(());
         };
         resolve_logo(&self.s, n);
-        self.v.show_banner(n)?;
+        self.v
+            .show_banner_inner(n, shift == StackShift::PopForward)?;
         self.s.toast = self.pending.pop_front();
         self.notice_peek_until = Some(Instant::now() + Duration::from_millis(PEEK_HOLD_MS));
         self.v
@@ -1012,7 +1123,7 @@ mod tests {
     }
 
     #[test]
-    fn marquee_viewport_and_overflow_detection_leave_fade_margins() {
+    fn marquee_viewport_smoothstep_mask_and_stack_poses_stay_bounded() {
         let span = title_span(324., 54.);
         // Viewport starts left of title_x by MARQUEE_LEFT_FADE so static rest text is 100% opaque.
         assert!((span.title_x - span.vp_x - MARQUEE_LEFT_FADE).abs() < 0.01);
@@ -1021,5 +1132,37 @@ mod tests {
         assert!(!needs_marquee(span.inner_w + 0.5, span));
         assert!(needs_marquee(span.inner_w + 2., span));
         assert!(needs_marquee(420., span));
+
+        // Smoothstep horizontal alpha mask feathers cleanly at both ends and stays 1.0 in the body.
+        let w = span.vp_w.ceil();
+        let lp = span.title_x - span.vp_x;
+        assert_eq!(marquee_mask_alpha(0., w, lp, MARQUEE_RIGHT_FADE), 0.);
+        assert_eq!(marquee_mask_alpha(w, w, lp, MARQUEE_RIGHT_FADE), 0.);
+        assert_eq!(marquee_mask_alpha(lp, w, lp, MARQUEE_RIGHT_FADE), 1.);
+        assert_eq!(marquee_mask_alpha(w * 0.5, w, lp, MARQUEE_RIGHT_FADE), 1.);
+        assert_eq!(
+            marquee_mask_alpha(w - MARQUEE_RIGHT_FADE, w, lp, MARQUEE_RIGHT_FADE),
+            1.
+        );
+        let mut prev = 0.;
+        for i in 1..=8 {
+            let v = marquee_mask_alpha(i as f32, w, lp, MARQUEE_RIGHT_FADE);
+            assert!((prev..=1.).contains(&v));
+            prev = v;
+        }
+        let mut prev_r = 1.;
+        for i in 1..=14 {
+            let x = w - MARQUEE_RIGHT_FADE + i as f32;
+            let v = marquee_mask_alpha(x, w, lp, MARQUEE_RIGHT_FADE);
+            assert!((0.0..=prev_r).contains(&v));
+            prev_r = v;
+        }
+
+        // Stack poses shrink, rise within the 24-DIP region headroom, and fade monotonically.
+        for pair in STACK_POSES.windows(2) {
+            assert!(pair[0].0 > pair[1].0 && pair[1].0 > 0.75);
+            assert!(pair[0].1 > pair[1].1 && pair[1].1 >= -24.);
+            assert!(pair[0].2 > pair[1].2 && pair[1].2 > 0.3);
+        }
     }
 }

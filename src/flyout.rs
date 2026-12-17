@@ -509,12 +509,17 @@ impl Flyout {
                 self.face = Some(QuickFace { art, page, index });
             }
             let face = self.face.as_mut().unwrap();
+            let turned = (page, index) != (face.page, face.index);
+            if turned {
+                self.hover_pull = None;
+                self.last_pull_draw = None;
+            }
             let hover = self.hover_pull;
             scene.paint(&face.art, |c| {
                 panel::draw(c, s, hover, &mut self.hits, &mut meters)
             })?;
             panel::Strip::sync(&mut self.strips, meters, scene, &face.art, &s.quick)?;
-            if (page, index) != (face.page, face.index) {
+            if turned {
                 let backwards = if page == face.page {
                     index < face.index
                 } else {
@@ -629,14 +634,25 @@ impl Flyout {
                 scene.opacity(highlight, 0., 48)?;
             }
         } else if let Some(buttons) = &mut self.buttons {
-            let quit = next.is_some_and(|i| self.hits[i].1 == Action::Exit);
+            let active = next.filter(|&i| {
+                !matches!(
+                    self.hits[i].1,
+                    Action::Control(crate::quick::Command::Slide(_))
+                )
+            });
+            let quit = active.is_some_and(|i| self.hits[i].1 == Action::Exit);
             buttons.set_quit_tint(quit)?;
-            buttons.set(scene, next.map(|i| self.hits[i].0))?;
-        }
-        if next.is_none() {
-            self.hover_pull = None;
+            buttons.set(scene, active.map(|i| self.hits[i].0))?;
         }
         self.selected = next;
+        Ok(())
+    }
+    pub fn clear_hover(&mut self, scene: &Scene, s: &State) -> Result<()> {
+        self.navigate(scene, None)?;
+        self.last_pull_draw = None;
+        if self.hover_pull.take().is_some() {
+            self.repaint_hover(scene, s)?;
+        }
         Ok(())
     }
     fn repaint_hover(&mut self, scene: &Scene, s: &State) -> Result<()> {

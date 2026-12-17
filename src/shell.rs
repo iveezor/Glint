@@ -682,6 +682,14 @@ pub fn windows() -> Vec<Window> {
 pub fn foreground(dock: HWND, previous: HWND) -> HWND {
     unsafe {
         let own = std::process::id();
+        let ready = |w: HWND| -> bool {
+            if w.0.is_null() || !IsWindowVisible(w).as_bool() || IsIconic(w).as_bool() {
+                return false;
+            }
+            let mut cloak = 0u32;
+            let _ = DwmGetWindowAttribute(w, DWMWA_CLOAKED, (&mut cloak as *mut u32).cast(), 4);
+            cloak == 0
+        };
         let external = |h: HWND| -> Option<HWND> {
             if h.0.is_null() || h == dock || !IsWindow(Some(h)).as_bool() {
                 return None;
@@ -692,14 +700,16 @@ pub fn foreground(dock: HWND, previous: HWND) -> HWND {
                 return None;
             }
             let root = GetAncestor(h, GA_ROOTOWNER);
-            let target = if !root.0.is_null() { root } else { h };
-            if !IsWindowVisible(target).as_bool() || IsIconic(target).as_bool() {
-                return None;
+            if !root.0.is_null() && ready(root) {
+                return Some(root);
             }
-            Some(target)
+            ready(h).then_some(h)
         };
         let fg = GetForegroundWindow();
-        if fg.0.is_null() || fg == dock {
+        if fg.0.is_null() {
+            return HWND::default();
+        }
+        if fg == dock {
             return external(previous).unwrap_or_default();
         }
         let mut pid = 0u32;

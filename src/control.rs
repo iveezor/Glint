@@ -43,7 +43,7 @@ impl App {
         let scene = &self.v.scene;
         if let Some(f) = &mut self.v.fly {
             if transition {
-                f.navigate(scene, None)?;
+                f.clear_hover(scene, &self.s)?;
             }
             f.draw(scene, &self.s)?;
         }

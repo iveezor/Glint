@@ -220,10 +220,12 @@ impl BluetoothWatch {
                     .ok()
             };
             let completed = {
+                let notify = Arc::clone(&notify);
                 let ready = Arc::clone(&ready);
                 watcher
                     .EnumerationCompleted(&TypedEventHandler::new(move |_, _| {
                         ready.store(true, Ordering::Release);
+                        notify();
                         Ok(())
                     }))
                     .ok()

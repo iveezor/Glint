@@ -76,6 +76,19 @@ unsafe fn exercise(hwnd: HWND) -> Result<()> {
             );
             if owner == Owner::Activity {
                 assert_eq!(f.layer.bounds.h, 432.);
+                for expected in [
+                    Action::Lift,
+                    Action::Motion,
+                    Action::Open("taskmgr.exe"),
+                    Action::Exit,
+                ] {
+                    assert!(f.hits.iter().any(|(_, a)| *a == expected));
+                }
+                // Read-only CPU & Memory cards (y < 250) must never register hover/click hits.
+                assert!(f
+                    .hits
+                    .iter()
+                    .all(|(r, a)| *a == Action::Dismiss || r.y >= 250.));
             }
             if owner == Owner::Widgets {
                 for tab in 0..6 {

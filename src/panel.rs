@@ -272,7 +272,8 @@ impl BluetoothBadge {
         {
             return Ok(());
         }
-        let burst = phase == BluetoothPhase::Connected
+        let burst = self.phase.is_some()
+            && phase == BluetoothPhase::Connected
             && connect_pulse > self.connect_pulse
             && !effective_paused;
         self.phase = Some(phase);
@@ -345,7 +346,7 @@ impl BluetoothBadge {
                 }
                 if burst {
                     // One-shot aqua-mint connection burst fading completely to 0.0.
-                    self.halo_brush.SetEllipseRadius(Self::v2(14., 14.))?;
+                    self.halo_brush.SetEllipseRadius(Self::v2(12.5, 12.5))?;
                     Self::set_radial_stops(
                         comp,
                         &self.halo_brush,
@@ -376,7 +377,11 @@ impl BluetoothBadge {
                     let r_scale = comp.CreateVector3KeyFrameAnimation()?;
                     r_scale.SetDuration(Self::ms(720))?;
                     r_scale.InsertKeyFrame(0., Self::v3(0.4, 0.4, 1.))?;
-                    r_scale.InsertKeyFrameWithEasingFunction(1., Self::v3(1.7, 1.7, 1.), &ease)?;
+                    r_scale.InsertKeyFrameWithEasingFunction(
+                        1.,
+                        Self::v3(1.56, 1.56, 1.),
+                        &ease,
+                    )?;
                     let r_alpha = comp.CreateScalarKeyFrameAnimation()?;
                     r_alpha.SetDuration(Self::ms(720))?;
                     r_alpha.InsertKeyFrame(0., 0.92)?;

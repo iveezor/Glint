@@ -52,6 +52,7 @@ pub enum Action {
     FocusEntry,
     ToggleNotices,
     HideNotice,
+    ClearAllNotices,
     Exit,
     Hide,
     Motion,
@@ -492,6 +493,7 @@ pub struct State {
     pub stats: Stats,
     pub song: Music,
     pub toast: Option<crate::notifications::Notice>,
+    pub pending_notices: usize,
     pub welcome: bool,
     pub auto_update: Option<bool>,
     pub alerts: bool,
@@ -565,6 +567,7 @@ impl State {
             quick: crate::quick::Controls::new(demo),
             song,
             toast: None,
+            pending_notices: 0,
             welcome: false,
             auto_update: if demo {
                 None

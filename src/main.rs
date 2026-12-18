@@ -3122,6 +3122,14 @@ impl App {
                     self.restore_focus();
                 }
             }
+            Action::ClearAllNotices => {
+                self.clear_all_notices()?;
+                self.v.dock_hover[2].clear()?;
+                self.v.media.clear_glow(&self.v.scene)?;
+                if self.s.mode == Mode::Bar {
+                    self.restore_focus();
+                }
+            }
             Action::Control(cmd) => return self.control(cmd, self.v.layout.quick()),
             Action::Date(change) => return self.calendar_change(change),
             Action::Desktop(tool) => {

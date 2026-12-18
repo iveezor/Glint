@@ -257,13 +257,21 @@ fn paint_stack_card(c: &Canvas, n: &Notice, slot: usize) {
     );
 }
 
-pub fn detail(c: &Canvas, n: &Notice, a: Box2, h: &mut ui::Hits) {
-    mark(c, n, b(a.x + 12., a.y + 10., 29., 29.));
-    let x = a.x + 51.;
+pub fn detail(c: &Canvas, n: &Notice, pending_count: usize, a: Box2, h: &mut ui::Hits) {
+    mark(c, n, b(a.x + 11., a.y + 9., 30., 30.));
+    let x = a.x + 50.;
+    let clear_label = if pending_count > 0 {
+        format!("Clear all ({})", pending_count + 1)
+    } else {
+        "Clear all".to_string()
+    };
+    let clear_w = if pending_count > 0 { 74. } else { 58. };
+    let close = b(a.x + a.w - 30., a.y + 9., 26., 31.);
+    let clear = b(close.x - clear_w - 4., a.y + 12., clear_w, 25.);
     let label = n.id.is_some() && !n.body.is_empty();
-    let w = (a.w - 87.).max(0.);
+    let w = (clear.x - x - 8.).max(0.);
     let tag = if label {
-        (c.label_width(&n.app, 11).ceil() + 3.).min(92.)
+        (c.label_width(&n.app, 11).ceil() + 3.).min(72.)
     } else {
         0.
     };
@@ -285,7 +293,10 @@ pub fn detail(c: &Canvas, n: &Notice, a: Box2, h: &mut ui::Hits) {
         }
         h.push((a, Action::Desktop(Tool::Notifications)));
     }
-    let close = b(a.x + a.w - 31., a.y + 9., 28., 31.);
+    c.fill(clear, 8., 0x16ffffff);
+    c.border(inset(clear, 0.4), 7.6, 0x1ed8e8ff, 0.7);
+    c.mid(&clear_label, clear, 11, DIM);
+    h.push((clear, Action::ClearAllNotices));
     c.sym("\u{e711}", close, 11, DIM);
     h.push((close, Action::HideNotice));
 }
@@ -848,7 +859,7 @@ impl App {
             || self.v.peek.is_some()
             || !matches!(self.s.mode, Mode::Bar | Mode::Day)
             || (self.s.mode == Mode::Day
-                && self.s.hot != Action::HideNotice
+                && !matches!(self.s.hot, Action::HideNotice | Action::ClearAllNotices)
                 && self
                     .v
                     .hits
@@ -881,6 +892,7 @@ impl App {
         }
         if !self.s.alerts {
             self.pending.retain(|n| n.id.is_none());
+            self.s.pending_notices = self.pending.len();
             if self.pending.is_empty() {
                 self.v.cancel(PENDING);
             }
@@ -916,6 +928,7 @@ impl App {
         self.v.cancel(EXPIRE);
         self.notice_peek_until = None;
         pause(&mut self.pending, &mut self.s.toast);
+        self.s.pending_notices = self.pending.len();
         self.v.clear_banner()?;
         self.v.region(false);
         self.clear_finished()?;
@@ -925,8 +938,31 @@ impl App {
         Ok(())
     }
 
+    pub fn clear_all_notices(&mut self) -> Result<()> {
+        self.v.cancel(PENDING);
+        self.v.cancel(EXPIRE);
+        self.notice_peek_until = None;
+        self.pending.clear();
+        self.s.toast = None;
+        self.s.pending_notices = 0;
+        self.clear_finished()?;
+        if self.v.banner.is_some() {
+            self.v.retire_banner(RETURN_MS)?;
+            self.v
+                .scene
+                .label_motion(&self.v.media.content, true, RETURN_MS)?;
+        }
+        self.v.clear_notice_stack();
+        self.v.region(false);
+        if self.s.mode == Mode::Day {
+            self.v.draw(&self.s)?;
+        }
+        Ok(())
+    }
+
     pub fn dismiss_notice(&mut self) -> Result<()> {
         self.s.toast = None;
+        self.s.pending_notices = self.pending.len();
         if !self.pending.iter().any(|n| n.id.is_none()) {
             self.v.cancel(EXPIRE);
             self.clear_finished()?;
@@ -1018,6 +1054,7 @@ impl App {
             if !push_front_active(&mut self.pending, &mut self.s.toast, n) {
                 return Ok(());
             }
+            self.s.pending_notices = self.pending.len();
             self.notice_peek_until = Some(Instant::now() + Duration::from_millis(PEEK_HOLD_MS));
             if let Some(front) = self.s.toast.as_ref() {
                 self.v.show_banner_inner(front, false)?;
@@ -1040,6 +1077,7 @@ impl App {
             }
             return Ok(());
         }
+        self.s.pending_notices = self.pending.len();
         if self.s.toast.is_none() {
             self.present()?;
         } else {
@@ -1086,6 +1124,7 @@ impl App {
         self.v
             .show_banner_inner(n, shift == StackShift::PopForward)?;
         self.s.toast = self.pending.pop_front();
+        self.s.pending_notices = self.pending.len();
         self.notice_peek_until = Some(Instant::now() + Duration::from_millis(PEEK_HOLD_MS));
         self.v
             .sync_notice_stack_inner(&self.pending, self.v.layout.media, true, shift)?;

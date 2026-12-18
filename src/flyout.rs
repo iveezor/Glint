@@ -150,6 +150,15 @@ impl Menu {
                     "Media & focus",
                 );
                 m.add("\u{e787}", "Open Today", Show(Mode::Day));
+                if s.toast.is_some() || s.pending_notices > 0 {
+                    let count = usize::from(s.toast.is_some()) + s.pending_notices;
+                    let label = if count > 1 {
+                        format!("Clear all notifications ({count})")
+                    } else {
+                        "Clear all notifications".to_string()
+                    };
+                    m.add("\u{e74d}", &label, ClearAllNotices);
+                }
                 if !s.song.title.is_empty() {
                     m.add(
                         if s.song.playing {
@@ -196,6 +205,15 @@ impl Menu {
                 m.add("\u{e787}", "Calendar", Desktop(Tool::Month));
                 m.add("\u{ea8f}", "Notifications", Desktop(Tool::Notifications));
                 m.add("\u{e787}", "Open Today", Show(Mode::Day));
+                if s.toast.is_some() || s.pending_notices > 0 {
+                    let count = usize::from(s.toast.is_some()) + s.pending_notices;
+                    let label = if count > 1 {
+                        format!("Clear all notifications ({count})")
+                    } else {
+                        "Clear all notifications".to_string()
+                    };
+                    m.add("\u{e74d}", &label, ClearAllNotices);
+                }
                 m.add(
                     "\u{e823}",
                     "Date and time settings",

@@ -851,108 +851,6 @@ pub(crate) fn greeting(s: &State) -> String {
         format!("Good {part}, {}", s.name)
     }
 }
-fn player_idle(
-    c: &Canvas,
-    s: &State,
-    card: Box2,
-    hover: Option<(Action, f32, f32)>,
-    hit: &mut Hits,
-) {
-    let compact = s.toast.is_some();
-    tile_surface(c, card, 15.5);
-    c.gradient(card, 17., &[(0., 0x202d486e), (1., 0x10131c2c)]);
-    c.reflection(
-        card,
-        17.,
-        (card.x + card.w * 0.82, card.y + 8.),
-        (155., 86.),
-        0x2268b2ec,
-    );
-    c.border(inset(card, 0.45), 16.55, 0x1ee0f0ff, 0.9);
-
-    let (well_sz, well_r, well_y) = if compact {
-        (36., 10., card.y + 10.)
-    } else {
-        (44., 12., card.y + 12.)
-    };
-    let well = b(card.x + 14., well_y, well_sz, well_sz);
-    c.gradient(well, well_r, &[(0., 0xff394d69), (1., 0xff2a3046)]);
-    c.border(inset(well, 0.4), well_r - 0.4, 0x32d8eeff, 0.85);
-    c.sym("\u{e8d6}", well, if compact { 16 } else { 19 }, 0xffc5e4ff);
-
-    let tx = well.x + well.w + 12.;
-    let tw = 235. - tx;
-    c.bold(
-        "Not playing",
-        b(
-            tx,
-            card.y + if compact { 9. } else { 14. },
-            tw,
-            if compact { 21. } else { 23. },
-        ),
-        if compact { 15 } else { 16 },
-        0xfff2f6fc,
-    );
-    c.text(
-        "No active audio",
-        b(
-            tx,
-            card.y + if compact { 29. } else { 37. },
-            tw,
-            if compact { 18. } else { 19. },
-        ),
-        if compact { 12 } else { 13 },
-        DIM,
-    );
-
-    let controls_y = card.y + if compact { 6. } else { 11. };
-    for (i, glyph) in ["\u{e892}", "\u{e768}", "\u{e893}"].iter().enumerate() {
-        let act = Media(i as i8 - 1);
-        let a = b(241. + i as f32 * 51., controls_y, 44., 44.);
-        let (nx, ny, hot) = pull(hover, act);
-        if i == 1 {
-            let disc = inset(a, 4.);
-            c.gradient(
-                disc,
-                18.,
-                &[
-                    (0., if hot { 0x4894d8ff } else { 0x367ec8ff }),
-                    (1., if hot { 0x30589ef0 } else { 0x224c8ce0 }),
-                ],
-            );
-            c.border(
-                inset(disc, 0.5),
-                17.5,
-                if hot { 0x80c4ecff } else { 0x48a8dcff },
-                1.,
-            );
-        }
-        let col = if i == 1 || hot { WHITE } else { 0xffc6d4e8 };
-        let optical = if i == 1 { 1. } else { 0. };
-        c.sym(
-            glyph,
-            b(a.x + optical + nx * 2.6, a.y + ny * 2., a.w, a.h),
-            if i == 1 { 19 } else { 17 },
-            col,
-        );
-        button(c, s, hit, a, act, 22.);
-    }
-
-    let x = card.x + 17.;
-    let width = card.w - 34.;
-    let top = card.y + if compact { 56. } else { 66. };
-    c.fill(b(x, top, width, 3.), 1.5, 0x24dce8ff);
-    if !compact {
-        c.fill(b(x, top + 12., 5.5, 5.5), 2.75, 0x689ebce0);
-        c.text(
-            "Press Play to resume",
-            b(x + 12., top + 5., 200., 20.),
-            12,
-            FAINT,
-        );
-    }
-}
-
 fn track_time(secs: i64) -> String {
     let secs = secs.max(0);
     if secs >= 3600 {
@@ -1079,22 +977,26 @@ fn day(c: &Canvas, s: &State, hover: Option<(Action, f32, f32)>, hit: &mut Hits)
     if let Some(n) = &s.toast {
         let info = b(17., 73., 382., 49.);
         tile_surface(c, info, 15.);
-        crate::banner::detail(c, n, info, hit);
+        crate::banner::detail(c, n, s.pending_notices, info, hit);
     }
-    let compact = s.toast.is_some();
-    let card = player_card(compact);
-    if s.song.title.is_empty() {
-        player_idle(c, s, card, hover, hit);
-    } else {
+    let has_toast = s.toast.is_some();
+    let has_media = !s.song.title.is_empty();
+    if has_media {
+        let card = player_card(has_toast);
         player(c, s, card, hover, hit);
     }
-    let row = |x: f32, index: f32| {
-        if compact {
-            b(x, 210. + 74. * index, 187., 65.)
-        } else {
-            b(x, 183. + 83. * index, 187., 73.)
-        }
+    let row = |x: f32, index: f32| match (has_media, has_toast) {
+        (true, true) => b(x, 210. + 74. * index, 187., 65.),
+        (true, false) => b(x, 183. + 83. * index, 187., 73.),
+        (false, true) => b(x, 132. + 84. * index, 187., 74.),
+        (false, false) => b(x, 74. + 88. * index, 187., 78.),
     };
+    let cal_y = match (has_media, has_toast) {
+        (true, _) => 430.,
+        (false, true) => 388.,
+        (false, false) => 342.,
+    };
+    let cal_h = 682. - cal_y;
     let remaining = s.remaining().unwrap_or_default();
     let active = |time| s.timer.is_some_and(|(_, d)| d == time);
     tile(
@@ -1179,27 +1081,27 @@ fn day(c: &Canvas, s: &State, hover: Option<(Action, f32, f32)>, hit: &mut Hits)
         "Taskbar settings",
         Open("ms-settings:taskbar"),
     );
-    tile_surface(c, b(17., 430., 382., 252.), 17.);
+    tile_surface(c, b(17., cal_y, 382., cal_h), 17.);
     if s.tasks.len() > 3 {
         c.mid(
             &format!("{} / {}", s.task_page() + 1, s.tasks.len().div_ceil(3)),
-            b(289., 437., 66., 26.),
+            b(289., cal_y + 7., 66., 26.),
             12,
             DIM,
         );
         for (x, code, delta) in [(258., "\u{e76b}", -1), (356., "\u{e76c}", 1)] {
-            let a = b(x, 435., 32., 30.);
+            let a = b(x, cal_y + 5., 32., 30.);
             c.sym(code, a, 12, WHITE);
             button(c, s, hit, a, Page(delta), 9.);
         }
     }
-    c.sym("\u{e787}", b(28., 440., 19., 22.), 13, BLUE);
-    c.bold("Today", b(54., 437., 240., 26.), 14, WHITE);
+    c.sym("\u{e787}", b(28., cal_y + 10., 19., 22.), 13, BLUE);
+    c.bold("Today", b(54., cal_y + 7., 240., 26.), 14, WHITE);
     button(
         c,
         s,
         hit,
-        b(29., 465., 358., 54.),
+        b(29., cal_y + 35., 358., 54.),
         Desktop(crate::desktop::Tool::Month),
         12.,
     );
@@ -1208,29 +1110,32 @@ fn day(c: &Canvas, s: &State, hover: Option<(Action, f32, f32)>, hit: &mut Hits)
         let x = 30. + i as f32 * 51.;
         let current = i == t.wDayOfWeek as usize;
         if current {
-            c.fill(b(x + 3., 466., 43., 52.), 13., 0x22ffffff);
-            c.fill(b(x + 11., 486., 27., 27.), 13.5, GOLD);
+            c.fill(b(x + 3., cal_y + 36., 43., 52.), 13., 0x22ffffff);
+            c.fill(b(x + 11., cal_y + 56., 27., 27.), 13.5, GOLD);
         }
-        c.mid(DAYS[i], b(x, 467., 49., 19.), 12, DIM);
+        c.mid(DAYS[i], b(x, cal_y + 37., 49., 19.), 12, DIM);
         c.mid(
             &days[i].to_string(),
-            b(x, 485., 49., 27.),
+            b(x, cal_y + 55., 49., 27.),
             15,
             if current { 0xff392719 } else { WHITE },
         );
     }
+    let task_area_top = cal_y + 95.;
+    let task_area_bottom = 626.;
     if s.tasks.is_empty() {
-        c.mid("Nothing planned yet", b(38., 548., 340., 28.), 16, WHITE);
+        let mid_y = ((task_area_top + task_area_bottom) * 0.5 - 24.).max(task_area_top + 12.);
+        c.mid("Nothing planned yet", b(38., mid_y, 340., 28.), 16, WHITE);
         c.mid(
             "Add a task below. Click it when done.",
-            b(38., 575., 340., 23.),
+            b(38., mid_y + 27., 340., 23.),
             13,
             DIM,
         );
     }
     let start = s.task_page() * 3;
     for (i, task) in s.tasks.iter().skip(start).take(3).enumerate() {
-        let a = b(30., 525. + i as f32 * 34., 356., 30.);
+        let a = b(30., task_area_top + i as f32 * 34., 356., 30.);
         let act = Done(start + i);
         let (nx, ny, hot) = pull(hover, act);
         c.fill(a, 9., 0x10ffffff);

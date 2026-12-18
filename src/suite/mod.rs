@@ -19,7 +19,10 @@ pub mod overlays;
 pub mod palette;
 pub mod perf;
 pub mod productivity;
+pub mod runtime;
 pub mod shell_dock;
+#[cfg(test)]
+mod stress_tests;
 pub mod vaults;
 pub mod widgets_v2;
 pub mod window_mgr;
@@ -1395,7 +1398,27 @@ mod tests {
                     "duplicate FeatureId ownership across domains: {feat:?}"
                 );
             }
-            let _ = d.handle_action(&SuiteAction::ToggleMicMute);
+            let _ = d.handle_action(&SuiteAction::Custom {
+                feature: FeatureId::F11MaterialStudio,
+                command: "noop".into(),
+                payload: None,
+            });
+        }
+        // Assert exact 48/48 non-Wave-0 domain coverage (+ #11 Material Studio & #20 Gaming Auto-Yield = 50/50).
+        assert_eq!(
+            seen.len(),
+            48,
+            "10 domains must cover all 48 non-Wave-0 features"
+        );
+        assert!(seen.insert(FeatureId::F11MaterialStudio));
+        assert!(seen.insert(FeatureId::F20GamingAutoYield));
+        assert_eq!(
+            seen.len(),
+            50,
+            "total Wave 0 + 10 domains must cover 50/50 features"
+        );
+        for feat in FeatureId::ALL {
+            assert!(seen.contains(&feat), "missing FeatureId coverage: {feat:?}");
         }
         let h = FeatureHealth::ready(FeatureId::F01CommandPalette, "ready");
         assert_eq!(h.status, DomainStatus::Ready);

@@ -1507,7 +1507,13 @@ impl Canvas<'_> {
         self.write(t, a, size, col, 0, false)
     }
     pub fn label_width(&self, text: &str, size: u8) -> f32 {
-        let Some(fmt) = self.format(size, 1, false) else {
+        self.measure_width(text, size, 1)
+    }
+    pub fn text_width(&self, text: &str, size: u8) -> f32 {
+        self.measure_width(text, size, 0)
+    }
+    fn measure_width(&self, text: &str, size: u8, kind: u8) -> f32 {
+        let Some(fmt) = self.format(size, kind, false) else {
             return 76.;
         };
         Self::with_utf16(text, |utf| unsafe {

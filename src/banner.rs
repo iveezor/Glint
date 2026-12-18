@@ -268,29 +268,27 @@ pub fn detail(c: &Canvas, n: &Notice, pending_count: usize, a: Box2, h: &mut ui:
     let clear_w = if pending_count > 0 { 74. } else { 58. };
     let close = b(a.x + a.w - 30., a.y + 9., 26., 31.);
     let clear = b(close.x - clear_w - 4., a.y + 12., clear_w, 25.);
-    let label = n.id.is_some() && !n.body.is_empty();
+    let has_body = n.id.is_some() && !n.body.is_empty();
     let w = (clear.x - x - 8.).max(0.);
-    let tag = if label {
-        (c.label_width(&n.app, 11).ceil() + 3.).min(72.)
+    if has_body {
+        // Place unbold app name directly beside the icon, followed immediately
+        // by the bold conversation/group title so regular vs bold separates them.
+        let app_max = (w - 58.).clamp(24., 98.);
+        let app_w = c.text_width(&n.app, 14).ceil().clamp(24., app_max);
+        let gap = 6.;
+        c.text(&n.app, b(x, a.y + 4., app_w + 1., 21.), 14, DIM);
+        c.bold(
+            &n.title,
+            b(x + app_w + gap, a.y + 4., (w - app_w - gap).max(0.), 21.),
+            14,
+            WHITE,
+        );
+        c.text(&n.body, b(x, a.y + 23., w, 21.), 13, DIM);
     } else {
-        0.
-    };
-    c.bold(
-        if n.body.is_empty() { &n.app } else { &n.title },
-        b(x, a.y + 4., (w - tag - 6.).max(0.), 21.),
-        14,
-        WHITE,
-    );
-    c.text(
-        if n.body.is_empty() { &n.title } else { &n.body },
-        b(x, a.y + 23., w, 21.),
-        13,
-        DIM,
-    );
+        c.bold(&n.app, b(x, a.y + 4., w, 21.), 14, WHITE);
+        c.text(&n.title, b(x, a.y + 23., w, 21.), 13, DIM);
+    }
     if n.id.is_some() {
-        if label {
-            c.right(&n.app, b(x + w - tag, a.y + 4., tag, 21.), 11, FAINT);
-        }
         h.push((a, Action::Desktop(Tool::Notifications)));
     }
     c.fill(clear, 8., 0x16ffffff);

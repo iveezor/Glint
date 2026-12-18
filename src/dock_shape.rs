@@ -243,6 +243,7 @@ pub(super) struct Pill {
     rim_shape: CompositionSpriteShape,
     glow_active: Cell<bool>,
     last_cursor: Cell<Option<(f32, f32)>>,
+    prism_stretch: Cell<f32>,
     profile: Cell<Profile>,
     viewport: Cell<Box2>,
 }
@@ -311,6 +312,7 @@ impl Pill {
             rim_shape,
             glow_active: Cell::new(false),
             last_cursor: Cell::new(None),
+            prism_stretch: Cell::new(1.0),
             profile: Cell::new(profile),
             viewport: Cell::new(Box2::default()),
         };
@@ -509,8 +511,9 @@ impl Pill {
                 ((lx - px).clamp(-18., 18.), (ly - py).clamp(-18., 18.))
             });
             self.last_cursor.set(Some((lx, ly)));
-            let rx = 114. * (1. + vx.abs() * 0.025);
-            let ry = 66. * (1. + vy.abs() * 0.02);
+            let stretch = self.prism_stretch.get().clamp(0.0, 2.0);
+            let rx = 114. * (1. + vx.abs() * 0.025 * stretch);
+            let ry = 66. * (1. + vy.abs() * 0.02 * stretch);
             self.glow_brush
                 .SetEllipseCenter(v(lx - view.x, ly - view.y))?;
             self.glow_brush.SetEllipseRadius(v(rx, ry))?;
@@ -524,6 +527,25 @@ impl Pill {
         }
         Ok(())
     }
+    pub(super) fn apply_theme(
+        &self,
+        comp: &Compositor,
+        tokens: &crate::theme_studio::ThemeTokens,
+    ) -> Result<()> {
+        let clamped = tokens.clamped();
+        self.prism_stretch
+            .set(clamped.optics.prism_velocity_stretch);
+        self.fill
+            .SetFillBrush(&crate::theme_studio::surface_brush(comp, &clamped, false)?)?;
+        self.rim_shape
+            .SetStrokeBrush(&crate::theme_studio::surface_brush(comp, &clamped, true)?)?;
+        let stops = self.glow_brush.ColorStops()?;
+        stops.Clear()?;
+        for (pos, argb) in clamped.prism_glow_stops() {
+            stops.Append(&comp.CreateColorGradientStopWithOffsetAndColor(pos, color(argb))?)?;
+        }
+        Ok(())
+    }
     pub(super) fn clear_glow(&self, scene: &Scene) -> Result<()> {
         self.last_cursor.set(None);
         if self.glow_active.replace(false) {
@@ -533,6 +555,16 @@ impl Pill {
     }
 }
 impl Layer {
+    pub fn apply_theme(
+        &self,
+        scene: &Scene,
+        tokens: &crate::theme_studio::ThemeTokens,
+    ) -> Result<()> {
+        if let Some(p) = &self.skin {
+            p.apply_theme(&scene.comp, tokens)?;
+        }
+        Ok(())
+    }
     pub fn track_glow(&self, scene: &Scene, local: (f32, f32)) -> Result<()> {
         if let Some(p) = &self.skin {
             p.track_glow(scene, local)?;

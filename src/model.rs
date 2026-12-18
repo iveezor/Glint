@@ -15,6 +15,7 @@ pub enum Mode {
     Search,
     Day,
     Workspace,
+    Suite(crate::suite::ui_surface::SuitePanelTab),
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Target {
@@ -22,6 +23,8 @@ pub enum Target {
     File(usize),
     Window(usize),
     Setting(usize),
+    SuiteAnswer,
+    SuiteFeature(crate::suite::FeatureId),
     Web,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -30,6 +33,7 @@ pub enum Action {
     None,
     Show(Mode),
     Run(Target),
+    Suite(crate::suite::ui_surface::SuiteUiCmd),
     Pin(usize),
     Dock(usize),
     Page(i32),
@@ -160,6 +164,7 @@ impl Layout {
             Mode::Search => (738., 419.),
             Mode::Day => (416., 700.),
             Mode::Workspace => (416., 548.),
+            Mode::Suite(_) => crate::suite::ui_surface::suite_panel_size(width, bottom),
         };
         let y = bottom.floor();
         let datew = if matches!(mode, Mode::Day | Mode::Workspace) {
@@ -508,6 +513,7 @@ pub struct State {
     pub shortcut: bool,
     pub key_available: bool,
     pub icons: Option<shell::IconRequest>,
+    pub suite_ui: crate::suite::ui_surface::SuiteUiSnapshot,
     requested: std::collections::HashSet<usize>,
 }
 impl State {
@@ -588,6 +594,7 @@ impl State {
             shortcut: false,
             key_available: false,
             icons: None,
+            suite_ui: crate::suite::ui_surface::SuiteUiSnapshot::default(),
             requested: Default::default(),
         }
     }
@@ -915,6 +922,19 @@ impl State {
                 },
             ),
             Target::Setting(i) => (SETTINGS[i].0, "Settings"),
+            Target::SuiteAnswer => (
+                self.suite_ui
+                    .palette_answer
+                    .as_ref()
+                    .map(|a| a.primary.as_str())
+                    .unwrap_or(&self.query),
+                self.suite_ui
+                    .palette_answer
+                    .as_ref()
+                    .map(|a| a.badge.as_str())
+                    .unwrap_or("Instant Answer"),
+            ),
+            Target::SuiteFeature(fid) => (fid.title(), "Glint 1.0 Feature"),
             Target::Web => (&self.query, "Search the web"),
         }
     }

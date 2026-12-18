@@ -75,6 +75,31 @@ pub fn app_icon(c: &Canvas, s: &State, i: usize) {
             );
             c.mid(&label, chip, if n > 99 { 7 } else { 8 }, WHITE);
         }
+        // Feature #18: Dock unread badge pill (placed opposite window count chip to prevent overlap).
+        if let Some(badge) = s
+            .suite_ui
+            .overlay_for(&group.item(s).name)
+            .and_then(|o| o.badge_text.as_deref())
+        {
+            let is_dot = badge == "•";
+            let w = if is_dot {
+                8.
+            } else if badge.len() >= 3 {
+                18.
+            } else if badge.len() == 2 {
+                14.
+            } else {
+                11.
+            };
+            let h = if is_dot { 8. } else { 11. };
+            let bx = if n > 1 { 1. } else { 27. - w };
+            let chip = b(bx, 1., w, h);
+            c.fill(chip, h * 0.5, s.suite_ui.tokens.palette.accent_danger);
+            c.border(inset(chip, 0.4), (h - 0.8) * 0.5, 0x70ff_ffff, 0.75);
+            if !is_dot {
+                c.mid(badge, chip, if badge.len() >= 3 { 7 } else { 8 }, WHITE);
+            }
+        }
     }
 }
 pub fn running(c: &Canvas, s: &State, layout: Layout) {
@@ -99,7 +124,15 @@ pub fn running_at(c: &Canvas, s: &State, layout: Layout, slot_for: impl Fn(usize
         {
             c.line(x, y + 8., x, y + 27., 0x48ffffff, 0.7);
         }
-        if !group.wins.is_empty() {
+        if let Some((frac, col)) = s
+            .suite_ui
+            .overlay_for(&group.item(s).name)
+            .and_then(|o| o.progress)
+        {
+            // Feature #18: Liquid Glass ITaskbarList3 progress underlay bar.
+            c.fill(b(x + 4., y + 31.6, 24., 2.4), 1.2, 0x2cff_ffff);
+            c.fill(b(x + 4., y + 31.6, (24. * frac).max(3.5), 2.4), 1.2, col);
+        } else if !group.wins.is_empty() {
             if active == Some(i) {
                 c.reflection(
                     b(x + 2., y + 26., 28., 9.),
@@ -114,6 +147,24 @@ pub fn running_at(c: &Canvas, s: &State, layout: Layout, slot_for: impl Fn(usize
                 c.fill(b(x + 14.5, y + 31.5, 3., 3.), 1.5, 0x99d8e4f5);
             }
         }
+    }
+    // Feature #50: Strictly opt-in Prism Companion origami micro-accent.
+    if s.suite_ui.prism_pet.is_some() && c.w > 32. {
+        let px = c.w - 11.;
+        let py = 6.5;
+        let accent = s.suite_ui.tokens.palette.accent_primary;
+        c.polyline(
+            &[
+                (px, py - 3.5),
+                (px + 3.5, py),
+                (px, py + 3.5),
+                (px - 3.5, py),
+                (px, py - 3.5),
+            ],
+            accent,
+            1.1,
+        );
+        c.fill(b(px - 1.2, py - 1.2, 2.4, 2.4), 1.2, WHITE);
     }
 }
 pub fn clock_face(c: &Canvas, s: &State) {
@@ -197,12 +248,117 @@ pub fn media(c: &Canvas, s: &State) {
         c.mid(&format!("{time} remaining"), center, 15, WHITE);
         return;
     }
+    // Feature #6: Dynamic Pill Privacy Guard (active Camera / Microphone indicators).
+    if s.suite_ui.pill_cam_active || s.suite_ui.pill_mic_active {
+        let mut x = 14.;
+        if s.suite_ui.pill_cam_active {
+            c.fill(b(x, 16.5, 8., 8.), 4., 0xff3ce589);
+            x += 12.;
+        }
+        if s.suite_ui.pill_mic_active {
+            let col = if s.suite_ui.pill_mic_muted {
+                0xffff6b7a
+            } else {
+                0xffffba6b
+            };
+            c.fill(b(x, 16.5, 8., 8.), 4., col);
+            x += 12.;
+        }
+        let label = if s.suite_ui.pill_title.is_empty() {
+            "Privacy Guard"
+        } else {
+            s.suite_ui.pill_title.as_str()
+        };
+        c.bold(
+            label,
+            b(x + 2., 0., (c.w - x - 72.).max(60.), 41.),
+            13,
+            WHITE,
+        );
+        let chip = b(c.w - 64., 10., 52., 21.);
+        c.fill(
+            chip,
+            10.5,
+            if s.suite_ui.pill_mic_muted {
+                0x36ff6b7a
+            } else {
+                0x24ffffff
+            },
+        );
+        c.mid(
+            if s.suite_ui.pill_mic_muted {
+                "Muted"
+            } else {
+                "Live"
+            },
+            chip,
+            11,
+            if s.suite_ui.pill_mic_muted {
+                0xffff9aa4
+            } else {
+                0xffbfe2ff
+            },
+        );
+        return;
+    }
+    // Feature #6: Dynamic Pill Live Activities (Named Pipe builds, transfers, meetings).
+    if s.suite_ui.pill_layer != crate::suite::overlays::live_activity::PillLayer::Idle
+        && !s.suite_ui.pill_title.is_empty()
+    {
+        let accent = s.suite_ui.pill_accent;
+        c.fill(b(13., 16.5, 8., 8.), 4., accent);
+        let has_prog = s.suite_ui.pill_progress.is_some();
+        c.bold(
+            &s.suite_ui.pill_title,
+            b(
+                28.,
+                if has_prog { 4. } else { 0. },
+                (c.w - 80.).max(80.),
+                if has_prog { 22. } else { 41. },
+            ),
+            13,
+            WHITE,
+        );
+        if let Some(p) = s.suite_ui.pill_progress {
+            let clamped = p.clamp(0.0, 1.0);
+            let bar = b(28., 28., (c.w - 82.).max(60.), 4.5);
+            c.fill(bar, 2.25, 0x26ffffff);
+            c.fill(
+                b(bar.x, bar.y, (bar.w * clamped).max(4.5), bar.h),
+                2.25,
+                accent,
+            );
+            c.right(
+                &format!("{}%", (clamped * 100.0).round() as u8),
+                b(c.w - 50., 0., 38., 41.),
+                12,
+                DIM,
+            );
+        } else if !s.suite_ui.pill_subtitle.is_empty() {
+            c.right(
+                &s.suite_ui.pill_subtitle,
+                b(c.w - 78., 0., 66., 41.),
+                11,
+                DIM,
+            );
+        }
+        return;
+    }
     if s.song.title.is_empty() {
         let date = s.date();
         let width = c.label_width(&date, 14).ceil().min(c.w - 85.);
         let x = (c.w - 54. - width) * 0.5;
         c.bold("Today", b(x, 0., 48., 41.), 15, WHITE);
         c.text(&date, b(x + 54., 0., width + 5., 41.), 14, DIM);
+        // Subtle status dots for Streamer Shield (#42) and Keep-Awake (#22)
+        let mut dot_x = c.w - 14.;
+        if s.suite_ui.streamer_shield_active {
+            c.fill(b(dot_x, 18.5, 5., 5.), 2.5, 0xffa78bfa);
+            dot_x -= 9.;
+        }
+        if s.suite_ui.keep_awake_active {
+            c.fill(b(dot_x, 18.5, 5., 5.), 2.5, 0xffffba8e);
+        }
         return;
     }
     art(c, s, b(5., 5., 32., 32.));
@@ -211,12 +367,27 @@ pub fn media(c: &Canvas, s: &State) {
         c.sym("\u{e769}", b(c.w - 41., 0., 24., 41.), 13, DIM);
         return;
     }
-    for (i, h) in [6., 12., 18., 9., 14., 6.].into_iter().enumerate() {
-        c.fill(
-            b(c.w - 41. + i as f32 * 4.4, (42. - h) * 0.5, 2.2, h),
-            1.1,
-            WHITE,
-        );
+    if s.suite_ui.visualizer_active {
+        // Feature #48: Live 6-band FFT micro-spectrum.
+        let accent = s.suite_ui.tokens.palette.accent_primary;
+        let indices = [1usize, 3, 5, 8, 11, 14];
+        for (i, idx) in indices.into_iter().enumerate() {
+            let level = s.suite_ui.visualizer_bars[idx].clamp(0.0, 1.0);
+            let h = 4.5 + level * 15.5;
+            c.fill(
+                b(c.w - 41. + i as f32 * 4.4, (42. - h) * 0.5, 2.2, h),
+                1.1,
+                accent,
+            );
+        }
+    } else {
+        for (i, h) in [6., 12., 18., 9., 14., 6.].into_iter().enumerate() {
+            c.fill(
+                b(c.w - 41. + i as f32 * 4.4, (42. - h) * 0.5, 2.2, h),
+                1.1,
+                WHITE,
+            );
+        }
     }
 }
 pub fn load_color(cpu: u32) -> u32 {
@@ -292,6 +463,7 @@ pub fn panel(c: &Canvas, s: &State, hover: Option<(Action, f32, f32)>, hit: &mut
         Mode::Search => search(c, s, hit),
         Mode::Day => day(c, s, hover, hit),
         Mode::Workspace => crate::workspace::draw(c, s, hover, hit),
+        Mode::Suite(tab) => crate::suite::ui_surface::draw(c, s, tab, hover, hit),
     }
     if !s.note.is_empty() {
         c.fill(b(24., c.h - 65., c.w - 48., 45.), 13., 0xff4d3520);
@@ -305,7 +477,12 @@ fn search_box(c: &Canvas, s: &State, hit: &mut Hits, home: bool) {
     c.sym("\u{e721}", b(20., 11., 33., 43.), 17, DIM);
     let a = b(60., 8., c.w - 138., 50.);
     if home || s.query.is_empty() {
-        c.text("Search apps, recent files and settings", a, 17, DIM);
+        c.text(
+            "Search apps, files, math, units & 50 Glint features",
+            a,
+            16,
+            DIM,
+        );
     } else {
         c.bold(&format!("{}│", s.query), a, 18, WHITE);
     }
@@ -479,10 +656,11 @@ fn result_icon(c: &Canvas, s: &State, t: Target, a: Box2) {
     c.fill(
         a,
         a.w * 0.32,
-        if matches!(t, Target::Setting(_)) {
-            0xff344e6e
-        } else {
-            0x20ffffff
+        match t {
+            Target::Setting(_) => 0xff344e6e,
+            Target::SuiteAnswer => 0xff224a72,
+            Target::SuiteFeature(_) => 0xff283e5c,
+            _ => 0x20ffffff,
         },
     );
     c.sym(
@@ -490,11 +668,17 @@ fn result_icon(c: &Canvas, s: &State, t: Target, a: Box2) {
             Target::Web => "\u{e721}",
             Target::Window(_) => "\u{e737}",
             Target::Setting(_) => "\u{e713}",
+            Target::SuiteAnswer => "\u{e945}",
+            Target::SuiteFeature(_) => "\u{e80f}",
             _ => "\u{e8a5}",
         },
         a,
         ((a.h * 0.48) as u8).max(1),
-        WHITE,
+        if matches!(t, Target::SuiteAnswer) {
+            0xffbfe4ff
+        } else {
+            WHITE
+        },
     );
 }
 fn search(c: &Canvas, s: &State, hit: &mut Hits) {
@@ -502,7 +686,18 @@ fn search(c: &Canvas, s: &State, hit: &mut Hits) {
     for (i, &target) in s.results.iter().enumerate() {
         let y = 62. + i as f32 * 45.;
         let a = b(10., y, 427., 44.);
-        if s.selected == i {
+        if matches!(target, Target::SuiteAnswer) {
+            c.fill(
+                a,
+                11.,
+                if s.selected == i {
+                    0x347cc6ff
+                } else {
+                    0x1e7cc6ff
+                },
+            );
+            c.border(inset(a, 0.4), 10.6, 0x48a8dcff, 0.85);
+        } else if s.selected == i {
             c.fill(a, 11., 0x20ffffff);
         }
         button(c, s, hit, a, Run(target), 11.);
@@ -511,12 +706,17 @@ fn search(c: &Canvas, s: &State, hit: &mut Hits) {
         c.bold(title, b(62., y + 2., 289., 21.), 14, WHITE);
         c.text(sub, b(62., y + 22., 290., 18.), 12, DIM);
         if i == s.selected {
+            let chip_label = match target {
+                Target::SuiteAnswer => "Copy ↵",
+                Target::SuiteFeature(_) => "Run ↵",
+                _ => "Open ↵",
+            };
             c.fill(b(369., y + 10., 56., 24.), 7., TILE);
-            c.mid("Open ↵", b(369., y + 10., 56., 24.), 11, WHITE);
+            c.mid(chip_label, b(369., y + 10., 56., 24.), 11, WHITE);
         }
     }
     c.text(
-        "↑ ↓  move      Enter  open      Esc  back",
+        "↑ ↓  move      Enter  run / copy      Esc  back",
         b(24., 382., 402., 28.),
         12,
         DIM,
@@ -529,7 +729,12 @@ fn search(c: &Canvas, s: &State, hit: &mut Hits) {
         c.mid(title, b(459., 157., preview - 28., 27.), 17, WHITE);
         c.mid(sub, b(459., 182., preview - 28., 22.), 13, DIM);
         let pin_label;
-        let mut choices = vec![("\u{e8a7}", "Open", Run(target))];
+        let primary_label = match target {
+            Target::SuiteAnswer => "Copy answer",
+            Target::SuiteFeature(_) => "Run / Open feature",
+            _ => "Open",
+        };
+        let mut choices = vec![("\u{e8a7}", primary_label, Run(target))];
         if let Target::App(i) = target {
             pin_label = s.pin_label(i);
             choices.push((
@@ -548,6 +753,14 @@ fn search(c: &Canvas, s: &State, hit: &mut Hits) {
                 "\u{e713}",
                 "Manage installed apps",
                 Open("ms-settings:appsfeatures"),
+            ));
+        } else if matches!(target, Target::SuiteFeature(_)) {
+            choices.push((
+                "\u{e80f}",
+                "Open Glint 1.0 Suite",
+                Suite(crate::suite::ui_surface::SuiteUiCmd::OpenTab(
+                    crate::suite::ui_surface::SuitePanelTab::Overview,
+                )),
             ));
         }
         for (i, (g, text, act)) in choices.into_iter().enumerate() {
@@ -1018,7 +1231,35 @@ pub fn stat_cards() -> [Box2; 2] {
 }
 pub fn system(c: &Canvas, s: &State, hover: Option<(Action, f32, f32)>, hit: &mut Hits) {
     hit.clear();
-    c.bold("System activity", b(22., 12., 255., 40.), 21, WHITE);
+    c.bold("System activity", b(22., 12., 212., 40.), 21, WHITE);
+    let top_toggle = b(240., 20., 92., 26.);
+    let toggle_act = Suite(crate::suite::ui_surface::SuiteUiCmd::ActivityToggleConsumers);
+    hit.push((top_toggle, toggle_act));
+    let (_, _, thot) = pull(hover, toggle_act);
+    c.fill(
+        top_toggle,
+        13.,
+        if s.suite_ui.show_consumers {
+            0x327cc6ff
+        } else if thot {
+            HOVER
+        } else {
+            TILE
+        },
+    );
+    if s.suite_ui.show_consumers {
+        c.border(inset(top_toggle, 0.5), 12.5, 0x70a8dcff, 0.9);
+    }
+    c.mid(
+        if s.suite_ui.show_consumers {
+            "Controls ▴"
+        } else {
+            "Top apps ▾"
+        },
+        top_toggle,
+        11,
+        WHITE,
+    );
     let close = b(340., 16., 34., 34.);
     hit.push((close, Dismiss));
     let (cnx, cny, chot) = pull(hover, Dismiss);
@@ -1054,6 +1295,71 @@ pub fn system(c: &Canvas, s: &State, hover: Option<(Action, f32, f32)>, hit: &mu
             4.,
             &[(0., 0xff86ceff), (1., 0xff5ea8ff)],
         );
+    }
+    // Feature #28: Activity Monitor Pro grouped top consumers view (polled strictly while open).
+    if s.suite_ui.show_consumers {
+        let card = b(16., 256., 364., 156.);
+        tile_surface(c, card, 15.);
+        c.bold(
+            "Top Consumers (Grouped)",
+            b(28., 263., 210., 22.),
+            13,
+            WHITE,
+        );
+        let tm = b(266., 262., 102., 22.);
+        hit.push((tm, Open("taskmgr.exe")));
+        let (_, _, tmhot) = pull(hover, Open("taskmgr.exe"));
+        c.fill(tm, 8., if tmhot { HOVER } else { TILE });
+        c.mid("Task Manager", tm, 11, WHITE);
+        if s.suite_ui.top_consumers.is_empty() {
+            c.mid(
+                "Sampling live grouped consumers...",
+                b(24., 312., 348., 32.),
+                13,
+                DIM,
+            );
+        } else {
+            for (idx, row) in s.suite_ui.top_consumers.iter().take(4).enumerate() {
+                let ry = 290. + idx as f32 * 29.;
+                let rbox = b(24., ry, 348., 25.);
+                c.fill(rbox, 8., 0x10ffffff);
+                c.bold(&row.name, b(rbox.x + 8., ry + 2., 146., 21.), 12, WHITE);
+                c.right(
+                    &format!("{:.1}% · {} MiB", row.cpu_pct, row.mem_mb),
+                    b(rbox.x + 156., ry + 2., 126., 21.),
+                    11,
+                    DIM,
+                );
+                let eco_btn = b(rbox.x + 288., ry + 2., 54., 21.);
+                if row.protected {
+                    c.mid("Sys", eco_btn, 10, FAINT);
+                } else {
+                    let eact = Suite(crate::suite::ui_surface::SuiteUiCmd::ActivityEcoProcess(
+                        row.pid,
+                    ));
+                    hit.push((eco_btn, eact));
+                    let (_, _, ehot) = pull(hover, eact);
+                    c.fill(
+                        eco_btn,
+                        7.,
+                        if row.eco_mode {
+                            0x385ce6a0
+                        } else if ehot {
+                            HOVER
+                        } else {
+                            TILE
+                        },
+                    );
+                    c.mid(
+                        if row.eco_mode { "Eco ✓" } else { "Eco" },
+                        eco_btn,
+                        10,
+                        if row.eco_mode { 0xff8ef5be } else { WHITE },
+                    );
+                }
+            }
+        }
+        return;
     }
     let glint = b(16., 256., 364., 46.);
     tile_surface(c, glint, 15.);

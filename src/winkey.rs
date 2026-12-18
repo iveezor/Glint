@@ -24,6 +24,127 @@ use windows::Win32::{
 
 pub const TOGGLE: u32 = WM_APP + 5;
 pub const WORKSPACE: u32 = WM_APP + 106;
+
+/// Conflict-safe Glint 1.0 global hotkey binding registered via `RegisterHotKey(MOD_NOREPEAT)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SuiteHotkeySpec {
+    pub id: i32,
+    pub feature: crate::suite::FeatureId,
+    pub mods: HOT_KEY_MODIFIERS,
+    pub vk: u32,
+    pub label: &'static str,
+}
+
+/// All 12 conflict-safe Glint 1.0 Suite global hotkeys (IDs `101..=112`, strictly gated by
+/// Gaming Auto-Yield `#20` and `SuiteConfig::is_enabled`).
+pub const SUITE_HOTKEYS: [SuiteHotkeySpec; 12] = [
+    SuiteHotkeySpec {
+        id: 101,
+        feature: crate::suite::FeatureId::F01CommandPalette,
+        mods: HOT_KEY_MODIFIERS(MOD_NOREPEAT.0 | MOD_ALT.0),
+        vk: VK_SPACE.0 as u32,
+        label: "Alt+Space",
+    },
+    SuiteHotkeySpec {
+        id: 102,
+        feature: crate::suite::FeatureId::F02ClipboardVault,
+        mods: HOT_KEY_MODIFIERS(MOD_NOREPEAT.0 | MOD_WIN.0 | MOD_SHIFT.0),
+        vk: 0x56, // 'V'
+        label: "Win+Shift+V",
+    },
+    SuiteHotkeySpec {
+        id: 103,
+        feature: crate::suite::FeatureId::F03AudioStudio,
+        mods: HOT_KEY_MODIFIERS(MOD_NOREPEAT.0 | MOD_CONTROL.0 | MOD_SHIFT.0),
+        vk: 0x4D, // 'M'
+        label: "Ctrl+Shift+M",
+    },
+    SuiteHotkeySpec {
+        id: 104,
+        feature: crate::suite::FeatureId::F05CaptureStudio,
+        mods: HOT_KEY_MODIFIERS(MOD_NOREPEAT.0 | MOD_WIN.0 | MOD_SHIFT.0),
+        vk: 0x53, // 'S'
+        label: "Win+Shift+S",
+    },
+    SuiteHotkeySpec {
+        id: 105,
+        feature: crate::suite::FeatureId::F26ColorPickerRuler,
+        mods: HOT_KEY_MODIFIERS(MOD_NOREPEAT.0 | MOD_WIN.0 | MOD_SHIFT.0),
+        vk: 0x43, // 'C'
+        label: "Win+Shift+C",
+    },
+    SuiteHotkeySpec {
+        id: 106,
+        feature: crate::suite::FeatureId::F30WindowPinPip,
+        mods: HOT_KEY_MODIFIERS(MOD_NOREPEAT.0 | MOD_WIN.0 | MOD_CONTROL.0),
+        vk: 0x54, // 'T'
+        label: "Win+Ctrl+T",
+    },
+    SuiteHotkeySpec {
+        id: 107,
+        feature: crate::suite::FeatureId::F21PowerOverlay,
+        mods: HOT_KEY_MODIFIERS(MOD_NOREPEAT.0 | MOD_CONTROL.0 | MOD_ALT.0),
+        vk: VK_END.0 as u32,
+        label: "Ctrl+Alt+End",
+    },
+    SuiteHotkeySpec {
+        id: 108,
+        feature: crate::suite::FeatureId::F42StreamerShield,
+        mods: HOT_KEY_MODIFIERS(MOD_NOREPEAT.0 | MOD_WIN.0 | MOD_SHIFT.0),
+        vk: 0x42, // 'B'
+        label: "Win+Shift+B",
+    },
+    SuiteHotkeySpec {
+        id: 109,
+        feature: crate::suite::FeatureId::F15EmojiPicker,
+        mods: HOT_KEY_MODIFIERS(MOD_NOREPEAT.0 | MOD_WIN.0 | MOD_SHIFT.0),
+        vk: 0x45, // 'E'
+        label: "Win+Shift+E",
+    },
+    SuiteHotkeySpec {
+        id: 110,
+        feature: crate::suite::FeatureId::F08GlintPocket,
+        mods: HOT_KEY_MODIFIERS(MOD_NOREPEAT.0 | MOD_WIN.0 | MOD_SHIFT.0),
+        vk: 0x50, // 'P'
+        label: "Win+Shift+P",
+    },
+    SuiteHotkeySpec {
+        id: 111,
+        feature: crate::suite::FeatureId::F11MaterialStudio,
+        mods: HOT_KEY_MODIFIERS(MOD_NOREPEAT.0 | MOD_WIN.0 | MOD_SHIFT.0),
+        vk: 0x4D, // 'M'
+        label: "Win+Shift+M",
+    },
+    SuiteHotkeySpec {
+        id: 112,
+        feature: crate::suite::FeatureId::F20GamingAutoYield,
+        mods: HOT_KEY_MODIFIERS(MOD_NOREPEAT.0 | MOD_WIN.0 | MOD_SHIFT.0),
+        vk: 0x47, // 'G'
+        label: "Win+Shift+G",
+    },
+];
+
+pub fn suite_hotkey_by_id(id: i32) -> Option<SuiteHotkeySpec> {
+    SUITE_HOTKEYS.into_iter().find(|h| h.id == id)
+}
+
+/// Registers all conflict-safe Glint 1.0 Suite hotkeys on `hwnd`; silently skips any chord owned
+/// by Windows or another app and returns the IDs actually registered.
+pub unsafe fn register_suite_hotkeys(hwnd: HWND) -> Vec<i32> {
+    let mut active = Vec::with_capacity(SUITE_HOTKEYS.len());
+    for spec in SUITE_HOTKEYS {
+        if RegisterHotKey(Some(hwnd), spec.id, spec.mods, spec.vk).is_ok() {
+            active.push(spec.id);
+        }
+    }
+    active
+}
+
+pub unsafe fn unregister_suite_hotkeys(hwnd: HWND, ids: &[i32]) {
+    for &id in ids {
+        let _ = UnregisterHotKey(Some(hwnd), id);
+    }
+}
 const MARK: usize = 0x474C_494E_5457_494E;
 const MASK: VIRTUAL_KEY = VIRTUAL_KEY(0xE8);
 pub static ENABLED: AtomicBool = AtomicBool::new(false);
@@ -358,5 +479,30 @@ mod tests {
         let mut t = Tap::default();
         t.event(VK_RWIN.0, true, true);
         assert!(!t.event(VK_RWIN.0, false, false));
+    }
+    #[test]
+    fn suite_hotkeys_are_unique_norepeat_and_resolvable() {
+        use std::collections::HashSet;
+        assert_eq!(SUITE_HOTKEYS.len(), 12);
+        let mut ids = HashSet::new();
+        let mut chords = HashSet::new();
+        for spec in SUITE_HOTKEYS {
+            assert!((101..=112).contains(&spec.id));
+            assert!(ids.insert(spec.id), "duplicate hotkey id {}", spec.id);
+            assert!(
+                chords.insert((spec.mods.0, spec.vk)),
+                "duplicate hotkey chord for {}",
+                spec.label
+            );
+            assert_ne!(
+                spec.mods.0 & MOD_NOREPEAT.0,
+                0,
+                "hotkey {} must include MOD_NOREPEAT",
+                spec.label
+            );
+            assert_eq!(suite_hotkey_by_id(spec.id), Some(spec));
+        }
+        assert_eq!(suite_hotkey_by_id(1), None);
+        assert_eq!(suite_hotkey_by_id(999), None);
     }
 }

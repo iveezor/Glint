@@ -911,6 +911,16 @@ impl App {
 
     pub fn receive(&mut self, mut n: Notice) -> Result<()> {
         let timer = n.id.is_none();
+        if !timer && !self.s.demo && self.suite.gaming_yield.should_hold_notification() {
+            self.suite.gaming_yield.record_held_notification();
+            self.s.suite_ui.held_notifications = self.suite.gaming_yield.held_notification_count();
+            return Ok(());
+        }
+        if !timer && self.suite.overlays.privacy_shield.is_shield_active() {
+            let redacted = self.suite.redact_notification(&n.app, &n.title, &n.body);
+            n.title = redacted.title;
+            n.body = redacted.body;
+        }
         if self.hidden
             || crate::focus::active(&self.s)
             || (!timer
@@ -929,6 +939,21 @@ impl App {
                 self.clear_finished()?;
             }
             return Ok(());
+        }
+        if !timer
+            && !n.app.is_empty()
+            && self
+                .suite
+                .config
+                .is_enabled(crate::suite::FeatureId::F18DockBadges)
+        {
+            let now_ms = crate::suite::vaults::clipboard_vault::now_epoch_ms();
+            self.suite
+                .shell_dock
+                .badges
+                .badges
+                .increment_notification(&n.app, 1, now_ms);
+            self.sync_app_overlays_and_repaint()?;
         }
         resolve_logo(&self.s, &mut n);
         // The only short-lived alerts are Glint's own timer completions.

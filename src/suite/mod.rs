@@ -23,6 +23,7 @@ pub mod runtime;
 pub mod shell_dock;
 #[cfg(test)]
 mod stress_tests;
+pub mod ui_surface;
 pub mod vaults;
 pub mod widgets_v2;
 pub mod window_mgr;

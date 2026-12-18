@@ -317,6 +317,12 @@ impl SuiteRuntime {
             .register_sensitive_window(hwnd, kind);
     }
 
+    /// Broadcasts direct `theme_studio` optical/reload edits to all domains, hub, and event bus.
+    pub fn sync_after_theme_edit(&mut self) {
+        let rev = self.theme_studio.revision();
+        self.on_theme_updated(rev);
+    }
+
     /// Unified dispatch routing EVERY `SuiteAction` across all 50 features with cross-domain sync.
     pub fn dispatch(&mut self, action: &SuiteAction) -> ActionOutcome {
         let now_ms = now_epoch_ms();

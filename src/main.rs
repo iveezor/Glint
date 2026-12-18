@@ -1555,9 +1555,34 @@ struct App {
     pub(crate) expose: Option<expose::Expose>,
     pub(crate) suite: suite::runtime::SuiteRuntime,
     applied_theme_rev: u64,
+    was_gaming_yielding: bool,
     suite_hotkeys: Vec<i32>,
 }
 impl App {
+    fn close_activity_consumers(&mut self) {
+        if self.s.suite_ui.show_consumers || self.suite.widgets_v2.activity.is_panel_open() {
+            self.s.suite_ui.show_consumers = false;
+            self.suite.widgets_v2.activity.set_panel_open(false);
+        }
+    }
+
+    fn sync_gaming_yield_backdrop(&mut self) {
+        let yielding = self.suite.gaming_yield.should_yield_gpu();
+        if yielding == self.was_gaming_yielding {
+            return;
+        }
+        self.was_gaming_yielding = yielding;
+        if yielding {
+            self.v.scene.park_backdrop();
+        } else if !self.hidden
+            && !self.v.tucked
+            && self.expose.is_none()
+            && self.v.arrival.is_none()
+            && unsafe { IsWindowVisible(self.v.hwnd).as_bool() }
+        {
+            self.v.scene.backdrop(true, false);
+        }
+    }
     pub(crate) fn sync_app_overlays_and_repaint(&mut self) -> Result<()> {
         let keys: Vec<String> = self
             .s
@@ -1617,6 +1642,7 @@ impl App {
         let metrics = self.v.screen.responsive_metrics();
         self.suite.set_app_count_hint(self.s.groups.len() + 1);
         let summary = self.suite.tick_background(now_ms, metrics);
+        self.sync_gaming_yield_backdrop();
         if summary.yielded {
             self.v.scene.park_backdrop();
             self.sync_suite_ui(matches!(self.s.mode, Mode::Suite(_)))?;
@@ -1671,6 +1697,9 @@ impl App {
                 self.v
                     .scene
                     .paint(&self.v.apps, |c| ui::running(c, &self.s, layout))?;
+                for (i, icon) in self.v.icons.iter().enumerate() {
+                    self.v.scene.paint(icon, |c| ui::app_icon(c, &self.s, i))?;
+                }
             }
             if need_panel_paint && matches!(self.s.mode, Mode::Suite(_)) {
                 self.v.draw(&self.s)?;
@@ -1752,7 +1781,7 @@ impl App {
     fn handle_suite_cmd(&mut self, cmd: suite::ui_surface::SuiteUiCmd) -> Result<()> {
         use suite::{
             ui_surface::{SuitePanelTab, SuiteUiCmd, OVERVIEW_PER_PAGE, TOOLS_TOTAL_PAGES},
-            FeatureId, PowerAction, SuiteAction,
+            FeatureId, SuiteAction,
         };
         let now_ms = suite::vaults::clipboard_vault::now_epoch_ms();
         match cmd {
@@ -1815,6 +1844,7 @@ impl App {
                     .suite
                     .theme_studio
                     .update_optics(|o| o.frost_sigma += d as f32);
+                self.suite.sync_after_theme_edit();
                 self.s.suite_ui.status_banner = format!(
                     "Frost sigma: {:.0}px (rev {rev})",
                     self.suite.theme_studio.tokens().optics.frost_sigma
@@ -1825,6 +1855,7 @@ impl App {
                     .suite
                     .theme_studio
                     .update_optics(|o| o.specular_rim_opacity += d as f32 * 0.01);
+                self.suite.sync_after_theme_edit();
                 self.s.suite_ui.status_banner = format!(
                     "Specular rim: {:.0}% (rev {rev})",
                     self.suite.theme_studio.tokens().optics.specular_rim_opacity * 100.0
@@ -1835,6 +1866,7 @@ impl App {
                     .suite
                     .theme_studio
                     .update_optics(|o| o.corner_radius_scale += d as f32 * 0.01);
+                self.suite.sync_after_theme_edit();
                 self.s.suite_ui.status_banner = format!(
                     "Corner radius scale: {:.2}x (rev {rev})",
                     self.suite.theme_studio.tokens().optics.corner_radius_scale
@@ -1845,6 +1877,7 @@ impl App {
                     .suite
                     .theme_studio
                     .update_optics(|o| o.dock_scale += d as f32 * 0.01);
+                self.suite.sync_after_theme_edit();
                 self.s.suite_ui.status_banner = format!(
                     "Dock scale: {:.0}% (rev {rev})",
                     self.suite.theme_studio.tokens().optics.dock_scale * 100.0
@@ -1855,6 +1888,7 @@ impl App {
                     .suite
                     .theme_studio
                     .update_optics(|o| o.prism_velocity_stretch += d as f32 * 0.01);
+                self.suite.sync_after_theme_edit();
                 self.s.suite_ui.status_banner = format!(
                     "Prism velocity stretch: {:.2}x (rev {rev})",
                     self.suite
@@ -1887,6 +1921,7 @@ impl App {
                     let loaded = theme_studio::load_active_theme();
                     match self.suite.theme_studio.apply_theme(loaded) {
                         Ok(rev) => {
+                            self.suite.sync_after_theme_edit();
                             self.s.suite_ui.status_banner = format!(
                                 "Reloaded `{}` (rev {rev})",
                                 self.suite.theme_studio.active().name
@@ -2053,9 +2088,9 @@ impl App {
             SuiteUiCmd::ApplyWorkspace(idx) => {
                 let profile = match idx {
                     0 => "coding",
-                    1 => "gaming",
-                    2 => "streaming",
-                    _ => "focus",
+                    1 => "design",
+                    2 => "focus",
+                    _ => "gaming",
                 };
                 let out = self.suite.dispatch(&SuiteAction::ApplyWorkspaceProfile {
                     profile: profile.into(),
@@ -2066,13 +2101,7 @@ impl App {
                 let out = self.suite.dispatch(&SuiteAction::StartCapture { mode });
                 self.s.suite_ui.status_banner = Self::outcome_banner(&out);
             }
-            SuiteUiCmd::TriggerPower(idx) => {
-                let action = match idx {
-                    0 => PowerAction::Lock,
-                    1 => PowerAction::Sleep,
-                    2 => PowerAction::Hibernate,
-                    _ => PowerAction::Restart,
-                };
+            SuiteUiCmd::TriggerPower(action) => {
                 let out = self
                     .suite
                     .dispatch(&SuiteAction::TriggerPowerAction { action });
@@ -2208,6 +2237,7 @@ impl App {
             }
         }
 
+        self.sync_gaming_yield_backdrop();
         self.sync_suite_ui(matches!(self.s.mode, Mode::Suite(_)))?;
         if !self.hidden && !self.v.tucked {
             if self.v.panel.is_none() {
@@ -2456,6 +2486,7 @@ impl App {
         self.end_drag();
         self.surrogate = None;
         self.keyboard_tile = None;
+        self.close_activity_consumers();
         self.v.pop_down(false)?;
         self.sync_bt_badge()?;
         // Launcher opens from retained content. Enumerating other processes
@@ -3375,6 +3406,7 @@ impl App {
             }
             Action::Hide => {
                 self.close_expose(false);
+                self.close_activity_consumers();
                 self.s.quick.phone.stop();
                 self.s.welcome = false;
                 self.notice_peek_until = None;
@@ -3664,7 +3696,9 @@ impl App {
                         self.v.draw_entry(&self.s)
                     };
                 }
-            } else if typing::paste(self.v.hwnd, &mut self.s.query) {
+            } else if matches!(self.s.mode, Mode::Home | Mode::Search | Mode::All)
+                && typing::paste(self.v.hwnd, &mut self.s.query)
+            {
                 self.s.note.clear();
                 return self.results();
             }
@@ -4124,6 +4158,7 @@ impl App {
         self.destination = None;
         let h = self.v.hwnd;
         let tucked = self.v.tucked;
+        self.close_activity_consumers();
         self.v.pop_down(false)?;
         self.s.mode = Mode::Bar;
         self.s.hot = Action::None;
@@ -4843,6 +4878,7 @@ impl App {
                 if GetForegroundWindow() != h && !self.s.quick.phone.picking() {
                     self.end_drag();
                     self.close_expose(false);
+                    self.close_activity_consumers();
                     self.v.pop_down(true)?;
                     self.sync_bt_badge()?;
                     self.v.drop_peek();
@@ -5031,6 +5067,7 @@ unsafe fn run() -> Result<()> {
     let v = View::new(hwnd, &s, screen)?;
     v.apply_theme(&s.suite_ui.tokens)?;
     let applied_theme_rev = suite_rt.theme_studio.revision();
+    let was_gaming_yielding = suite_rt.gaming_yield.should_yield_gpu();
     let mut app = App {
         flow: icon_flow::Flow::default(),
         widgets: widget_host::Host::default(),
@@ -5069,6 +5106,7 @@ unsafe fn run() -> Result<()> {
         expose: None,
         suite: suite_rt,
         applied_theme_rev,
+        was_gaming_yielding,
         suite_hotkeys,
     };
     app.query_devices();

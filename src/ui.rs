@@ -92,8 +92,10 @@ pub fn app_icon(c: &Canvas, s: &State, i: usize) {
                 11.
             };
             let h = if is_dot { 8. } else { 11. };
-            let bx = if n > 1 { 1. } else { 27. - w };
-            let chip = b(bx, 1., w, h);
+            // Place unread badge at bottom-left when a top-right window-count chip is present so
+            // multi-digit counts (e.g. `12` + `99+`) can never collide horizontally.
+            let (bx, by) = if n > 1 { (1., 27. - h) } else { (27. - w, 1.) };
+            let chip = b(bx, by, w, h);
             c.fill(chip, h * 0.5, s.suite_ui.tokens.palette.accent_danger);
             c.border(inset(chip, 0.4), (h - 0.8) * 0.5, 0x70ff_ffff, 0.75);
             if !is_dot {

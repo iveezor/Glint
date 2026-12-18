@@ -18,7 +18,7 @@ use crate::{
         perf::PerfTier,
         runtime::SuiteRuntime,
         vaults::clipboard_vault::{ClipContentKind, ClipFilterTab},
-        CaptureKind, DomainStatus, FeatureHealth, FeatureId,
+        CaptureKind, DomainStatus, FeatureHealth, FeatureId, PowerAction,
     },
     theme_studio::{MaterialFamily, ResponsiveMetrics, ThemeTokens},
     ui::Hits,
@@ -108,7 +108,7 @@ pub enum SuiteUiCmd {
     WallpaperNextSolarPack,
     ApplyWorkspace(u8),
     StartCapture(CaptureKind),
-    TriggerPower(u8),
+    TriggerPower(PowerAction),
     ToggleKeepAwake,
     TogglePresentation,
     ToggleGamingYield,
@@ -231,6 +231,8 @@ pub struct SuiteUiSnapshot {
     pub keep_awake_active: bool,
     pub presentation_active: bool,
     pub topbar_enabled: bool,
+    pub acoustics_enabled: bool,
+    pub eyecare_enabled: bool,
     // Command Palette (#1) live answer
     pub palette_answer: Option<PaletteAnswerUi>,
     // Activity Monitor Pro (#28)
@@ -297,6 +299,8 @@ impl Default for SuiteUiSnapshot {
             keep_awake_active: false,
             presentation_active: false,
             topbar_enabled: false,
+            acoustics_enabled: false,
+            eyecare_enabled: false,
             palette_answer: None,
             show_consumers: false,
             top_consumers: Vec::new(),
@@ -367,6 +371,8 @@ impl SuiteUiSnapshot {
         self.keep_awake_active = dock_snap.keep_awake_active;
         self.presentation_active = rt.overlays.caffeine.is_presentation_mode();
         self.topbar_enabled = rt.shell_dock.topbar.config.enabled;
+        self.acoustics_enabled = rt.config.is_enabled(FeatureId::F45GlintAcoustics);
+        self.eyecare_enabled = rt.config.is_enabled(FeatureId::F49EyeCareGuard);
 
         // Top Consumers (#28) when Activity Monitor Pro panel is open
         if self.show_consumers {
@@ -592,8 +598,27 @@ pub fn draw(
     hover: Option<(Action, f32, f32)>,
     hit: &mut Hits,
 ) {
+    render_surface(Some(c), c.w, c.h, &s.suite_ui, tab, hover, hit);
+}
+
+/// Computes the exact interactive hit rects for `tab` at `(w, h)` using the identical layout pass
+/// as [`draw`], enabling deterministic zero-overlap / zero-clipping verification across all screens.
+pub fn collect_hits(w: f32, h: f32, ui: &SuiteUiSnapshot, tab: SuitePanelTab) -> Hits {
+    let mut hits = Vec::new();
+    render_surface(None, w, h, ui, tab, None, &mut hits);
+    hits
+}
+
+fn render_surface(
+    c: Option<&Canvas>,
+    w: f32,
+    h: f32,
+    ui: &SuiteUiSnapshot,
+    tab: SuitePanelTab,
+    hover: Option<(Action, f32, f32)>,
+    hit: &mut Hits,
+) {
     hit.clear();
-    let ui = &s.suite_ui;
     let pal = ui.tokens.palette;
     let ink = pal.ink_primary;
     let dim = pal.ink_secondary;
@@ -602,40 +627,19 @@ pub fn draw(
     let warm = pal.accent_warm;
     let danger = pal.accent_danger;
 
-    // Header bar
-    c.bold("Glint 1.0 Suite", b(20.0, 12.0, 185.0, 32.0), 19, ink);
-    let tier_label = format!(
-        "{} · {}",
-        match ui.perf_tier {
-            PerfTier::LowSpec => "LowSpec",
-            PerfTier::Balanced => "Balanced",
-            PerfTier::HighRefresh => "HighRefresh",
-        },
-        if ui.gaming_yielding {
-            "Gaming Yield"
-        } else {
-            "50/50 Ready"
+    // Header bar laid out strictly right-to-left so controls never overlap even at narrow widths.
+    let close = b((w - 44.0).max(0.0), 13.0, 28.0, 28.0);
+    hit.push((close, Action::Back));
+    let hot_close = hover.is_some_and(|(a, _, _)| a == Action::Back);
+    if let Some(c) = c {
+        if hot_close {
+            c.fill(close, 10.0, HOVER);
         }
-    );
-    let badge_rect = b(208.0, 16.0, 178.0, 24.0);
-    c.fill(
-        badge_rect,
-        12.0,
-        if ui.gaming_yielding {
-            (warm & 0x00ff_ffff) | 0x3300_0000
-        } else {
-            (accent & 0x00ff_ffff) | 0x2600_0000
-        },
-    );
-    c.mid(
-        &tier_label,
-        badge_rect,
-        11,
-        if ui.gaming_yielding { warm } else { accent },
-    );
+        c.sym("\u{e711}", close, 13, if hot_close { ink } else { dim });
+    }
 
-    // Quick Gaming Yield toggle pill + Close button
-    let yield_btn = b((c.w - 154.0).max(392.0), 15.0, 100.0, 26.0);
+    let yield_w = (w * 0.20).clamp(76.0, 100.0);
+    let yield_btn = b((close.x - yield_w - 6.0).max(16.0), 14.0, yield_w, 26.0);
     pill_button(
         c,
         hit,
@@ -655,54 +659,95 @@ pub fn draw(
         },
     );
 
-    let close = b(c.w - 46.0, 14.0, 30.0, 30.0);
-    hit.push((close, Action::Back));
-    let hot_close = hover.is_some_and(|(a, _, _)| a == Action::Back);
-    if hot_close {
-        c.fill(close, 10.0, HOVER);
+    let title_w = (yield_btn.x - 24.0).clamp(80.0, 172.0);
+    if let Some(c) = c {
+        c.bold("Glint 1.0 Suite", b(16.0, 12.0, title_w, 30.0), 18, ink);
+        let badge_x = 16.0 + title_w + 8.0;
+        let badge_avail = yield_btn.x - badge_x - 8.0;
+        if badge_avail >= 116.0 {
+            let tier_label = format!(
+                "{} · {}",
+                match ui.perf_tier {
+                    PerfTier::LowSpec => "LowSpec",
+                    PerfTier::Balanced => "Balanced",
+                    PerfTier::HighRefresh => "HighRefresh",
+                },
+                if ui.gaming_yielding {
+                    "Gaming Yield"
+                } else {
+                    "50/50 Ready"
+                }
+            );
+            let badge_rect = b(badge_x, 15.0, badge_avail.min(182.0), 24.0);
+            c.fill(
+                badge_rect,
+                12.0,
+                if ui.gaming_yielding {
+                    (warm & 0x00ff_ffff) | 0x3300_0000
+                } else {
+                    (accent & 0x00ff_ffff) | 0x2600_0000
+                },
+            );
+            c.mid(
+                &tier_label,
+                badge_rect,
+                11,
+                if ui.gaming_yielding { warm } else { accent },
+            );
+        }
     }
-    c.sym("\u{e711}", close, 13, if hot_close { ink } else { dim });
 
-    // Top Navigation Tabs (6 tabs)
-    let tab_y = 50.0;
+    // Top Navigation Tabs (6 tabs strictly clamped inside [16 .. w - 16])
+    let tab_y = 48.0;
     let tab_pad = 16.0;
-    let tab_gap = 6.0;
-    let tab_w = ((c.w - tab_pad * 2.0 - tab_gap * 5.0) / 6.0).max(52.0);
+    let tab_gap = 5.0;
+    let tab_w = ((w - tab_pad * 2.0 - tab_gap * 5.0) / 6.0).max(20.0);
     for (i, t) in SuitePanelTab::ALL.into_iter().enumerate() {
-        let r = b(tab_pad + i as f32 * (tab_w + tab_gap), tab_y, tab_w, 30.0);
+        let r = b(tab_pad + i as f32 * (tab_w + tab_gap), tab_y, tab_w, 28.0);
         let active = t == tab;
         let act = Action::Suite(SuiteUiCmd::OpenTab(t));
         hit.push((r, act));
-        let is_hot = hover.is_some_and(|(a, _, _)| a == act);
-        c.fill(
-            r,
-            10.0,
+        if let Some(c) = c {
+            let is_hot = hover.is_some_and(|(a, _, _)| a == act);
+            c.fill(
+                r,
+                10.0,
+                if active {
+                    (accent & 0x00ff_ffff) | 0x3600_0000
+                } else if is_hot {
+                    HOVER
+                } else {
+                    pal.tile_fill
+                },
+            );
             if active {
-                (accent & 0x00ff_ffff) | 0x3600_0000
-            } else if is_hot {
-                HOVER
-            } else {
-                pal.tile_fill
-            },
-        );
-        if active {
-            c.border(
-                inset(r, 0.5),
-                9.5,
-                (accent & 0x00ff_ffff) | 0x8800_0000,
-                1.0,
+                c.border(
+                    inset(r, 0.5),
+                    9.5,
+                    (accent & 0x00ff_ffff) | 0x8800_0000,
+                    1.0,
+                );
+            }
+            c.mid(
+                t.label(),
+                r,
+                if tab_w < 64.0 { 10 } else { 12 },
+                if active { ink } else { dim },
             );
         }
-        c.mid(t.label(), r, 12, if active { ink } else { dim });
     }
 
-    c.line(16.0, 88.0, c.w - 16.0, 88.0, 0x24ff_ffff, 0.7);
+    if let Some(c) = c {
+        c.line(16.0, 84.0, w - 16.0, 84.0, 0x24ff_ffff, 0.7);
+    }
 
+    let footer_h = 28.0;
+    let body_top = 92.0;
     let body = b(
         16.0,
-        96.0,
-        (c.w - 32.0).max(200.0),
-        (c.h - 134.0).max(160.0),
+        body_top,
+        (w - 32.0).max(160.0),
+        (h - body_top - footer_h - 4.0).max(140.0),
     );
     match tab {
         SuitePanelTab::Overview => draw_overview(c, ui, body, hover, hit, ink, dim, accent, warm),
@@ -714,18 +759,25 @@ pub fn draw(
     }
 
     // Bottom status strip
-    let footer_y = c.h - 32.0;
-    let footer_text = if !ui.status_banner.is_empty() {
-        ui.status_banner.as_str()
-    } else {
-        "Alt+Space Palette · Win+Shift+V Clipboard · Ctrl+Shift+M Mic · Win+Shift+G Suite"
-    };
-    c.text(footer_text, b(18.0, footer_y, c.w - 36.0, 24.0), 11, faint);
+    if let Some(c) = c {
+        let footer_y = h - footer_h;
+        let footer_text = if !ui.status_banner.is_empty() {
+            ui.status_banner.as_str()
+        } else {
+            "Alt+Space Palette · Win+Shift+V Clipboard · Ctrl+Shift+M Mic · Win+Shift+G Suite"
+        };
+        c.text(
+            footer_text,
+            b(18.0, footer_y, (w - 36.0).max(80.0), 22.0),
+            11,
+            faint,
+        );
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
 fn draw_overview(
-    c: &Canvas,
+    c: Option<&Canvas>,
     ui: &SuiteUiSnapshot,
     body: Box2,
     hover: Option<(Action, f32, f32)>,
@@ -741,18 +793,24 @@ fn draw_overview(
     let start = page * OVERVIEW_PER_PAGE;
     let end = (start + OVERVIEW_PER_PAGE).min(ui.health_50.len());
 
-    // Header row + pagination
-    c.bold(
-        &format!("All 50 Native Features (Page {}/{})", page + 1, pages),
-        b(body.x, body.y, body.w - 144.0, 24.0),
-        13,
-        ink,
-    );
+    // Header row + pagination strictly right-aligned inside body
+    let next_w = 58.0;
+    let prev_w = 56.0;
+    let next_r = b(body.x + body.w - next_w, body.y, next_w, 24.0);
+    let prev_r = b(next_r.x - prev_w - 6.0, body.y, prev_w, 24.0);
+    if let Some(c) = c {
+        c.bold(
+            &format!("All 50 Native Features (Page {}/{})", page + 1, pages),
+            b(body.x, body.y, (prev_r.x - body.x - 8.0).max(80.0), 24.0),
+            13,
+            ink,
+        );
+    }
     pill_button(
         c,
         hit,
         hover,
-        b(body.x + body.w - 134.0, body.y, 62.0, 24.0),
+        prev_r,
         "‹ Prev",
         Action::Suite(SuiteUiCmd::OverviewPage(-1)),
         ink,
@@ -762,61 +820,75 @@ fn draw_overview(
         c,
         hit,
         hover,
-        b(body.x + body.w - 66.0, body.y, 66.0, 24.0),
+        next_r,
         "Next ›",
         Action::Suite(SuiteUiCmd::OverviewPage(1)),
         ink,
         TILE,
     );
 
-    let list_top = body.y + 32.0;
-    let row_h = ((body.h - 36.0) / OVERVIEW_PER_PAGE as f32).clamp(36.0, 46.0);
+    let list_top = body.y + 30.0;
+    let avail_h = (body.y + body.h - list_top).max(40.0);
+    let visible_cap = ((avail_h / 32.0).floor() as usize).clamp(1, OVERVIEW_PER_PAGE);
     let slice = if start < end {
-        &ui.health_50[start..end]
+        let cap_end = (start + visible_cap).min(end);
+        &ui.health_50[start..cap_end]
     } else {
         &[]
     };
+    let row_step = (avail_h / visible_cap as f32).min(46.0);
+    let row_box_h = (row_step - 4.0).max(26.0);
+    let btn_h = (row_box_h - 6.0).clamp(18.0, 24.0);
+    let run_w = (body.w * 0.10).clamp(42.0, 58.0);
+    let on_w = (body.w * 0.09).clamp(38.0, 54.0);
 
     for (idx, item) in slice.iter().enumerate() {
-        let y = list_top + idx as f32 * row_h;
-        let row = b(body.x, y, body.w, row_h - 4.0);
-        tile_surface(c, row, 11.0);
-        let dot_col = match item.status {
-            DomainStatus::Active => 0xff5ce6a0,
-            DomainStatus::Ready => accent,
-            DomainStatus::Yielded => warm,
-            DomainStatus::Degraded => 0xffff_9f6b,
-            DomainStatus::Disabled => 0xff6e_7787,
-        };
-        c.fill(
-            b(row.x + 12.0, row.y + (row.h - 8.0) * 0.5, 8.0, 8.0),
-            4.0,
-            dot_col,
+        let y = list_top + idx as f32 * row_step;
+        let row = b(body.x, y, body.w, row_box_h);
+        let run_r = b(
+            row.x + row.w - run_w - 6.0,
+            row.y + (row.h - btn_h) * 0.5,
+            run_w,
+            btn_h,
         );
-        let meta = item.feature.meta();
-        c.bold(
-            &format!("#{:02}  {}", meta.rank, meta.title),
-            b(row.x + 28.0, row.y + 3.0, (row.w - 178.0).max(80.0), 18.0),
-            12,
-            ink,
-        );
-        c.text(
-            &format!("Tier {} · {}", meta.tier.code(), item.summary),
-            b(row.x + 28.0, row.y + 19.0, (row.w - 178.0).max(80.0), 16.0),
-            11,
-            dim,
-        );
+        let on_r = b(run_r.x - on_w - 6.0, run_r.y, on_w, btn_h);
+        if let Some(c) = c {
+            tile_surface(c, row, 11.0);
+            let dot_col = match item.status {
+                DomainStatus::Active => 0xff5ce6a0,
+                DomainStatus::Ready => accent,
+                DomainStatus::Yielded => warm,
+                DomainStatus::Degraded => 0xffff_9f6b,
+                DomainStatus::Disabled => 0xff6e_7787,
+            };
+            c.fill(
+                b(row.x + 10.0, row.y + (row.h - 8.0) * 0.5, 8.0, 8.0),
+                4.0,
+                dot_col,
+            );
+            let meta = item.feature.meta();
+            let txt_w = (on_r.x - row.x - 32.0).max(60.0);
+            c.bold(
+                &format!("#{:02}  {}", meta.rank, meta.title),
+                b(row.x + 24.0, row.y + 2.0, txt_w, 17.0),
+                12,
+                ink,
+            );
+            if row.h >= 34.0 {
+                c.text(
+                    &format!("Tier {} · {}", meta.tier.code(), item.summary),
+                    b(row.x + 24.0, row.y + 18.0, txt_w, 15.0),
+                    11,
+                    dim,
+                );
+            }
+        }
         let is_on = item.status != DomainStatus::Disabled;
         pill_button(
             c,
             hit,
             hover,
-            b(
-                row.x + row.w - 134.0,
-                row.y + (row.h - 24.0) * 0.5,
-                58.0,
-                24.0,
-            ),
+            on_r,
             if is_on { "On" } else { "Off" },
             Action::Suite(SuiteUiCmd::ToggleFeature(item.feature)),
             if is_on { ink } else { dim },
@@ -830,12 +902,7 @@ fn draw_overview(
             c,
             hit,
             hover,
-            b(
-                row.x + row.w - 70.0,
-                row.y + (row.h - 24.0) * 0.5,
-                62.0,
-                24.0,
-            ),
+            run_r,
             "Run",
             Action::Suite(SuiteUiCmd::TriggerFeature(item.feature)),
             ink,
@@ -846,7 +913,7 @@ fn draw_overview(
 
 #[allow(clippy::too_many_arguments)]
 fn draw_material(
-    c: &Canvas,
+    c: Option<&Canvas>,
     ui: &SuiteUiSnapshot,
     body: Box2,
     hover: Option<(Action, f32, f32)>,
@@ -855,70 +922,113 @@ fn draw_material(
     dim: u32,
     accent: u32,
 ) {
-    c.bold(
-        "6 Curated Material Families (#11)",
-        b(body.x, body.y, body.w, 22.0),
-        13,
-        ink,
-    );
+    // Anchor bottom export/reload bar first so sliders & family cards adapt strictly above it.
+    let act_h = 26.0;
+    let act_y = body.y + body.h - act_h;
+    let act_gap = 8.0;
+    let act_w = ((body.w - act_gap) * 0.5).min(176.0);
+    let export_r = b(body.x, act_y, act_w, act_h);
+    let reload_r = b(body.x + act_w + act_gap, act_y, act_w, act_h);
+
+    let above_h = (act_y - 6.0 - body.y).max(120.0);
+    let grid_top = body.y + 20.0;
+    let card_gap_y = 6.0;
+    let card_h = ((above_h * 0.36 - card_gap_y) * 0.5).clamp(28.0, 62.0);
     let cols = 3;
-    let gap = 10.0;
-    let card_w = (body.w - gap * (cols as f32 - 1.0)) / cols as f32;
-    let card_h = 66.0;
+    let gap_x = 8.0;
+    let card_w = (body.w - gap_x * (cols as f32 - 1.0)) / cols as f32;
+
+    if let Some(c) = c {
+        c.bold(
+            "6 Curated Material Families (#11)",
+            b(body.x, body.y, body.w, 18.0),
+            13,
+            ink,
+        );
+    }
     for (i, fam) in MaterialFamily::ALL.into_iter().enumerate() {
         let col = i % cols;
         let row = i / cols;
         let r = b(
-            body.x + col as f32 * (card_w + gap),
-            body.y + 28.0 + row as f32 * (card_h + 8.0),
+            body.x + col as f32 * (card_w + gap_x),
+            grid_top + row as f32 * (card_h + card_gap_y),
             card_w,
             card_h,
         );
-        let t = fam.default_tokens();
         let selected = fam == ui.family;
         let act = Action::Suite(SuiteUiCmd::SelectMaterial(fam));
         hit.push((r, act));
-        c.gradient(r, 14.0, &t.surface_stops());
-        c.border(
-            inset(r, 0.7),
-            13.3,
-            if selected { accent } else { t.rim_stops()[0].1 },
-            if selected { 1.8 } else { 0.9 },
-        );
-        // Specular accent swatch dot
-        c.fill(
-            b(r.x + 12.0, r.y + 12.0, 14.0, 14.0),
-            7.0,
-            t.palette.accent_primary,
-        );
+        if let Some(c) = c {
+            let t = fam.default_tokens();
+            c.gradient(r, 12.0, &t.surface_stops());
+            c.border(
+                inset(r, 0.7),
+                11.3,
+                if selected { accent } else { t.rim_stops()[0].1 },
+                if selected { 1.8 } else { 0.9 },
+            );
+            let dot_y = r.y
+                + if card_h >= 44.0 {
+                    10.0
+                } else {
+                    (card_h - 10.0) * 0.5
+                };
+            c.fill(
+                b(r.x + 10.0, dot_y, 10.0, 10.0),
+                5.0,
+                t.palette.accent_primary,
+            );
+            c.bold(
+                fam.display_name(),
+                b(
+                    r.x + 26.0,
+                    r.y + if card_h >= 44.0 { 6.0 } else { 4.0 },
+                    (r.w - 32.0).max(30.0),
+                    18.0,
+                ),
+                if card_w < 140.0 { 11 } else { 12 },
+                t.palette.ink_primary,
+            );
+            if card_h >= 44.0 {
+                c.text(
+                    if selected {
+                        "Active Material"
+                    } else if fam.is_pro() {
+                        "Glint Pro Preset"
+                    } else {
+                        "Core Preset"
+                    },
+                    b(
+                        r.x + 10.0,
+                        r.y + card_h - 20.0,
+                        (r.w - 20.0).max(30.0),
+                        16.0,
+                    ),
+                    10,
+                    t.palette.ink_secondary,
+                );
+            }
+        }
+    }
+
+    // Live Optical Sliders strictly bounded between grid bottom and act_y
+    let grid_bottom = grid_top + 2.0 * card_h + card_gap_y;
+    let sliders_hdr_y = grid_bottom + 6.0;
+    let sliders_top = sliders_hdr_y + 20.0;
+    let sliders_avail = (act_y - 6.0 - sliders_top).max(75.0);
+    let slider_step = (sliders_avail / 5.0).min(34.0);
+    let btn_h = (slider_step - 3.0).clamp(14.0, 24.0);
+    let btn_w = 28.0;
+
+    if let Some(c) = c {
         c.bold(
-            fam.display_name(),
-            b(r.x + 32.0, r.y + 8.0, r.w - 42.0, 22.0),
-            13,
-            t.palette.ink_primary,
-        );
-        c.text(
-            if selected {
-                "Active Material"
-            } else if fam.is_pro() {
-                "Glint Pro Preset"
-            } else {
-                "Core Preset"
-            },
-            b(r.x + 12.0, r.y + 36.0, r.w - 24.0, 20.0),
-            11,
-            t.palette.ink_secondary,
+            "Live Optical Tokens (Real-Time Compositor)",
+            b(body.x, sliders_hdr_y, body.w, 18.0),
+            12,
+            ink,
         );
     }
 
-    // Live Optical Sliders
-    let sliders_y = body.y + 184.0;
-    c.bold(
-        "Live Optical Tokens (Real-Time Compositor)",
-        b(body.x, sliders_y, body.w, 22.0),
-        13,
-        ink,
-    );
     let optics = ui.tokens.optics;
     let rows = [
         (
@@ -959,42 +1069,36 @@ fn draw_material(
     ];
 
     for (i, (label, val_txt, frac, dec, inc)) in rows.into_iter().enumerate() {
-        let y = sliders_y + 26.0 + i as f32 * 34.0;
-        c.text(label, b(body.x, y, 162.0, 26.0), 12, dim);
-        let bar = b(body.x + 168.0, y + 9.0, (body.w - 328.0).max(90.0), 8.0);
-        c.fill(bar, 4.0, 0x22ff_ffff);
-        let fill_w = (bar.w * frac.clamp(0.0, 1.0)).max(6.0);
-        c.fill(b(bar.x, bar.y, fill_w, bar.h), 4.0, accent);
-        c.right(&val_txt, b(bar.x + bar.w + 8.0, y, 64.0, 26.0), 12, ink);
-        pill_button(
-            c,
-            hit,
-            hover,
-            b(body.x + body.w - 74.0, y + 1.0, 32.0, 24.0),
-            "−",
-            Action::Suite(dec),
-            ink,
-            TILE,
-        );
-        pill_button(
-            c,
-            hit,
-            hover,
-            b(body.x + body.w - 36.0, y + 1.0, 32.0, 24.0),
-            "+",
-            Action::Suite(inc),
-            ink,
-            TILE,
-        );
+        let y = sliders_top + i as f32 * slider_step;
+        let by = y + (slider_step - btn_h) * 0.5;
+        let inc_r = b(body.x + body.w - btn_w, by, btn_w, btn_h);
+        let dec_r = b(inc_r.x - btn_w - 6.0, by, btn_w, btn_h);
+        if let Some(c) = c {
+            let lbl_w = (body.w * 0.28).clamp(96.0, 158.0);
+            let val_w = 50.0;
+            let bar_x = body.x + lbl_w + 6.0;
+            let bar_w = (dec_r.x - val_w - 10.0 - bar_x).max(24.0);
+            c.text(label, b(body.x, y, lbl_w, slider_step), 11, dim);
+            let bar = b(bar_x, y + (slider_step - 7.0) * 0.5, bar_w, 7.0);
+            c.fill(bar, 3.5, 0x22ff_ffff);
+            let fill_w = (bar.w * frac.clamp(0.0, 1.0)).max(5.0);
+            c.fill(b(bar.x, bar.y, fill_w, bar.h), 3.5, accent);
+            c.right(
+                &val_txt,
+                b(bar.x + bar.w + 4.0, y, val_w, slider_step),
+                11,
+                ink,
+            );
+        }
+        pill_button(c, hit, hover, dec_r, "−", Action::Suite(dec), ink, TILE);
+        pill_button(c, hit, hover, inc_r, "+", Action::Suite(inc), ink, TILE);
     }
 
-    // Export / Reload `.glinttheme` bar
-    let act_y = body.y + body.h - 32.0;
     pill_button(
         c,
         hit,
         hover,
-        b(body.x, act_y, 178.0, 28.0),
+        export_r,
         "Export .glinttheme",
         Action::Suite(SuiteUiCmd::ExportTheme),
         ink,
@@ -1004,7 +1108,7 @@ fn draw_material(
         c,
         hit,
         hover,
-        b(body.x + 188.0, act_y, 168.0, 28.0),
+        reload_r,
         "Reload Saved Theme",
         Action::Suite(SuiteUiCmd::ReloadSavedTheme),
         ink,
@@ -1014,7 +1118,7 @@ fn draw_material(
 
 #[allow(clippy::too_many_arguments)]
 fn draw_clipboard(
-    c: &Canvas,
+    c: Option<&Canvas>,
     ui: &SuiteUiSnapshot,
     body: Box2,
     hover: Option<(Action, f32, f32)>,
@@ -1025,13 +1129,17 @@ fn draw_clipboard(
     warm: u32,
 ) {
     let filters = ["All", "Pinned", "Images", "Code", "Colors", "Links"];
+    let clear_w = (body.w * 0.16).clamp(52.0, 86.0);
+    let fgap = 4.0;
+    let filters_w = (body.w - clear_w - 8.0).max(120.0);
+    let fw = (filters_w - fgap * (filters.len() as f32 - 1.0)) / filters.len() as f32;
     for (i, label) in filters.into_iter().enumerate() {
         let active = ui.clipboard_filter as usize == i;
         pill_button(
             c,
             hit,
             hover,
-            b(body.x + i as f32 * 74.0, body.y, 68.0, 26.0),
+            b(body.x + i as f32 * (fw + fgap), body.y, fw, 24.0),
             label,
             Action::Suite(SuiteUiCmd::ClipboardFilter(i as u8)),
             if active { ink } else { dim },
@@ -1046,63 +1154,87 @@ fn draw_clipboard(
         c,
         hit,
         hover,
-        b(body.x + body.w - 86.0, body.y, 86.0, 26.0),
-        "Clear Unpin",
+        b(body.x + body.w - clear_w, body.y, clear_w, 24.0),
+        if clear_w >= 76.0 {
+            "Clear Unpin"
+        } else {
+            "Clear"
+        },
         Action::Suite(SuiteUiCmd::ClipboardClear),
         warm,
         TILE,
     );
 
+    let grid_y = body.y + 32.0;
+    let avail_h = (body.y + body.h - grid_y).max(60.0);
     if ui.clipboard_cards.is_empty() {
-        let empty = b(body.x, body.y + 40.0, body.w, 120.0);
-        tile_surface(c, empty, 14.0);
-        c.mid(
-            "Clipboard Vault (#2) is ready · Copy text, hex colors, code, links, or screenshots",
-            empty,
-            13,
-            dim,
-        );
+        if let Some(c) = c {
+            let empty = b(body.x, grid_y, body.w, avail_h.min(120.0));
+            tile_surface(c, empty, 14.0);
+            c.mid(
+                "Clipboard Vault (#2) is ready · Copy text, hex colors, code, links, or screenshots",
+                empty,
+                12,
+                dim,
+            );
+        }
         return;
     }
 
     let cols = 2;
-    let gap = 10.0;
-    let cw = (body.w - gap) / cols as f32;
-    let ch = 106.0;
-    for (idx, card) in ui.clipboard_cards.iter().take(6).enumerate() {
+    let gap = 8.0;
+    let cw = (body.w - gap) * 0.5;
+    let max_rows = if avail_h >= 240.0 {
+        3
+    } else if avail_h >= 148.0 {
+        2
+    } else {
+        1
+    };
+    let ch = ((avail_h - gap * (max_rows as f32 - 1.0)) / max_rows as f32).min(108.0);
+    let btn_h = (ch * 0.28).clamp(16.0, 22.0);
+    let btn_w = ((cw - 26.0) * 0.5).min(72.0);
+
+    for (idx, card) in ui.clipboard_cards.iter().take(max_rows * cols).enumerate() {
         let r = b(
             body.x + (idx % cols) as f32 * (cw + gap),
-            body.y + 36.0 + (idx / cols) as f32 * (ch + 10.0),
+            grid_y + (idx / cols) as f32 * (ch + gap),
             cw,
             ch,
         );
-        tile_surface(c, r, 14.0);
-        if let Some(argb) = card.swatch_argb {
-            c.fill(b(r.x + 10.0, r.y + 10.0, 32.0, 32.0), 8.0, argb);
-            c.border(b(r.x + 10.5, r.y + 10.5, 31.0, 31.0), 7.5, 0x55ff_ffff, 1.0);
+        if let Some(c) = c {
+            tile_surface(c, r, 12.0);
+            if let Some(argb) = card.swatch_argb {
+                let sw = (ch * 0.32).clamp(18.0, 30.0);
+                c.fill(b(r.x + 8.0, r.y + 8.0, sw, sw), 6.0, argb);
+                c.border(
+                    b(r.x + 8.5, r.y + 8.5, sw - 1.0, sw - 1.0),
+                    5.5,
+                    0x55ff_ffff,
+                    1.0,
+                );
+            }
+            let tx = if card.swatch_argb.is_some() {
+                r.x + (ch * 0.32).clamp(18.0, 30.0) + 14.0
+            } else {
+                r.x + 10.0
+            };
+            let badge_txt = if card.has_ocr {
+                format!("{} · OCR", card.kind_badge)
+            } else {
+                card.kind_badge.clone()
+            };
+            let tw = (r.x + r.w - tx - 8.0).max(40.0);
+            c.bold(&badge_txt, b(tx, r.y + 6.0, tw, 16.0), 11, accent);
+            let preview_h = (r.h - btn_h - 32.0).max(14.0);
+            c.text(&card.preview, b(tx, r.y + 23.0, tw, preview_h), 11, ink);
         }
-        let tx = if card.swatch_argb.is_some() {
-            r.x + 50.0
-        } else {
-            r.x + 12.0
-        };
-        let badge_txt = if card.has_ocr {
-            format!("{} · OCR", card.kind_badge)
-        } else {
-            card.kind_badge.clone()
-        };
-        c.bold(&badge_txt, b(tx, r.y + 8.0, r.w - 130.0, 18.0), 11, accent);
-        c.text(
-            &card.preview,
-            b(tx, r.y + 28.0, r.w - (tx - r.x) - 12.0, 42.0),
-            12,
-            ink,
-        );
+        let by = r.y + r.h - btn_h - 6.0;
         pill_button(
             c,
             hit,
             hover,
-            b(r.x + 10.0, r.y + r.h - 30.0, 74.0, 22.0),
+            b(r.x + 8.0, by, btn_w, btn_h),
             "Copy",
             Action::Suite(SuiteUiCmd::ClipboardPaste(idx)),
             ink,
@@ -1112,7 +1244,7 @@ fn draw_clipboard(
             c,
             hit,
             hover,
-            b(r.x + 90.0, r.y + r.h - 30.0, 68.0, 22.0),
+            b(r.x + 14.0 + btn_w, by, btn_w, btn_h),
             if card.pinned { "Pinned" } else { "Pin" },
             Action::Suite(SuiteUiCmd::ClipboardPin(idx)),
             if card.pinned { warm } else { dim },
@@ -1123,7 +1255,7 @@ fn draw_clipboard(
 
 #[allow(clippy::too_many_arguments)]
 fn draw_audio(
-    c: &Canvas,
+    c: Option<&Canvas>,
     ui: &SuiteUiSnapshot,
     body: Box2,
     hover: Option<(Action, f32, f32)>,
@@ -1134,186 +1266,248 @@ fn draw_audio(
     danger: u32,
 ) {
     // Master Output + Live Stereo VU Meters
-    let master = b(body.x, body.y, body.w, 114.0);
-    tile_surface(c, master, 14.0);
-    c.bold(
-        "Audio Studio (#3) · Master Output & Stereo VU",
-        b(master.x + 14.0, master.y + 8.0, master.w - 28.0, 22.0),
-        13,
-        ink,
-    );
-
-    // Output device chips
-    for (i, dev) in ui.audio_devices.iter().take(3).enumerate() {
-        let chip_w = ((master.w - 40.0) / 3.0).max(90.0);
-        let r = b(
-            master.x + 14.0 + i as f32 * (chip_w + 6.0),
-            master.y + 34.0,
-            chip_w,
-            26.0,
-        );
-        let short: String = dev.name.chars().take(20).collect();
-        pill_button(
-            c,
-            hit,
-            hover,
-            r,
-            &short,
-            Action::Suite(SuiteUiCmd::AudioSelectDevice(i)),
-            if dev.is_default { ink } else { dim },
-            if dev.is_default {
-                (accent & 0x00ff_ffff) | 0x3600_0000
-            } else {
-                TILE
-            },
+    let master_h = if body.h >= 340.0 { 108.0 } else { 88.0 };
+    let master = b(body.x, body.y, body.w, master_h);
+    if let Some(c) = c {
+        tile_surface(c, master, 14.0);
+        c.bold(
+            "Audio Studio (#3) · Master Output & Stereo VU",
+            b(master.x + 12.0, master.y + 6.0, master.w - 24.0, 20.0),
+            12,
+            ink,
         );
     }
 
-    // Dual-channel L/R stereo VU bars
-    for (ch, (lbl, level)) in [("L", ui.master_vu_l), ("R", ui.master_vu_r)]
-        .into_iter()
-        .enumerate()
-    {
-        let y = master.y + 68.0 + ch as f32 * 18.0;
-        c.text(lbl, b(master.x + 14.0, y - 2.0, 18.0, 14.0), 11, dim);
-        let track = b(master.x + 34.0, y + 1.0, master.w - 50.0, 9.0);
-        c.fill(track, 4.5, 0x20ff_ffff);
-        if level > 0.01 {
-            let w = (track.w * level.clamp(0.0, 1.0)).max(6.0);
-            c.gradient(
-                b(track.x, track.y, w, track.h),
-                4.5,
-                &[(0.0, 0xff4c_e89b), (1.0, accent)],
+    // Output device chips scaled strictly inside master.w
+    let dev_count = ui.audio_devices.len().min(3);
+    if dev_count > 0 {
+        let gap = 6.0;
+        let chip_w =
+            ((master.w - 24.0 - gap * (dev_count as f32 - 1.0)) / dev_count as f32).max(40.0);
+        for (i, dev) in ui.audio_devices.iter().take(dev_count).enumerate() {
+            let r = b(
+                master.x + 12.0 + i as f32 * (chip_w + gap),
+                master.y + 28.0,
+                chip_w,
+                24.0,
+            );
+            let short: String = dev.name.chars().take(18).collect();
+            pill_button(
+                c,
+                hit,
+                hover,
+                r,
+                &short,
+                Action::Suite(SuiteUiCmd::AudioSelectDevice(i)),
+                if dev.is_default { ink } else { dim },
+                if dev.is_default {
+                    (accent & 0x00ff_ffff) | 0x3600_0000
+                } else {
+                    TILE
+                },
             );
         }
     }
 
-    // Active Per-App Sessions
-    let apps_y = body.y + 124.0;
-    c.bold(
-        "Per-App Mixer & Routing",
-        b(body.x, apps_y, body.w, 22.0),
-        13,
-        ink,
-    );
-    if ui.audio_sessions.is_empty() {
-        let card = b(body.x, apps_y + 26.0, body.w, 130.0);
-        tile_surface(c, card, 14.0);
-        c.mid("No active playback sessions right now", card, 13, dim);
-    } else {
-        for (i, sess) in ui.audio_sessions.iter().take(4).enumerate() {
-            let y = apps_y + 26.0 + i as f32 * 40.0;
-            let row = b(body.x, y, body.w, 34.0);
-            tile_surface(c, row, 10.0);
-            c.bold(
-                &sess.app_name,
-                b(row.x + 12.0, row.y + 2.0, 150.0, 18.0),
-                12,
-                ink,
-            );
-            // Mini app VU meter
-            let vu = b(row.x + 12.0, row.y + 22.0, 138.0, 5.0);
-            c.fill(vu, 2.5, 0x1eff_ffff);
-            if sess.peak > 0.01 {
-                c.fill(
-                    b(vu.x, vu.y, (vu.w * sess.peak).max(4.0), 5.0),
-                    2.5,
-                    0xff5ce6a0,
+    // Dual-channel L/R stereo VU bars
+    if let Some(c) = c {
+        let vu_base = master.y + if master_h >= 100.0 { 62.0 } else { 56.0 };
+        let vu_step = if master_h >= 100.0 { 17.0 } else { 14.0 };
+        for (ch, (lbl, level)) in [("L", ui.master_vu_l), ("R", ui.master_vu_r)]
+            .into_iter()
+            .enumerate()
+        {
+            let y = vu_base + ch as f32 * vu_step;
+            c.text(lbl, b(master.x + 12.0, y - 2.0, 16.0, 14.0), 11, dim);
+            let track = b(master.x + 30.0, y + 1.0, (master.w - 42.0).max(40.0), 8.0);
+            c.fill(track, 4.0, 0x20ff_ffff);
+            if level > 0.01 {
+                let w = (track.w * level.clamp(0.0, 1.0)).max(6.0);
+                c.gradient(
+                    b(track.x, track.y, w, track.h),
+                    4.0,
+                    &[(0.0, 0xff4c_e89b), (1.0, accent)],
                 );
             }
-            let vol_bar = b(row.x + 170.0, row.y + 13.0, (row.w - 360.0).max(80.0), 8.0);
-            c.fill(vol_bar, 4.0, 0x20ff_ffff);
-            c.fill(
-                b(
-                    vol_bar.x,
-                    vol_bar.y,
-                    vol_bar.w * (sess.volume_pct as f32 / 100.0),
-                    8.0,
-                ),
-                4.0,
-                if sess.muted { danger } else { accent },
-            );
-            c.right(
-                &format!("{}%", sess.volume_pct),
-                b(vol_bar.x + vol_bar.w + 6.0, row.y + 5.0, 42.0, 24.0),
-                12,
-                ink,
-            );
-            pill_button(
-                c,
-                hit,
-                hover,
-                b(row.x + row.w - 134.0, row.y + 5.0, 28.0, 24.0),
-                "−",
-                Action::Suite(SuiteUiCmd::AudioAppVolume(i, -5)),
-                ink,
-                TILE,
-            );
-            pill_button(
-                c,
-                hit,
-                hover,
-                b(row.x + row.w - 102.0, row.y + 5.0, 28.0, 24.0),
-                "+",
-                Action::Suite(SuiteUiCmd::AudioAppVolume(i, 5)),
-                ink,
-                TILE,
-            );
-            pill_button(
-                c,
-                hit,
-                hover,
-                b(row.x + row.w - 68.0, row.y + 5.0, 60.0, 24.0),
-                if sess.muted { "Muted" } else { "Mute" },
-                Action::Suite(SuiteUiCmd::AudioToggleAppMute(i)),
-                if sess.muted { danger } else { ink },
-                TILE,
-            );
         }
     }
 
     // Bottom Hardware Mic Guard + Bluetooth Hi-Fi A2DP Codec Lock (#39)
-    let foot = b(body.x, body.y + body.h - 54.0, body.w, 50.0);
-    tile_surface(c, foot, 14.0);
-    c.bold(
-        "Mic Guard",
-        b(foot.x + 12.0, foot.y + 6.0, 82.0, 18.0),
-        12,
-        ink,
-    );
-    let mtrack = b(foot.x + 12.0, foot.y + 28.0, 130.0, 8.0);
-    c.fill(mtrack, 4.0, 0x20ff_ffff);
-    if ui.mic_vu > 0.01 && !ui.pill_mic_muted {
-        c.fill(
-            b(mtrack.x, mtrack.y, (mtrack.w * ui.mic_vu).max(5.0), 8.0),
-            4.0,
-            GOLD,
+    let foot_h = 46.0;
+    let foot = b(body.x, body.y + body.h - foot_h, body.w, foot_h);
+    let vu_w = (foot.w * 0.20).clamp(58.0, 122.0);
+    let btn_zone_x = foot.x + 10.0 + vu_w + 10.0;
+    let btn_zone_w = (foot.x + foot.w - 10.0 - btn_zone_x).max(120.0);
+    let fgap = 8.0;
+    let fbw = (btn_zone_w - fgap) * 0.5;
+    let mic_r = b(btn_zone_x, foot.y + 9.0, fbw, 28.0);
+    let a2dp_r = b(btn_zone_x + fbw + fgap, foot.y + 9.0, fbw, 28.0);
+
+    // Active Per-App Sessions bounded strictly between master bottom and foot top
+    let apps_y = master.y + master.h + 8.0;
+    let list_y = apps_y + 20.0;
+    let avail_h = (foot.y - 6.0 - list_y).max(0.0);
+    if let Some(c) = c {
+        c.bold(
+            "Per-App Mixer & Routing",
+            b(body.x, apps_y, body.w, 18.0),
+            12,
+            ink,
         );
     }
+    if ui.audio_sessions.is_empty() {
+        if let Some(c) = c {
+            if avail_h >= 24.0 {
+                let card = b(body.x, list_y, body.w, avail_h.min(120.0));
+                tile_surface(c, card, 12.0);
+                c.mid("No active playback sessions right now", card, 12, dim);
+            }
+        }
+    } else {
+        let max_rows = ((avail_h / 32.0).floor() as usize).min(4);
+        if max_rows > 0 {
+            let step = (avail_h / max_rows as f32).min(40.0);
+            let row_h = (step - 4.0).max(26.0);
+            let bh = (row_h - 6.0).clamp(18.0, 24.0);
+            let mute_w = (body.w * 0.11).clamp(44.0, 58.0);
+            let pm_w = 24.0;
+            for (i, sess) in ui.audio_sessions.iter().take(max_rows).enumerate() {
+                let y = list_y + i as f32 * step;
+                let row = b(body.x, y, body.w, row_h);
+                let by = row.y + (row.h - bh) * 0.5;
+                let mute_r = b(row.x + row.w - mute_w - 6.0, by, mute_w, bh);
+                let plus_r = b(mute_r.x - pm_w - 4.0, by, pm_w, bh);
+                let minus_r = b(plus_r.x - pm_w - 4.0, by, pm_w, bh);
+                if let Some(c) = c {
+                    tile_surface(c, row, 10.0);
+                    let name_w = (row.w * 0.26).clamp(76.0, 146.0);
+                    c.bold(
+                        &sess.app_name,
+                        b(row.x + 10.0, row.y + 2.0, name_w, 17.0),
+                        12,
+                        ink,
+                    );
+                    let vu = b(row.x + 10.0, row.y + row.h - 7.0, name_w - 8.0, 4.0);
+                    c.fill(vu, 2.0, 0x1eff_ffff);
+                    if sess.peak > 0.01 {
+                        c.fill(
+                            b(vu.x, vu.y, (vu.w * sess.peak).max(4.0), 4.0),
+                            2.0,
+                            0xff5ce6a0,
+                        );
+                    }
+                    let pct_w = 36.0;
+                    let bar_x = row.x + name_w + 14.0;
+                    let bar_w = (minus_r.x - pct_w - 8.0 - bar_x).max(20.0);
+                    let vol_bar = b(bar_x, row.y + (row.h - 7.0) * 0.5, bar_w, 7.0);
+                    c.fill(vol_bar, 3.5, 0x20ff_ffff);
+                    c.fill(
+                        b(
+                            vol_bar.x,
+                            vol_bar.y,
+                            vol_bar.w * (sess.volume_pct as f32 / 100.0),
+                            7.0,
+                        ),
+                        3.5,
+                        if sess.muted { danger } else { accent },
+                    );
+                    c.right(
+                        &format!("{}%", sess.volume_pct),
+                        b(vol_bar.x + vol_bar.w + 3.0, row.y, pct_w, row.h),
+                        11,
+                        ink,
+                    );
+                }
+                pill_button(
+                    c,
+                    hit,
+                    hover,
+                    minus_r,
+                    "−",
+                    Action::Suite(SuiteUiCmd::AudioAppVolume(i, -5)),
+                    ink,
+                    TILE,
+                );
+                pill_button(
+                    c,
+                    hit,
+                    hover,
+                    plus_r,
+                    "+",
+                    Action::Suite(SuiteUiCmd::AudioAppVolume(i, 5)),
+                    ink,
+                    TILE,
+                );
+                pill_button(
+                    c,
+                    hit,
+                    hover,
+                    mute_r,
+                    if sess.muted { "Muted" } else { "Mute" },
+                    Action::Suite(SuiteUiCmd::AudioToggleAppMute(i)),
+                    if sess.muted { danger } else { ink },
+                    TILE,
+                );
+            }
+        }
+    }
+
+    if let Some(c) = c {
+        tile_surface(c, foot, 12.0);
+        c.bold(
+            "Mic Guard",
+            b(foot.x + 10.0, foot.y + 5.0, vu_w, 16.0),
+            11,
+            ink,
+        );
+        let mtrack = b(foot.x + 10.0, foot.y + 26.0, vu_w, 7.0);
+        c.fill(mtrack, 3.5, 0x20ff_ffff);
+        if ui.mic_vu > 0.01 && !ui.pill_mic_muted {
+            c.fill(
+                b(mtrack.x, mtrack.y, (mtrack.w * ui.mic_vu).max(5.0), 7.0),
+                3.5,
+                GOLD,
+            );
+        }
+    }
+    let mic_lbl = if ui.pill_mic_muted {
+        if fbw >= 175.0 {
+            "Mic Muted (Unmute)"
+        } else {
+            "Mic Muted"
+        }
+    } else if fbw >= 185.0 {
+        "Mute Mic (Ctrl+Shift+M)"
+    } else {
+        "Mute Mic"
+    };
     pill_button(
         c,
         hit,
         hover,
-        b(foot.x + 156.0, foot.y + 11.0, 128.0, 28.0),
-        if ui.pill_mic_muted {
-            "Mic Muted (Unmute)"
-        } else {
-            "Mute Mic (Ctrl+Shift+M)"
-        },
+        mic_r,
+        mic_lbl,
         Action::Suite(SuiteUiCmd::AudioToggleMic),
         if ui.pill_mic_muted { danger } else { ink },
         if ui.pill_mic_muted { 0x30ff_6b7a } else { TILE },
     );
+    let a2dp_lbl = if ui.a2dp_lock {
+        if fbw >= 175.0 {
+            "BT Stereo A2DP: ON"
+        } else {
+            "A2DP Lock: ON"
+        }
+    } else if fbw >= 185.0 {
+        "Lock BT Stereo Hi-Fi (#39)"
+    } else {
+        "BT A2DP (#39)"
+    };
     pill_button(
         c,
         hit,
         hover,
-        b(foot.x + foot.w - 210.0, foot.y + 11.0, 198.0, 28.0),
-        if ui.a2dp_lock {
-            "BT Stereo A2DP Lock: ON"
-        } else {
-            "Lock BT Stereo Hi-Fi (#39)"
-        },
+        a2dp_r,
+        a2dp_lbl,
         Action::Suite(SuiteUiCmd::AudioToggleA2dpLock),
         if ui.a2dp_lock { 0xff5ce6a0 } else { ink },
         if ui.a2dp_lock { 0x2a5c_e6a0 } else { TILE },
@@ -1322,7 +1516,7 @@ fn draw_audio(
 
 #[allow(clippy::too_many_arguments)]
 fn draw_displays(
-    c: &Canvas,
+    c: Option<&Canvas>,
     ui: &SuiteUiSnapshot,
     body: Box2,
     hover: Option<(Action, f32, f32)>,
@@ -1332,17 +1526,21 @@ fn draw_displays(
     accent: u32,
     warm: u32,
 ) {
-    c.bold(
-        "External Monitor DDC/CI Studio (#9)",
-        b(body.x, body.y, body.w - 130.0, 24.0),
-        13,
-        ink,
-    );
+    let link_w = 104.0;
+    let link_r = b(body.x + body.w - link_w, body.y, link_w, 24.0);
+    if let Some(c) = c {
+        c.bold(
+            "External Monitor DDC/CI Studio (#9)",
+            b(body.x, body.y, (link_r.x - body.x - 8.0).max(80.0), 24.0),
+            12,
+            ink,
+        );
+    }
     pill_button(
         c,
         hit,
         hover,
-        b(body.x + body.w - 118.0, body.y, 118.0, 24.0),
+        link_r,
         if ui.link_all_displays {
             "Link All: ON"
         } else {
@@ -1357,41 +1555,79 @@ fn draw_displays(
         },
     );
 
+    // Anchor bottom Wallpaper (#40) & Night Shift (#9) cards proportionally inside body.h
+    let wp_h = if body.h >= 340.0 { 74.0 } else { 54.0 };
+    let ns_h = if body.h >= 340.0 { 80.0 } else { 58.0 };
+    let wp = b(body.x, body.y + body.h - wp_h, body.w, wp_h);
+    let ns = b(body.x, wp.y - 8.0 - ns_h, body.w, ns_h);
+
+    let mon_top = body.y + 28.0;
+    let mon_avail = (ns.y - 8.0 - mon_top).max(48.0);
     if ui.monitors.is_empty() {
-        let card = b(body.x, body.y + 32.0, body.w, 128.0);
-        tile_surface(c, card, 14.0);
-        c.mid(
-            "DDC/CI monitor discovery ready · Press Refresh or connect external display",
-            card,
-            12,
-            dim,
-        );
+        if let Some(c) = c {
+            let card = b(body.x, mon_top, body.w, mon_avail.min(120.0));
+            tile_surface(c, card, 12.0);
+            c.mid(
+                "DDC/CI monitor discovery ready · Connect external display",
+                card,
+                12,
+                dim,
+            );
+        }
     } else {
-        for (i, mon) in ui.monitors.iter().take(2).enumerate() {
-            let r = b(body.x, body.y + 32.0 + i as f32 * 82.0, body.w, 74.0);
-            tile_surface(c, r, 14.0);
-            let tag = if mon.ddcci_supported {
-                "DDC/CI"
-            } else {
-                "Internal"
-            };
-            c.bold(
-                &format!("{}  ·  {}  ·  {}", mon.label, tag, mon.input_label),
-                b(r.x + 12.0, r.y + 6.0, r.w - 140.0, 20.0),
-                12,
-                ink,
-            );
-            c.right(
-                &format!("{}%", mon.brightness),
-                b(r.x + r.w - 120.0, r.y + 6.0, 42.0, 20.0),
-                12,
-                ink,
-            );
+        let max_mons = if mon_avail >= 134.0 { 2 } else { 1 };
+        let mgap = 6.0;
+        let mon_h =
+            ((mon_avail - if max_mons > 1 { mgap } else { 0.0 }) / max_mons as f32).min(74.0);
+        let bh = (mon_h * 0.30).clamp(18.0, 22.0);
+        for (i, mon) in ui.monitors.iter().take(max_mons).enumerate() {
+            let r = b(body.x, mon_top + i as f32 * (mon_h + mgap), body.w, mon_h);
+            let plus_r = b(r.x + r.w - 34.0, r.y + 4.0, 26.0, bh);
+            let minus_r = b(plus_r.x - 30.0, r.y + 4.0, 26.0, bh);
+            if let Some(c) = c {
+                tile_surface(c, r, 12.0);
+                let tag = if mon.ddcci_supported {
+                    "DDC/CI"
+                } else {
+                    "Internal"
+                };
+                c.bold(
+                    &format!("{} · {} · {}", mon.label, tag, mon.input_label),
+                    b(
+                        r.x + 10.0,
+                        r.y + 5.0,
+                        (minus_r.x - r.x - 52.0).max(60.0),
+                        18.0,
+                    ),
+                    11,
+                    ink,
+                );
+                c.right(
+                    &format!("{}%", mon.brightness),
+                    b(minus_r.x - 40.0, r.y + 5.0, 36.0, 18.0),
+                    11,
+                    ink,
+                );
+                if mon_h >= 58.0 {
+                    let bar = b(r.x + 10.0, r.y + 28.0, r.w - 20.0, 6.0);
+                    c.fill(bar, 3.0, 0x20ff_ffff);
+                    c.fill(
+                        b(
+                            bar.x,
+                            bar.y,
+                            (bar.w * mon.brightness as f32 / 100.0).max(6.0),
+                            6.0,
+                        ),
+                        3.0,
+                        accent,
+                    );
+                }
+            }
             pill_button(
                 c,
                 hit,
                 hover,
-                b(r.x + r.w - 72.0, r.y + 5.0, 30.0, 22.0),
+                minus_r,
                 "−",
                 Action::Suite(SuiteUiCmd::DisplayBrightness(i, -10)),
                 ink,
@@ -1401,25 +1637,16 @@ fn draw_displays(
                 c,
                 hit,
                 hover,
-                b(r.x + r.w - 38.0, r.y + 5.0, 30.0, 22.0),
+                plus_r,
                 "+",
                 Action::Suite(SuiteUiCmd::DisplayBrightness(i, 10)),
                 ink,
                 TILE,
             );
-            let bar = b(r.x + 12.0, r.y + 32.0, r.w - 24.0, 8.0);
-            c.fill(bar, 4.0, 0x20ff_ffff);
-            c.fill(
-                b(
-                    bar.x,
-                    bar.y,
-                    (bar.w * mon.brightness as f32 / 100.0).max(6.0),
-                    8.0,
-                ),
-                4.0,
-                accent,
-            );
             // Input source chips (DP1 = 0x0F, HDMI1 = 0x11, USB-C = 0x1B)
+            let chip_gap = 6.0;
+            let chip_w = ((r.w - 20.0 - chip_gap * 2.0) / 3.0).min(68.0);
+            let chip_y = r.y + r.h - bh - 4.0;
             for (j, (lbl, vcp)) in [("DP 1", 0x0Fu16), ("HDMI 1", 0x11), ("USB-C", 0x1B)]
                 .into_iter()
                 .enumerate()
@@ -1428,7 +1655,12 @@ fn draw_displays(
                     c,
                     hit,
                     hover,
-                    b(r.x + 12.0 + j as f32 * 76.0, r.y + 46.0, 68.0, 22.0),
+                    b(
+                        r.x + 10.0 + j as f32 * (chip_w + chip_gap),
+                        chip_y,
+                        chip_w,
+                        bh,
+                    ),
                     lbl,
                     Action::Suite(SuiteUiCmd::DisplayInput(i, vcp)),
                     dim,
@@ -1439,28 +1671,40 @@ fn draw_displays(
     }
 
     // Circadian Night Shift Card (#9)
-    let ns = b(body.x, body.y + 206.0, body.w, 86.0);
-    tile_surface(c, ns, 14.0);
-    c.bold(
-        &format!("Circadian Night Shift  ·  {}K", ui.night_shift_kelvin),
-        b(ns.x + 14.0, ns.y + 8.0, ns.w - 28.0, 22.0),
-        13,
-        warm,
-    );
-    let warmth = ((6500.0 - ui.night_shift_kelvin as f32) / (6500.0 - 2700.0)).clamp(0.0, 1.0);
-    let kbar = b(ns.x + 14.0, ns.y + 36.0, ns.w - 28.0, 8.0);
-    c.fill(kbar, 4.0, 0x22ff_ffff);
-    c.gradient(
-        b(kbar.x, kbar.y, (kbar.w * warmth).max(8.0), 8.0),
-        4.0,
-        &[(0.0, accent), (1.0, warm)],
-    );
+    let ns_bh = if ns_h >= 70.0 { 24.0 } else { 20.0 };
+    let ns_gap = 6.0;
+    let ns_bw = ((ns.w - 24.0 - ns_gap * 2.0) / 3.0).min(116.0);
+    let ns_by = ns.y + ns.h - ns_bh - 6.0;
+    if let Some(c) = c {
+        tile_surface(c, ns, 12.0);
+        c.bold(
+            &format!("Circadian Night Shift · {}K", ui.night_shift_kelvin),
+            b(ns.x + 12.0, ns.y + 6.0, ns.w - 24.0, 18.0),
+            12,
+            warm,
+        );
+        if ns_h >= 70.0 {
+            let warmth =
+                ((6500.0 - ui.night_shift_kelvin as f32) / (6500.0 - 2700.0)).clamp(0.0, 1.0);
+            let kbar = b(ns.x + 12.0, ns.y + 30.0, ns.w - 24.0, 7.0);
+            c.fill(kbar, 3.5, 0x22ff_ffff);
+            c.gradient(
+                b(kbar.x, kbar.y, (kbar.w * warmth).max(8.0), 7.0),
+                3.5,
+                &[(0.0, accent), (1.0, warm)],
+            );
+        }
+    }
     pill_button(
         c,
         hit,
         hover,
-        b(ns.x + 14.0, ns.y + 52.0, 108.0, 24.0),
-        "Warmer −400K",
+        b(ns.x + 12.0, ns_by, ns_bw, ns_bh),
+        if ns_bw >= 96.0 {
+            "Warmer −400K"
+        } else {
+            "−400K"
+        },
         Action::Suite(SuiteUiCmd::NightShiftDelta(-400)),
         warm,
         TILE,
@@ -1469,8 +1713,12 @@ fn draw_displays(
         c,
         hit,
         hover,
-        b(ns.x + 130.0, ns.y + 52.0, 108.0, 24.0),
-        "Cooler +400K",
+        b(ns.x + 12.0 + ns_bw + ns_gap, ns_by, ns_bw, ns_bh),
+        if ns_bw >= 96.0 {
+            "Cooler +400K"
+        } else {
+            "+400K"
+        },
         Action::Suite(SuiteUiCmd::NightShiftDelta(400)),
         accent,
         TILE,
@@ -1479,34 +1727,40 @@ fn draw_displays(
         c,
         hit,
         hover,
-        b(ns.x + 246.0, ns.y + 52.0, 112.0, 24.0),
-        "Reset 6500K",
+        b(ns.x + 12.0 + (ns_bw + ns_gap) * 2.0, ns_by, ns_bw, ns_bh),
+        if ns_bw >= 96.0 {
+            "Reset 6500K"
+        } else {
+            "6500K"
+        },
         Action::Suite(SuiteUiCmd::NightShiftReset),
         ink,
         TILE,
     );
 
     // Wallpaper Reactive & Solar Wallpapers (#40)
-    let wp = b(body.x, body.y + 302.0, body.w, 86.0);
-    tile_surface(c, wp, 14.0);
-    c.bold(
-        &format!(
-            "Wallpaper Reactive & Solar Packs (#40) · {}",
-            ui.solar_pack_name
-        ),
-        b(wp.x + 14.0, wp.y + 10.0, wp.w - 28.0, 22.0),
-        13,
-        ink,
-    );
+    let wp_bh = if wp_h >= 68.0 { 26.0 } else { 22.0 };
+    let wp_gap = 8.0;
+    let wp_bw = ((wp.w - 24.0 - wp_gap) * 0.5).min(186.0);
+    let wp_by = wp.y + wp.h - wp_bh - 6.0;
+    if let Some(c) = c {
+        tile_surface(c, wp, 12.0);
+        c.bold(
+            &format!("Wallpaper Reactive (#40) · {}", ui.solar_pack_name),
+            b(wp.x + 12.0, wp.y + 6.0, wp.w - 24.0, 18.0),
+            12,
+            ink,
+        );
+    }
     pill_button(
         c,
         hit,
         hover,
-        b(wp.x + 14.0, wp.y + 44.0, 186.0, 28.0),
+        b(wp.x + 12.0, wp_by, wp_bw, wp_bh),
         if ui.wallpaper_reactive {
             "Reactive Tint: ON"
         } else {
-            "Enable Reactive Tint"
+            "Reactive Tint"
         },
         Action::Suite(SuiteUiCmd::WallpaperToggleReactive),
         if ui.wallpaper_reactive { accent } else { ink },
@@ -1516,7 +1770,7 @@ fn draw_displays(
         c,
         hit,
         hover,
-        b(wp.x + 210.0, wp.y + 44.0, 180.0, 28.0),
+        b(wp.x + 12.0 + wp_bw + wp_gap, wp_by, wp_bw, wp_bh),
         "Cycle Solar Pack",
         Action::Suite(SuiteUiCmd::WallpaperNextSolarPack),
         ink,
@@ -1526,7 +1780,7 @@ fn draw_displays(
 
 #[allow(clippy::too_many_arguments)]
 fn draw_tools(
-    c: &Canvas,
+    c: Option<&Canvas>,
     ui: &SuiteUiSnapshot,
     body: Box2,
     hover: Option<(Action, f32, f32)>,
@@ -1538,21 +1792,27 @@ fn draw_tools(
     danger: u32,
 ) {
     let page = ui.tools_page % TOOLS_TOTAL_PAGES;
-    c.bold(
-        &format!(
-            "Tools, Workspaces & Continuity (Page {}/{})",
-            page + 1,
-            TOOLS_TOTAL_PAGES
-        ),
-        b(body.x, body.y, body.w - 144.0, 24.0),
-        13,
-        ink,
-    );
+    let next_w = 58.0;
+    let prev_w = 56.0;
+    let next_r = b(body.x + body.w - next_w, body.y, next_w, 24.0);
+    let prev_r = b(next_r.x - prev_w - 6.0, body.y, prev_w, 24.0);
+    if let Some(c) = c {
+        c.bold(
+            &format!(
+                "Tools, Workspaces & Continuity (Page {}/{})",
+                page + 1,
+                TOOLS_TOTAL_PAGES
+            ),
+            b(body.x, body.y, (prev_r.x - body.x - 8.0).max(80.0), 24.0),
+            12,
+            ink,
+        );
+    }
     pill_button(
         c,
         hit,
         hover,
-        b(body.x + body.w - 134.0, body.y, 62.0, 24.0),
+        prev_r,
         "‹ Prev",
         Action::Suite(SuiteUiCmd::ToolsPage(-1)),
         ink,
@@ -1562,37 +1822,45 @@ fn draw_tools(
         c,
         hit,
         hover,
-        b(body.x + body.w - 66.0, body.y, 66.0, 24.0),
+        next_r,
         "Next ›",
         Action::Suite(SuiteUiCmd::ToolsPage(1)),
         ink,
         TILE,
     );
 
+    let top = body.y + 28.0;
+    let avail_h = (body.y + body.h - top).max(120.0);
+
     if page == 0 {
+        let gap_y = 6.0;
+        let row_h = ((avail_h - gap_y * 3.0) * 0.225).clamp(40.0, 66.0);
+        let bh = (row_h * 0.42).clamp(18.0, 26.0);
+
         // Row 1: Context Workspace Profiles (#4)
-        let ws = b(body.x, body.y + 32.0, body.w, 66.0);
-        tile_surface(c, ws, 13.0);
-        c.bold(
-            &format!(
-                "Workspace Profiles (#4)  ·  Active: {}",
-                ui.active_workspace
-            ),
-            b(ws.x + 12.0, ws.y + 6.0, ws.w - 24.0, 20.0),
-            12,
-            ink,
-        );
+        let ws = b(body.x, top, body.w, row_h);
+        if let Some(c) = c {
+            tile_surface(c, ws, 12.0);
+            c.bold(
+                &format!("Workspace Profiles (#4) · Active: {}", ui.active_workspace),
+                b(ws.x + 10.0, ws.y + 4.0, ws.w - 20.0, 18.0),
+                11,
+                ink,
+            );
+        }
+        let wgap = 5.0;
+        let wbw = (ws.w - 20.0 - wgap * 3.0) / 4.0;
+        let wby = ws.y + ws.h - bh - 5.0;
         for (i, name) in ["Coding", "Design", "Focus", "Gaming"]
             .into_iter()
             .enumerate()
         {
-            let bw = (ws.w - 42.0) / 4.0;
             let active = ui.active_workspace.eq_ignore_ascii_case(name);
             pill_button(
                 c,
                 hit,
                 hover,
-                b(ws.x + 12.0 + i as f32 * (bw + 6.0), ws.y + 32.0, bw, 26.0),
+                b(ws.x + 10.0 + i as f32 * (wbw + wgap), wby, wbw, bh),
                 name,
                 Action::Suite(SuiteUiCmd::ApplyWorkspace(i as u8)),
                 if active { ink } else { dim },
@@ -1605,42 +1873,35 @@ fn draw_tools(
         }
 
         // Row 2: Capture Studio (#5) & Color/Ruler (#26)
-        let cap = b(body.x, body.y + 106.0, body.w, 66.0);
-        tile_surface(c, cap, 13.0);
-        c.bold(
-            "Capture Studio (#5) · Color Picker & Ruler (#26)",
-            b(cap.x + 12.0, cap.y + 6.0, cap.w - 24.0, 20.0),
-            12,
-            ink,
-        );
+        let cap = b(body.x, ws.y + ws.h + gap_y, body.w, row_h);
+        if let Some(c) = c {
+            tile_surface(c, cap, 12.0);
+            c.bold(
+                "Capture Studio (#5) · Color Picker & Ruler (#26)",
+                b(cap.x + 10.0, cap.y + 4.0, cap.w - 20.0, 18.0),
+                11,
+                ink,
+            );
+        }
         let cap_btns = [
             ("Snip", SuiteUiCmd::StartCapture(CaptureKind::Region)),
-            ("Live OCR", SuiteUiCmd::StartCapture(CaptureKind::LiveOcr)),
+            ("OCR", SuiteUiCmd::StartCapture(CaptureKind::LiveOcr)),
+            ("Pin", SuiteUiCmd::StartCapture(CaptureKind::PinToScreen)),
+            ("Clip", SuiteUiCmd::StartCapture(CaptureKind::RecordClip)),
             (
-                "Pin Card",
-                SuiteUiCmd::StartCapture(CaptureKind::PinToScreen),
-            ),
-            (
-                "60fps Clip",
-                SuiteUiCmd::StartCapture(CaptureKind::RecordClip),
-            ),
-            (
-                "Color Loupe",
+                "Color",
                 SuiteUiCmd::TriggerFeature(FeatureId::F26ColorPickerRuler),
             ),
         ];
-        let cbw = (cap.w - 48.0) / cap_btns.len() as f32;
+        let cgap = 5.0;
+        let cbw = (cap.w - 20.0 - cgap * (cap_btns.len() as f32 - 1.0)) / cap_btns.len() as f32;
+        let cby = cap.y + cap.h - bh - 5.0;
         for (i, (lbl, cmd)) in cap_btns.into_iter().enumerate() {
             pill_button(
                 c,
                 hit,
                 hover,
-                b(
-                    cap.x + 12.0 + i as f32 * (cbw + 6.0),
-                    cap.y + 32.0,
-                    cbw,
-                    26.0,
-                ),
+                b(cap.x + 10.0 + i as f32 * (cbw + cgap), cby, cbw, bh),
                 lbl,
                 Action::Suite(cmd),
                 ink,
@@ -1649,31 +1910,41 @@ fn draw_tools(
         }
 
         // Row 3: Power Overlay (#21) & Caffeine / Presentation (#22)
-        let pwr = b(body.x, body.y + 180.0, body.w, 68.0);
-        tile_surface(c, pwr, 13.0);
-        c.bold(
-            "Power Deck (#21) & Keep-Awake / Presentation (#22)",
-            b(pwr.x + 12.0, pwr.y + 6.0, pwr.w - 24.0, 20.0),
-            12,
-            ink,
-        );
+        let pwr = b(body.x, cap.y + cap.h + gap_y, body.w, row_h);
+        if let Some(c) = c {
+            tile_surface(c, pwr, 12.0);
+            c.bold(
+                "Power Deck (#21) & Keep-Awake / Presentation (#22)",
+                b(pwr.x + 10.0, pwr.y + 4.0, pwr.w - 20.0, 18.0),
+                11,
+                ink,
+            );
+        }
         let pbtns = [
-            ("Lock", SuiteUiCmd::TriggerPower(0), ink),
-            ("Sleep", SuiteUiCmd::TriggerPower(1), ink),
-            ("Sleep 30m", SuiteUiCmd::TriggerPower(5), accent),
-            ("Shut Down", SuiteUiCmd::TriggerPower(4), danger),
+            ("Lock", SuiteUiCmd::TriggerPower(PowerAction::Lock), ink),
+            ("Sleep", SuiteUiCmd::TriggerPower(PowerAction::Sleep), ink),
+            (
+                "Sleep 30m",
+                SuiteUiCmd::TriggerPower(PowerAction::ScheduleSleepMinutes(30)),
+                accent,
+            ),
+            (
+                "Shut Down",
+                SuiteUiCmd::TriggerPower(PowerAction::Shutdown),
+                danger,
+            ),
             (
                 if ui.keep_awake_active {
                     "Awake: ON"
                 } else {
-                    "Keep Awake"
+                    "Awake"
                 },
                 SuiteUiCmd::ToggleKeepAwake,
                 if ui.keep_awake_active { warm } else { ink },
             ),
             (
                 if ui.presentation_active {
-                    "Present: ON"
+                    "Pres: ON"
                 } else {
                     "Present"
                 },
@@ -1681,18 +1952,15 @@ fn draw_tools(
                 if ui.presentation_active { accent } else { ink },
             ),
         ];
-        let pbw = (pwr.w - 54.0) / pbtns.len() as f32;
+        let pgap = 4.0;
+        let pbw = (pwr.w - 20.0 - pgap * (pbtns.len() as f32 - 1.0)) / pbtns.len() as f32;
+        let pby = pwr.y + pwr.h - bh - 5.0;
         for (i, (lbl, cmd, col)) in pbtns.into_iter().enumerate() {
             pill_button(
                 c,
                 hit,
                 hover,
-                b(
-                    pwr.x + 12.0 + i as f32 * (pbw + 6.0),
-                    pwr.y + 34.0,
-                    pbw,
-                    26.0,
-                ),
+                b(pwr.x + 10.0 + i as f32 * (pbw + pgap), pby, pbw, bh),
                 lbl,
                 Action::Suite(cmd),
                 col,
@@ -1700,90 +1968,91 @@ fn draw_tools(
             );
         }
 
-        // Row 4: Continuity Cards (#8 Pocket, #10 Quick Look, #12 Phone Bridge, #13 Tray & Batteries)
-        let c1 = b(body.x, body.y + 258.0, (body.w - 10.0) * 0.5, 118.0);
-        let c2 = b(c1.x + c1.w + 10.0, body.y + 258.0, c1.w, 118.0);
-        tile_surface(c, c1, 13.0);
-        c.bold(
-            "Pocket (#8) · Quick Look (#10) · Phone (#12)",
-            b(c1.x + 12.0, c1.y + 8.0, c1.w - 24.0, 20.0),
-            12,
-            ink,
-        );
-        c.text(
-            &format!("Pocket: {} staged · {}", ui.pocket_count, ui.phone_status),
-            b(c1.x + 12.0, c1.y + 30.0, c1.w - 24.0, 20.0),
-            11,
-            dim,
-        );
-        pill_button(
-            c,
-            hit,
-            hover,
-            b(c1.x + 12.0, c1.y + 56.0, 96.0, 26.0),
-            "Glint Pocket",
-            Action::Suite(SuiteUiCmd::TriggerFeature(FeatureId::F08GlintPocket)),
-            ink,
-            TILE,
-        );
-        pill_button(
-            c,
-            hit,
-            hover,
-            b(c1.x + 114.0, c1.y + 56.0, 96.0, 26.0),
-            "Quick Look",
-            Action::Suite(SuiteUiCmd::TriggerFeature(FeatureId::F10QuickLook)),
-            ink,
-            TILE,
-        );
-        pill_button(
-            c,
-            hit,
-            hover,
-            b(c1.x + 216.0, c1.y + 56.0, (c1.w - 228.0).max(80.0), 26.0),
-            "Phone Sync",
-            Action::Suite(SuiteUiCmd::TriggerFeature(FeatureId::F12PhoneBridge)),
-            accent,
-            TILE,
-        );
+        // Row 4: Continuity Cards (#8, #10, #12, #13) filling exact remaining height
+        let row4_y = pwr.y + pwr.h + gap_y;
+        let row4_h = (body.y + body.h - row4_y).max(46.0);
+        let c1 = b(body.x, row4_y, (body.w - 8.0) * 0.5, row4_h);
+        let c2 = b(c1.x + c1.w + 8.0, row4_y, c1.w, row4_h);
+        let cbh = bh.min((row4_h * 0.42).max(18.0));
+        let cby4 = c1.y + c1.h - cbh - 6.0;
 
-        tile_surface(c, c2, 13.0);
-        c.bold(
-            &format!(
-                "Tray & Peripheral Batteries (#13) · {} icons",
-                ui.tray_count
-            ),
-            b(c2.x + 12.0, c2.y + 8.0, c2.w - 24.0, 20.0),
-            12,
-            ink,
-        );
-        if ui.peripheral_batteries.is_empty() {
-            c.text(
-                "No Bluetooth/XInput battery peripherals reported",
-                b(c2.x + 12.0, c2.y + 32.0, c2.w - 24.0, 20.0),
+        if let Some(c) = c {
+            tile_surface(c, c1, 12.0);
+            c.bold(
+                "Pocket (#8) · Quick Look (#10) · Phone (#12)",
+                b(c1.x + 10.0, c1.y + 6.0, c1.w - 20.0, 18.0),
                 11,
-                dim,
+                ink,
             );
-        } else {
-            for (bi, (name, pct)) in ui.peripheral_batteries.iter().take(2).enumerate() {
+            if row4_h >= 72.0 {
                 c.text(
-                    &format!("{name} · {pct}%"),
-                    b(
-                        c2.x + 12.0,
-                        c2.y + 30.0 + bi as f32 * 18.0,
-                        c2.w - 24.0,
-                        18.0,
-                    ),
-                    11,
-                    if *pct < 15 { danger } else { dim },
+                    &format!("Pocket: {} staged · {}", ui.pocket_count, ui.phone_status),
+                    b(c1.x + 10.0, c1.y + 26.0, c1.w - 20.0, 18.0),
+                    10,
+                    dim,
                 );
+            }
+        }
+        let c1_gap = 4.0;
+        let c1_bw = (c1.w - 20.0 - c1_gap * 2.0) / 3.0;
+        for (j, (lbl, fid, col)) in [
+            ("Pocket", FeatureId::F08GlintPocket, ink),
+            ("QuickLook", FeatureId::F10QuickLook, ink),
+            ("Phone", FeatureId::F12PhoneBridge, accent),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            pill_button(
+                c,
+                hit,
+                hover,
+                b(c1.x + 10.0 + j as f32 * (c1_bw + c1_gap), cby4, c1_bw, cbh),
+                lbl,
+                Action::Suite(SuiteUiCmd::TriggerFeature(fid)),
+                col,
+                TILE,
+            );
+        }
+
+        if let Some(c) = c {
+            tile_surface(c, c2, 12.0);
+            c.bold(
+                &format!("Tray & Batteries (#13) · {} icons", ui.tray_count),
+                b(c2.x + 10.0, c2.y + 6.0, c2.w - 20.0, 18.0),
+                11,
+                ink,
+            );
+            if row4_h >= 72.0 {
+                if ui.peripheral_batteries.is_empty() {
+                    c.text(
+                        "No BT/XInput batteries reported",
+                        b(c2.x + 10.0, c2.y + 26.0, c2.w - 20.0, 18.0),
+                        10,
+                        dim,
+                    );
+                } else {
+                    for (bi, (name, pct)) in ui.peripheral_batteries.iter().take(2).enumerate() {
+                        c.text(
+                            &format!("{name} · {pct}%"),
+                            b(
+                                c2.x + 10.0,
+                                c2.y + 26.0 + bi as f32 * 16.0,
+                                c2.w - 20.0,
+                                16.0,
+                            ),
+                            10,
+                            if *pct < 15 { danger } else { dim },
+                        );
+                    }
+                }
             }
         }
         pill_button(
             c,
             hit,
             hover,
-            b(c2.x + 12.0, c2.y + 82.0, 140.0, 26.0),
+            b(c2.x + 10.0, cby4, (c2.w - 20.0).min(144.0), cbh),
             "Refresh Tray/Batt",
             Action::Suite(SuiteUiCmd::TriggerFeature(FeatureId::F13SystemTrayHub)),
             ink,
@@ -1791,74 +2060,88 @@ fn draw_tools(
         );
     } else {
         // Page 2: Productivity, Ecosystem, Dev & Opt-in Sensory Labs (#15, #19, #23-#50)
-        let tiles: [(&str, &str, SuiteUiCmd, bool); 12] = [
-            (
+        // Slot 10 splits cleanly into two non-overlapping toggles: Acoustics (#45) & Eye-Care (#49).
+        enum ToolSlot {
+            Single(&'static str, &'static str, SuiteUiCmd, bool),
+            Dual(
+                (&'static str, SuiteUiCmd, bool),
+                (&'static str, SuiteUiCmd, bool),
+            ),
+        }
+        let tiles = [
+            ToolSlot::Single(
                 "Emoji Studio (#15)",
                 "Win+Shift+E",
                 SuiteUiCmd::TriggerFeature(FeatureId::F15EmojiPicker),
                 false,
             ),
-            (
+            ToolSlot::Single(
                 "Text Snippets (#19)",
                 "Dynamic Templates",
                 SuiteUiCmd::TriggerFeature(FeatureId::F19TextSnippets),
                 false,
             ),
-            (
+            ToolSlot::Single(
                 "Focus Studio (#25)",
                 "Procedural Audio",
                 SuiteUiCmd::TriggerFeature(FeatureId::F25FocusStudio),
                 false,
             ),
-            (
+            ToolSlot::Single(
                 "Calendar Sync (#23)",
                 "ICS / Join Pill",
                 SuiteUiCmd::TriggerFeature(FeatureId::F23CalendarSync),
                 false,
             ),
-            (
+            ToolSlot::Single(
                 "Widget SDK (#24)",
                 "Marketplace",
                 SuiteUiCmd::TriggerFeature(FeatureId::F24WidgetMarketplace),
                 false,
             ),
-            (
+            ToolSlot::Single(
                 "Startup Audit (#34)",
                 "Boot Bloat Guard",
                 SuiteUiCmd::TriggerFeature(FeatureId::F34SmartStartAuditor),
                 false,
             ),
-            (
+            ToolSlot::Single(
                 "Dev Hub Ports (#35)",
                 "TCP/Docker/WSL",
                 SuiteUiCmd::TriggerFeature(FeatureId::F35DevCommandHub),
                 false,
             ),
-            (
+            ToolSlot::Single(
                 "Privacy Shield (#42)",
                 "Win+Shift+B",
                 SuiteUiCmd::ToggleStreamerShield,
                 ui.streamer_shield_active,
             ),
-            (
+            ToolSlot::Single(
                 "Top Menu Bar (#47)",
                 "Opt-In Bar",
                 SuiteUiCmd::ToggleTopBar,
                 ui.topbar_enabled,
             ),
-            (
+            ToolSlot::Single(
                 "FFT Visualizer (#48)",
                 "Opt-In Spectrum",
                 SuiteUiCmd::ToggleVisualizer,
                 ui.visualizer_active,
             ),
-            (
-                "Acoustics / EyeCare",
-                "#45 & #49 Opt-In",
-                SuiteUiCmd::ToggleEyeCare,
-                false,
+            ToolSlot::Dual(
+                (
+                    "Acoustics #45",
+                    SuiteUiCmd::ToggleAcoustics,
+                    ui.acoustics_enabled,
+                ),
+                (
+                    "Eye-Care #49",
+                    SuiteUiCmd::ToggleEyeCare,
+                    ui.eyecare_enabled,
+                ),
             ),
-            (
+            ToolSlot::Single(
                 "Prism Companion (#50)",
                 "Opt-In Origami",
                 SuiteUiCmd::TogglePrismPet,
@@ -1866,36 +2149,84 @@ fn draw_tools(
             ),
         ];
         let cols = 3;
-        let gap = 10.0;
-        let tw = (body.w - gap * 2.0) / cols as f32;
-        let th = 78.0;
-        for (i, (title, sub, cmd, active)) in tiles.into_iter().enumerate() {
+        let rows_n = 4;
+        let gap = 8.0;
+        let tw = (body.w - gap * (cols as f32 - 1.0)) / cols as f32;
+        let th = ((avail_h - gap * (rows_n as f32 - 1.0)) / rows_n as f32).min(82.0);
+        for (i, slot) in tiles.into_iter().enumerate() {
             let r = b(
                 body.x + (i % cols) as f32 * (tw + gap),
-                body.y + 34.0 + (i / cols) as f32 * (th + 10.0),
+                top + (i / cols) as f32 * (th + gap),
                 tw,
                 th,
             );
-            let act = Action::Suite(cmd);
-            hit.push((r, act));
-            tile_surface(c, r, 13.0);
-            if active {
-                c.border(inset(r, 0.6), 12.4, accent, 1.4);
+            match slot {
+                ToolSlot::Single(title, sub, cmd, active) => {
+                    let act = Action::Suite(cmd);
+                    hit.push((r, act));
+                    if let Some(c) = c {
+                        tile_surface(c, r, 12.0);
+                        if active {
+                            c.border(inset(r, 0.6), 11.4, accent, 1.4);
+                        }
+                        c.bold(
+                            title,
+                            b(r.x + 10.0, r.y + 8.0, (r.w - 20.0).max(40.0), 18.0),
+                            11,
+                            ink,
+                        );
+                        if th >= 44.0 {
+                            c.text(
+                                sub,
+                                b(r.x + 10.0, r.y + th - 22.0, (r.w - 20.0).max(40.0), 18.0),
+                                10,
+                                if active { accent } else { dim },
+                            );
+                        }
+                    }
+                }
+                ToolSlot::Dual((l_lbl, l_cmd, l_on), (r_lbl, r_cmd, r_on)) => {
+                    let dgap = 4.0;
+                    let half_h = (r.h - dgap) * 0.5;
+                    let top_r = b(r.x, r.y, r.w, half_h);
+                    let bot_r = b(r.x, r.y + half_h + dgap, r.w, half_h);
+                    pill_button(
+                        c,
+                        hit,
+                        hover,
+                        top_r,
+                        l_lbl,
+                        Action::Suite(l_cmd),
+                        if l_on { accent } else { ink },
+                        if l_on {
+                            (accent & 0x00ff_ffff) | 0x2e00_0000
+                        } else {
+                            TILE
+                        },
+                    );
+                    pill_button(
+                        c,
+                        hit,
+                        hover,
+                        bot_r,
+                        r_lbl,
+                        Action::Suite(r_cmd),
+                        if r_on { accent } else { ink },
+                        if r_on {
+                            (accent & 0x00ff_ffff) | 0x2e00_0000
+                        } else {
+                            TILE
+                        },
+                    );
+                }
             }
-            c.bold(title, b(r.x + 12.0, r.y + 12.0, r.w - 24.0, 22.0), 12, ink);
-            c.text(
-                sub,
-                b(r.x + 12.0, r.y + 38.0, r.w - 24.0, 20.0),
-                11,
-                if active { accent } else { dim },
-            );
         }
     }
 }
 
 #[allow(clippy::too_many_arguments)]
 fn pill_button(
-    c: &Canvas,
+    c: Option<&Canvas>,
     hit: &mut Hits,
     hover: Option<(Action, f32, f32)>,
     rect: Box2,
@@ -1905,19 +2236,27 @@ fn pill_button(
     bg: u32,
 ) {
     hit.push((rect, action));
-    let hot = hover.is_some_and(|(a, _, _)| a == action);
-    c.fill(
-        rect,
-        (rect.h * 0.36).min(10.0),
-        if hot { HOVER } else { bg },
-    );
-    c.mid(label, rect, 11, fg);
+    if let Some(c) = c {
+        let hot = hover.is_some_and(|(a, _, _)| a == action);
+        c.fill(
+            rect,
+            (rect.h * 0.36).min(10.0),
+            if hot { HOVER } else { bg },
+        );
+        c.mid(label, rect, if rect.h < 20.0 { 10 } else { 11 }, fg);
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::suite::perf::{HardwareProfile, PowerState};
+
+    fn rects_overlap(a: Box2, b: Box2) -> bool {
+        let ox = (a.x + a.w).min(b.x + b.w) - a.x.max(b.x);
+        let oy = (a.y + a.h).min(b.y + b.h) - a.y.max(b.y);
+        ox > 0.5 && oy > 0.5
+    }
 
     #[test]
     fn suite_ui_snapshot_syncs_all_50_features_and_panel_clamps_across_9_resolutions() {
@@ -1962,6 +2301,139 @@ mod tests {
                 assert!(lay.main.x >= 0.0);
             }
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn all_six_tabs_and_tools_pages_have_zero_overlap_and_stay_in_bounds_across_all_sizes() {
+        let mut nonce = [0u8; 8];
+        let _ = getrandom::fill(&mut nonce);
+        let dir = std::env::temp_dir().join(format!(
+            "glint-ui-geo-{}-{:016x}",
+            std::process::id(),
+            u64::from_le_bytes(nonce)
+        ));
+        let hw = HardwareProfile::from_metrics(16, 32_768, 165, PowerState::default());
+        let rt = SuiteRuntime::new_simulated(hw, dir.clone());
+        let mut ui = SuiteUiSnapshot::default();
+        ui.sync_from(&rt, ResponsiveMetrics::for_viewport(1920, 1080, 96), true);
+
+        // Populate realistic cards/rows across Clipboard, Audio, and Displays so every branch is audited.
+        ui.clipboard_cards = (0..6)
+            .map(|i| ClipCardPreview {
+                id: format!("clip-{i}"),
+                kind_badge: "Color".into(),
+                title: "Code".into(),
+                preview: format!("#7CC6FF sample item {i}"),
+                pinned: i == 0,
+                swatch_argb: Some(0xff7c_c6ff),
+                has_ocr: i == 1,
+            })
+            .collect();
+        ui.audio_devices = (0..3)
+            .map(|i| AudioDeviceRow {
+                id: format!("dev-{i}"),
+                name: format!("Studio DAC Output {i}"),
+                is_default: i == 0,
+                volume_pct: 75,
+            })
+            .collect();
+        ui.audio_sessions = (0..4)
+            .map(|i| AudioSessionRow {
+                session_id: format!("sess-{i}"),
+                pid: 1000 + i as u32,
+                app_name: format!("App {i}"),
+                volume_pct: 80,
+                muted: i == 1,
+                peak: 0.45,
+            })
+            .collect();
+        ui.monitors = (0..2)
+            .map(|i| MonitorRow {
+                id: format!("mon-{i}"),
+                label: format!("Dell U2723QE #{i}"),
+                brightness: 70,
+                ddcci_supported: true,
+                input_label: "DP 1".into(),
+            })
+            .collect();
+
+        // Test all 9 canonical resolutions PLUS stress narrow/short clamped panel dimensions.
+        let mut sizes: Vec<(f32, f32)> = [
+            (1280u32, 720u32, 96u32),
+            (1366, 768, 96),
+            (1920, 1080, 96),
+            (1920, 1080, 120),
+            (2560, 1440, 144),
+            (3440, 1440, 96),
+            (3840, 2160, 192),
+            (1080, 1920, 96),
+            (1440, 900, 120),
+        ]
+        .into_iter()
+        .map(|(w, h, dpi)| {
+            let m = ResponsiveMetrics::for_viewport(w, h, dpi);
+            suite_panel_size(m.viewport_w, m.viewport_h)
+        })
+        .collect();
+        sizes.extend([
+            (516.0, 540.0),
+            (700.0, 396.0),
+            (360.0, 360.0),
+            (480.0, 420.0),
+        ]);
+
+        for (pw, ph) in sizes {
+            for tab in SuitePanelTab::ALL {
+                let pages = if tab == SuitePanelTab::Tools { 2 } else { 1 };
+                for tp in 0..pages {
+                    ui.tools_page = tp;
+                    let hits = collect_hits(pw, ph, &ui, tab);
+                    assert!(
+                        !hits.is_empty(),
+                        "expected hit boxes for {tab:?} page {tp} at {pw}x{ph}"
+                    );
+                    for (i, &(ra, act_a)) in hits.iter().enumerate() {
+                        assert!(
+                            ra.w > 0.0
+                                && ra.h > 0.0
+                                && ra.x >= -0.5
+                                && ra.y >= -0.5
+                                && ra.x + ra.w <= pw + 0.5
+                                && ra.y + ra.h <= ph + 0.5,
+                            "clipped hit rect {ra:?} ({act_a:?}) in {tab:?} p{tp} at {pw}x{ph}"
+                        );
+                        for &(rb, act_b) in &hits[i + 1..] {
+                            assert!(
+                                !rects_overlap(ra, rb),
+                                "overlapping hit rects {ra:?} ({act_a:?}) vs {rb:?} ({act_b:?}) in {tab:?} p{tp} at {pw}x{ph}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // Verify Power Deck actions are exact PowerAction variants and both Acoustics & EyeCare are reachable!
+        ui.tools_page = 0;
+        let p0_hits = collect_hits(700.0, 540.0, &ui, SuitePanelTab::Tools);
+        assert!(p0_hits
+            .iter()
+            .any(|(_, a)| *a == Action::Suite(SuiteUiCmd::TriggerPower(PowerAction::Shutdown))));
+        assert!(p0_hits.iter().any(|(_, a)| {
+            *a == Action::Suite(SuiteUiCmd::TriggerPower(PowerAction::ScheduleSleepMinutes(
+                30,
+            )))
+        }));
+        ui.tools_page = 1;
+        let p1_hits = collect_hits(700.0, 540.0, &ui, SuitePanelTab::Tools);
+        assert!(p1_hits
+            .iter()
+            .any(|(_, a)| *a == Action::Suite(SuiteUiCmd::ToggleAcoustics)));
+        assert!(p1_hits
+            .iter()
+            .any(|(_, a)| *a == Action::Suite(SuiteUiCmd::ToggleEyeCare)));
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 

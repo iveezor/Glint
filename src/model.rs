@@ -1514,6 +1514,7 @@ mod tests {
                 Mode::All,
                 Mode::Search,
                 Mode::Workspace,
+                Mode::Suite(crate::suite::ui_surface::SuitePanelTab::Overview),
             ] {
                 let l = Layout::new(w, 803., m);
                 assert!(l.date.x > 0. && l.desk.x + l.desk.w < w && l.main.y > 0.);
@@ -1529,7 +1530,13 @@ mod tests {
         };
         for w in [960., 1080., 1280., 1440., 1920., 2560.] {
             for pins in [0, 1, 9, 15, 25, 45, 260] {
-                for mode in [Mode::Day, Mode::Home, Mode::Search, Mode::Workspace] {
+                for mode in [
+                    Mode::Day,
+                    Mode::Home,
+                    Mode::Search,
+                    Mode::Workspace,
+                    Mode::Suite(crate::suite::ui_surface::SuitePanelTab::Overview),
+                ] {
                     let l = Layout::new(w, 807., mode).with_pins(pins);
                     let active = [l.date, l.status, l.apps, l.cpu, l.desk, l.main];
                     for i in 0..active.len() {

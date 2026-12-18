@@ -683,9 +683,16 @@ fn result_icon(c: &Canvas, s: &State, t: Target, a: Box2) {
 }
 fn search(c: &Canvas, s: &State, hit: &mut Hits) {
     search_box(c, s, hit, false);
-    for (i, &target) in s.results.iter().enumerate() {
-        let y = 62. + i as f32 * 45.;
-        let a = b(10., y, 427., 44.);
+    let footer_y = c.h - 42.;
+    let list_x = 12.;
+    let list_w = (c.w * 0.586).round().clamp(300., 384.);
+    let preview_x = list_x + list_w + 10.;
+    let preview_w = (c.w - preview_x - 12.).max(180.);
+    let row_pitch = 48.;
+    let max_rows = (((footer_y - 68.) / row_pitch).floor() as usize).max(1);
+    for (i, &target) in s.results.iter().take(max_rows).enumerate() {
+        let y = 64. + i as f32 * row_pitch;
+        let a = b(list_x, y, list_w, 44.);
         if matches!(target, Target::SuiteAnswer) {
             c.fill(
                 a,
@@ -701,37 +708,58 @@ fn search(c: &Canvas, s: &State, hit: &mut Hits) {
             c.fill(a, 11., 0x20ffffff);
         }
         button(c, s, hit, a, Run(target), 11.);
-        result_icon(c, s, target, b(19., y + 6., 32., 32.));
+        result_icon(c, s, target, b(list_x + 9., y + 6., 32., 32.));
         let (title, sub) = s.label(target);
-        c.bold(title, b(62., y + 2., 289., 21.), 14, WHITE);
-        c.text(sub, b(62., y + 22., 290., 18.), 12, DIM);
+        let text_w = if i == s.selected {
+            list_w - 120.
+        } else {
+            list_w - 60.
+        };
+        c.bold(
+            title,
+            b(list_x + 50., y + 3., text_w.max(80.), 21.),
+            14,
+            WHITE,
+        );
+        c.text(sub, b(list_x + 50., y + 23., text_w.max(80.), 18.), 12, DIM);
         if i == s.selected {
             let chip_label = match target {
                 Target::SuiteAnswer => "Copy ↵",
                 Target::SuiteFeature(_) => "Run ↵",
                 _ => "Open ↵",
             };
-            c.fill(b(369., y + 10., 56., 24.), 7., TILE);
-            c.mid(chip_label, b(369., y + 10., 56., 24.), 11, WHITE);
+            let chip = b(list_x + list_w - 64., y + 10., 56., 24.);
+            c.fill(chip, 7., TILE);
+            c.mid(chip_label, chip, 11, WHITE);
         }
     }
     c.text(
         "↑ ↓  move      Enter  run / copy      Esc  back",
-        b(24., 382., 402., 28.),
+        b(22., footer_y, c.w - 44., 28.),
         12,
         DIM,
     );
     if let Some(&target) = s.results.get(s.selected) {
-        let preview = c.w - 456.;
-        c.fill(b(445., 62., preview, 330.), 19., 0x10ffffff);
-        result_icon(c, s, target, b(414. + preview * 0.5, 85., 62., 62.));
+        let preview_h = (footer_y - 72.).max(260.);
+        c.fill(b(preview_x, 64., preview_w, preview_h), 19., 0x10ffffff);
+        result_icon(
+            c,
+            s,
+            target,
+            b(preview_x + (preview_w - 62.) * 0.5, 92., 62., 62.),
+        );
         let (title, sub) = s.label(target);
-        c.mid(title, b(459., 157., preview - 28., 27.), 17, WHITE);
-        c.mid(sub, b(459., 182., preview - 28., 22.), 13, DIM);
+        c.mid(
+            title,
+            b(preview_x + 12., 166., preview_w - 24., 27.),
+            16,
+            WHITE,
+        );
+        c.mid(sub, b(preview_x + 12., 192., preview_w - 24., 22.), 13, DIM);
         let pin_label;
         let primary_label = match target {
             Target::SuiteAnswer => "Copy answer",
-            Target::SuiteFeature(_) => "Run / Open feature",
+            Target::SuiteFeature(_) => "Run / Open",
             _ => "Open",
         };
         let mut choices = vec![("\u{e8a7}", primary_label, Run(target))];
@@ -749,25 +777,21 @@ fn search(c: &Canvas, s: &State, hit: &mut Hits) {
             if let Some(j) = s.wins.iter().position(|w| s.apps[i].matches(w)) {
                 choices.push(("\u{e737}", "Switch to window", Run(Target::Window(j))));
             }
-            choices.push((
-                "\u{e713}",
-                "Manage installed apps",
-                Open("ms-settings:appsfeatures"),
-            ));
+            choices.push(("\u{e713}", "Manage apps", Open("ms-settings:appsfeatures")));
         } else if matches!(target, Target::SuiteFeature(_)) {
             choices.push((
                 "\u{e80f}",
-                "Open Glint 1.0 Suite",
+                "Open Glint Suite",
                 Suite(crate::suite::ui_surface::SuiteUiCmd::OpenTab(
                     crate::suite::ui_surface::SuitePanelTab::Overview,
                 )),
             ));
         }
         for (i, (g, text, act)) in choices.into_iter().enumerate() {
-            let a = b(454., 216. + i as f32 * 41., preview - 18., 40.);
+            let a = b(preview_x + 10., 234. + i as f32 * 42., preview_w - 20., 40.);
             button(c, s, hit, a, act, 9.);
-            c.sym(g, b(a.x + 7., a.y, 32., 40.), 15, DIM);
-            c.bold(text, b(a.x + 47., a.y, a.w - 56., 40.), 14, WHITE);
+            c.sym(g, b(a.x + 7., a.y, 30., 40.), 15, DIM);
+            c.bold(text, b(a.x + 43., a.y, a.w - 50., 40.), 13, WHITE);
         }
     }
 }

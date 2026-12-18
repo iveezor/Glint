@@ -2614,7 +2614,7 @@ impl App {
                 });
         // Merge Glint 1.0 Command Palette Answer Card, indexed files (#1), and 50-feature commands cleanly.
         self.s.suite_ui.palette_files.clear();
-        let mut merged = Vec::with_capacity(7);
+        let mut merged = Vec::with_capacity(10);
         if self.s.suite_ui.palette_answer.is_some() {
             merged.push(Target::SuiteAnswer);
         }
@@ -2623,7 +2623,7 @@ impl App {
             if let suite::palette::command_palette::PalettePrimaryAction::OpenFile { path } =
                 &res.primary_action
             {
-                if self.s.suite_ui.palette_files.len() < 3 {
+                if self.s.suite_ui.palette_files.len() < 4 {
                     self.s.suite_ui.palette_files.push((
                         res.title.clone(),
                         res.subtitle.clone(),
@@ -2632,7 +2632,7 @@ impl App {
                 }
             } else if let Some(slug) = res.id.strip_prefix("cmd:") {
                 if let Some(fid) = suite::FeatureId::from_slug(slug) {
-                    if !suite_hits.contains(&fid) && suite_hits.len() < 3 {
+                    if !suite_hits.contains(&fid) && suite_hits.len() < 4 {
                         suite_hits.push(fid);
                     }
                 }
@@ -2642,17 +2642,17 @@ impl App {
             if matches!(t, Target::Web) {
                 continue;
             }
-            if merged.len() < 4 {
+            if merged.len() < 5 {
                 merged.push(t);
             }
         }
         for idx in 0..self.s.suite_ui.palette_files.len() {
-            if merged.len() < 6 {
+            if merged.len() < 9 {
                 merged.push(Target::SuiteFile(idx));
             }
         }
         for fid in suite_hits {
-            if merged.len() < 6 {
+            if merged.len() < 9 {
                 merged.push(Target::SuiteFeature(fid));
             }
         }
@@ -2660,7 +2660,7 @@ impl App {
             if matches!(t, Target::Web) {
                 continue;
             }
-            if merged.len() < 6 && !merged.contains(&t) {
+            if merged.len() < 9 && !merged.contains(&t) {
                 merged.push(t);
             }
         }
@@ -3622,7 +3622,7 @@ impl App {
         }
         let prev_selected = self.s.selected;
         if let Action::Run(t) = a {
-            if self.s.mode == Mode::Search && x < self.v.layout.main.x + 440. {
+            if self.s.mode == Mode::Search && x < self.v.layout.main.x + 394. {
                 if let Some(idx) = self.s.results.iter().position(|v| *v == t) {
                     self.s.selected = idx;
                 }

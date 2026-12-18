@@ -161,8 +161,7 @@ impl Layout {
     pub fn new(width: f32, bottom: f32, mode: Mode) -> Self {
         let (w, h) = match mode {
             Mode::Bar => (324., 42.),
-            Mode::Home | Mode::All => (642., 634.),
-            Mode::Search => (738., 419.),
+            Mode::Home | Mode::All | Mode::Search => (642., 634.),
             Mode::Day => (416., 700.),
             Mode::Workspace => (416., 548.),
             Mode::Suite(_) => crate::suite::ui_surface::suite_panel_size(width, bottom),
@@ -1252,6 +1251,18 @@ mod tests {
         assert_eq!(s.groups.len(), 1);
         assert_eq!(s.groups[0].wins, vec![0, 1]);
         assert_eq!(s.groups[0].catalog(), Some(0));
+    }
+    #[test]
+    fn home_all_and_search_share_exact_frame_geometry() {
+        for width in [1280., 1440., 1920., 2560.] {
+            for pins in [0usize, 6, 12] {
+                let home = Layout::new(width, 807., Mode::Home).with_pins(pins);
+                let all = Layout::new(width, 807., Mode::All).with_pins(pins);
+                let search = Layout::new(width, 807., Mode::Search).with_pins(pins);
+                assert_eq!(home.main, search.main);
+                assert_eq!(home.main, all.main);
+            }
+        }
     }
     #[test]
     fn large_sets_wrap_without_overlapping_widgets() {

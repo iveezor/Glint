@@ -639,12 +639,30 @@ impl View {
         dy: f32,
         opacity: f32,
     ) -> Result<Layer> {
-        // Use a single borderless surface visual (no `dock_shape::EDGE` rim or
-        // shadow box) so the spaced Concept C glass plates have zero side outlines.
+        // Borderless Concept C glass plate backed by live HostBackdrop Gaussian blur
+        // clipped cleanly to the card's rounded contour so desktop text behind each
+        // receding notification card blurs softly with zero outer side outlines.
         let mut card = self.scene.detached_surface(
             b(media.x, media.y + dy, media.w, STACK_CARD_H),
             self.scene.scale,
         )?;
+        if let Some(blur_brush) = self.scene.glass_blur() {
+            let paint_brush = card.node.Brush()?;
+            let clip_shape = self.scene.comp.CreateRoundedRectangleGeometry()?;
+            clip_shape.SetSize(v2(media.w, STACK_CARD_H))?;
+            clip_shape.SetCornerRadius(v2(5.75, 5.75))?;
+            card.node.SetClip(
+                &self
+                    .scene
+                    .comp
+                    .CreateGeometricClipWithGeometry(&clip_shape)?,
+            )?;
+            card.node.SetBrush(blur_brush)?;
+            let paint_vis = self.scene.comp.CreateSpriteVisual()?;
+            paint_vis.SetRelativeSizeAdjustment(v2(1., 1.))?;
+            paint_vis.SetBrush(&paint_brush)?;
+            card.node.Children()?.InsertAtTop(&paint_vis)?;
+        }
         self.media
             .node
             .Parent()?

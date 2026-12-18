@@ -137,9 +137,9 @@ impl MaterialFamily {
                     prism_magnetic_pull: 1.0,
                 },
                 palette: SurfacePalette {
-                    surface_top: 0xfc192336,
-                    surface_mid: 0xfc101622,
-                    surface_bottom: 0xfc201d2a,
+                    surface_top: 0xde192336,
+                    surface_mid: 0xda101622,
+                    surface_bottom: 0xe0201d2a,
                     rim_top: 0xffdeeeff,
                     rim_mid: 0xffffffff,
                     rim_bottom: 0xffc8daff,
@@ -166,9 +166,9 @@ impl MaterialFamily {
                     prism_magnetic_pull: 0.95,
                 },
                 palette: SurfacePalette {
-                    surface_top: 0xf4eff5fc,
-                    surface_mid: 0xf1e4ecf7,
-                    surface_bottom: 0xf4d9e4f2,
+                    surface_top: 0xdceff5fc,
+                    surface_mid: 0xd6e4ecf7,
+                    surface_bottom: 0xdcd9e4f2,
                     rim_top: 0xffffffff,
                     rim_mid: 0xfff0f6ff,
                     rim_bottom: 0xffc2d7f0,
@@ -195,11 +195,11 @@ impl MaterialFamily {
                     prism_magnetic_pull: 1.25,
                 },
                 palette: SurfacePalette {
-                    // Rich frosted sapphire-obsidian glass (~92% opacity) so underlying bright text
-                    // never bleeds sharply through while keeping bright specular crystal depth.
-                    surface_top: 0xeb162844,
-                    surface_mid: 0xe80e1a2e,
-                    surface_bottom: 0xee16243d,
+                    // True frosted sapphire-obsidian glass (~78% tint over 100% live GPU
+                    // HostBackdrop Gaussian blur): smooth liquid-glass depth, zero sharp text bleed.
+                    surface_top: 0xc8162844,
+                    surface_mid: 0xc20e1a2e,
+                    surface_bottom: 0xcc16243d,
                     rim_top: 0xfff2faff,
                     rim_mid: 0xffffffff,
                     rim_bottom: 0xff8ed8ff,
@@ -255,9 +255,9 @@ impl MaterialFamily {
                     prism_magnetic_pull: 1.0,
                 },
                 palette: SurfacePalette {
-                    surface_top: 0xfc252126,
-                    surface_mid: 0xfc1b181d,
-                    surface_bottom: 0xfc262022,
+                    surface_top: 0xde252126,
+                    surface_mid: 0xda1b181d,
+                    surface_bottom: 0xe0262022,
                     rim_top: 0xffffede0,
                     rim_mid: 0xfff6ebe2,
                     rim_bottom: 0xffe4ccb8,

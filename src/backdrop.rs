@@ -118,8 +118,8 @@ fn gaussian(
     ink.SetSourceParameter(h!("Desktop"), source)?;
     Ok(ink)
 }
-// A low-opacity sample of the real desktop under the expanded contour. The
-// native gradient also works alone when Windows transparency is unavailable.
+// Live GPU-blurred frosted desktop sample behind every Glint pill, panel,
+// flyout, and stacked notification card ("liquid-glass like, not too much").
 pub(super) unsafe fn panel_light(scene: &Scene, dock: HWND) -> Result<CompositionEffectBrush> {
     DwmSetWindowAttribute(
         dock,
@@ -131,7 +131,7 @@ pub(super) unsafe fn panel_light(scene: &Scene, dock: HWND) -> Result<Compositio
         .comp
         .CreateHostBackdropBrush()?
         .cast::<CompositionBrush>()?;
-    gaussian(scene, &host, (20. * scene.scale).clamp(10., 40.), false)
+    gaussian(scene, &host, (15. * scene.scale).clamp(10., 30.), false)
 }
 fn blur(scene: &Scene, source: &CompositionBrush) -> Result<CompositionMaskBrush> {
     let comp = &scene.comp;

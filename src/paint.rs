@@ -717,7 +717,7 @@ impl Scene {
         body.SetSize(v(w, h))?;
         let mut mask = None;
         let skin = pill
-            .then(|| dock_shape::Pill::new(&self.comp, &node, &body, area, r))
+            .then(|| dock_shape::Pill::new(&self.comp, &node, &body, area, r, self.tint.as_ref()))
             .transpose()?
             .map(Rc::new);
         if r > 0. {
@@ -728,8 +728,16 @@ impl Scene {
                 shape.SetSize(v(w, h))?;
                 shape.SetCornerRadius(v(r, r))?;
                 body.SetClip(&self.comp.CreateGeometricClipWithGeometry(&shape)?)?;
-                mask = Some(shape);
+                mask = Some(shape.clone());
                 body.SetBrush(&nightfall::finish(&self.comp, false)?)?;
+                if let Some(brush) = &self.tint {
+                    let blur = self.comp.CreateSpriteVisual()?;
+                    blur.SetSize(v(w, h))?;
+                    blur.SetBrush(brush)?;
+                    blur.SetClip(&self.comp.CreateGeometricClipWithGeometry(&shape)?)?;
+                    blur.SetOpacity(1.)?;
+                    node.Children()?.InsertAtBottom(&blur)?;
+                }
             }
             let shadow = self.comp.CreateDropShadow()?;
             shadow.SetBlurRadius(if h > 90. { 20. } else { 10. })?;
@@ -799,6 +807,9 @@ impl Scene {
             surface,
             bounds: area,
         })
+    }
+    pub(crate) fn glass_blur(&self) -> Option<&CompositionEffectBrush> {
+        self.tint.as_ref()
     }
     pub fn surface_brush(&self, l: &Layer) -> Result<CompositionSurfaceBrush> {
         let brush = self.comp.CreateSurfaceBrushWithSurface(&l.surface)?;

@@ -233,6 +233,8 @@ impl IGeometrySource2DInterop_Impl for Outline_Impl {
 
 pub(super) struct Pill {
     path: RefCell<CompositionPathGeometry>,
+    blur_visual: Option<SpriteVisual>,
+    blur_clip: RefCell<Option<CompositionGeometricClip>>,
     art: ShapeVisual,
     compact: SpriteVisual,
     fill: CompositionSpriteShape,
@@ -254,6 +256,7 @@ impl Pill {
         compact: &SpriteVisual,
         area: Box2,
         radius: f32,
+        blur_brush: Option<&CompositionEffectBrush>,
     ) -> Result<Self> {
         let path = comp.CreatePathGeometry()?;
         let profile = Profile {
@@ -265,6 +268,21 @@ impl Pill {
             panel: None,
         };
         path.SetPath(&profile.outline().path()?)?;
+
+        // True frosted Liquid Glass backdrop visual clipped strictly to the live
+        // morphing pill/panel path and inserted BELOW `art` so `fill` tints over
+        // 100%-opaque Gaussian-blurred desktop pixels (zero sharp text bleed).
+        let (blur_visual, blur_clip) = if let Some(brush) = blur_brush {
+            let clip = comp.CreateGeometricClipWithGeometry(&path)?;
+            let vis = comp.CreateSpriteVisual()?;
+            vis.SetClip(&clip)?;
+            vis.SetBrush(brush)?;
+            vis.SetOpacity(1.)?;
+            (Some(vis), Some(clip))
+        } else {
+            (None, None)
+        };
+
         let art = comp.CreateShapeVisual()?;
         let fill = comp.CreateSpriteShapeWithGeometry(&path)?;
         fill.SetFillBrush(&nightfall::finish(comp, false)?)?;
@@ -300,8 +318,13 @@ impl Pill {
         art_kids.InsertAtTop(&glow_visual)?;
         art_kids.InsertAtTop(&rim_visual)?;
         parent.Children()?.InsertAtBottom(&art)?;
+        if let Some(vis) = &blur_visual {
+            parent.Children()?.InsertAtBottom(vis)?;
+        }
         let pill = Self {
             path: RefCell::new(path),
+            blur_visual,
+            blur_clip: RefCell::new(blur_clip),
             art,
             compact: compact.clone(),
             fill,
@@ -343,6 +366,13 @@ impl Pill {
         }
         let area = b(left, top, right - left, p.h + 3. - top);
         if area != old {
+            if let Some(vis) = &self.blur_visual {
+                vis.SetOffset(xyz(left, top, 0.))?;
+                vis.SetSize(v(area.w, area.h))?;
+            }
+            if let Some(clip) = self.blur_clip.borrow().as_ref() {
+                clip.SetOffset(v(-left, -top))?;
+            }
             self.art.SetOffset(xyz(left, top, 0.))?;
             self.art.SetSize(v(area.w, area.h))?;
             self.fill.SetOffset(v(-left, -top))?;
@@ -373,6 +403,12 @@ impl Pill {
                 let clip = comp.CreateGeometricClipWithGeometry(&rest)?;
                 let glow_clip = comp.CreateGeometricClipWithGeometry(&rest)?;
                 glow_clip.SetOffset(v(-next_view.x, -next_view.y))?;
+                if let Some(vis) = &self.blur_visual {
+                    let bclip = comp.CreateGeometricClipWithGeometry(&rest)?;
+                    bclip.SetOffset(v(-next_view.x, -next_view.y))?;
+                    vis.SetClip(&bclip)?;
+                    self.blur_clip.replace(Some(bclip));
+                }
                 self.fill.SetGeometry(&rest)?;
                 self.glow_visual.SetClip(&glow_clip)?;
                 self.glow_clip.replace(glow_clip);
@@ -533,6 +569,14 @@ impl Pill {
         tokens: &crate::theme_studio::ThemeTokens,
     ) -> Result<()> {
         let clamped = tokens.clamped();
+        if let Some(vis) = &self.blur_visual {
+            let blur_op = if clamped.optics.frost_sigma <= 0.5 {
+                0.0
+            } else {
+                1.0
+            };
+            vis.SetOpacity(blur_op)?;
+        }
         self.prism_stretch
             .set(clamped.optics.prism_velocity_stretch);
         self.fill
@@ -636,13 +680,6 @@ impl Scene {
     pub fn sheet(&self, area: Box2, r: f32) -> Result<Layer> {
         let mut layer = self.texture(area, 0., 1., None)?;
         layer.radius = r;
-        if let Some(brush) = &self.tint {
-            let light = self.comp.CreateSpriteVisual()?;
-            light.SetSize(v(area.w, area.h))?;
-            light.SetBrush(brush)?;
-            light.SetOpacity(0.135)?;
-            layer.node.Children()?.InsertAtBottom(&light)?;
-        }
         self.add_edges(&mut layer)?;
         Ok(layer)
     }

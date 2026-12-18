@@ -15,12 +15,26 @@ const ARRIVE_MS: i64 = 285;
 const RETURN_MS: i64 = 340;
 const STACK_MS: i64 = 280;
 const MAX_STACK: usize = 3;
-// Receding poses behind the front pill: (uniform scale, y offset, rest opacity).
-// Uniform scaling keeps endcaps mathematically circular while sleek ~2:1 steps
-// sit at full opacity (1.0) with progressively deeper obsidian fills so desktop
-// windows never bleed through the stacked deck.
-const STACK_POSES: [(f32, f32, f32); MAX_STACK] =
-    [(0.93, -5.5, 1.0), (0.86, -10.5, 1.0), (0.79, -15.0, 1.0)];
+// Concept C ("Airy Center-Glint Stack"): compact borderless floating midnight
+// glass plates rising above the front pill with crisp 3 DIP air gaps between
+// every tier. Each pose is `(scale_x, scale_y, dy_from_media_y, rest_opacity)`
+// anchored at `(media.w * 0.5, STACK_CARD_H)` so every bottom edge sits cleanly
+// 3 DIP above the tier below it.
+const STACK_CARD_H: f32 = 11.5;
+const STACK_POSES: [(f32, f32, f32, f32); MAX_STACK] = [
+    (0.88, 1.00, -14.5, 1.0),
+    (0.74, 0.91, -29.0, 1.0),
+    (0.60, 0.83, -42.5, 1.0),
+];
+
+pub fn stack_reach(depth: usize) -> f32 {
+    if depth == 0 {
+        return 0.;
+    }
+    let idx = depth.min(MAX_STACK) - 1;
+    let (_, sy, dy, _) = STACK_POSES[idx];
+    (-(dy + STACK_CARD_H * (1. - sy))).ceil() + 3.
+}
 const MARQUEE_APP_GAP: f32 = 6.;
 const MARQUEE_LEFT_FADE: f32 = 14.;
 const MARQUEE_RIGHT_FADE: f32 = 16.;
@@ -201,28 +215,69 @@ fn compact(c: &Canvas, n: &Notice, draw_title: bool) {
 fn paint_stack_card(c: &Canvas, n: &Notice, slot: usize) {
     let a = b(0., 0., c.w, c.h);
     let timer = n.id.is_none();
-    // 100% opaque progressively deeper Nightfall obsidian fills erase `Scene::paint`'s
-    // automatic 1px `dock_shape::EDGE` border and block background window bleed-through.
-    let (stops, rim, sheen): (&[(f32, u32)], u32, u32) = match slot {
+    let top_r = match slot {
+        0 => 9.5,
+        1 => 9.0,
+        _ => 8.5,
+    };
+    // Borderless translucent midnight-glass plate fading gently toward its bottom
+    // edge so the 3 DIP air gap stays airy and free of side or corner outlines.
+    let (body_stops, bloom_col, glint_peak, glint_mid, glint_soft): (
+        &[(f32, u32)],
+        u32,
+        u32,
+        u32,
+        u32,
+    ) = match slot {
         0 => (
-            &[(0., 0xff151e30), (0.58, 0xff0f1522), (1., 0xff191827)],
-            0x1fdeeeff,
-            if timer { 0x18ffb857 } else { 0x1674bcff },
+            &[(0.00, 0xe0192438), (0.55, 0xc8121a2a), (1.00, 0x7c0c121e)],
+            if timer { 0x26ffc56e } else { 0x2884ceff },
+            if timer { 0xe0ffe8be } else { 0xe6eaf8ff },
+            if timer { 0x5effcc7a } else { 0x628cd4ff },
+            if timer { 0x16ffb857 } else { 0x186bb6ff },
         ),
         1 => (
-            &[(0., 0xff111827), (0.58, 0xff0c111c), (1., 0xff141421)],
-            0x15deeeff,
-            if timer { 0x10ffb857 } else { 0x0e74bcff },
+            &[(0.00, 0xb8172134), (0.55, 0x98101826), (1.00, 0x520b101b)],
+            if timer { 0x1dffc56e } else { 0x2084ceff },
+            if timer { 0xc0ffe4b4 } else { 0xc8dff4ff },
+            if timer { 0x48ffc670 } else { 0x4c82ccff },
+            if timer { 0x10ffb857 } else { 0x1266b0ff },
         ),
         _ => (
-            &[(0., 0xff0d121e), (0.58, 0xff090d16), (1., 0xff10101b)],
-            0x0ddeeeff,
-            if timer { 0x08ffb857 } else { 0x0874bcff },
+            &[(0.00, 0x86151e30), (0.55, 0x680e1523), (1.00, 0x32090e18)],
+            if timer { 0x14ffc56e } else { 0x1684ceff },
+            if timer { 0x96ffdfaa } else { 0xa0d4f0ff },
+            if timer { 0x34ffbe64 } else { 0x3878c4ff },
+            if timer { 0x0affb857 } else { 0x0c5ea8ff },
         ),
     };
-    c.gradient(a, 21., stops);
-    c.reflection(a, 21., (c.w * 0.5, 2.), (c.w * 0.42, 14.), sheen);
-    c.border(inset(a, 0.375), 20.625, rim, 0.75);
+    c.top_rounded_gradient(a, top_r, 2.0, body_stops);
+    // Soft radial aurora kiss tucked right below the center crown highlight.
+    c.reflection(
+        a,
+        top_r,
+        (c.w * 0.5, 0.5),
+        (c.w * 0.30, c.h * 0.92),
+        bloom_col,
+    );
+    // Signature Concept C center-only luminous specular glint along the flat top
+    // crown — asymptotically fades to 0% alpha before reaching either rounded end.
+    let glint_pad = (top_r + 10.).min(c.w * 0.22);
+    let glint_w = (c.w - glint_pad * 2.).max(12.);
+    let zero = glint_peak & 0x00ff_ffff;
+    c.h_gradient(
+        b(glint_pad, 0.25, glint_w, 1.2),
+        0.6,
+        &[
+            (0.00, zero),
+            (0.16, glint_soft),
+            (0.34, glint_mid),
+            (0.50, glint_peak),
+            (0.66, glint_mid),
+            (0.84, glint_soft),
+            (1.00, zero),
+        ],
+    );
 }
 
 pub fn detail(c: &Canvas, n: &Notice, a: Box2, h: &mut ui::Hits) {
@@ -403,16 +458,15 @@ impl Marquee {
 fn animate_stack_pose(
     scene: &Scene,
     card: &mut Layer,
-    x: f32,
-    y: f32,
-    scale: f32,
+    pos: (f32, f32),
+    scale: (f32, f32),
     opacity: f32,
     animate: bool,
 ) -> Result<()> {
-    card.bounds.x = x;
-    card.bounds.y = y;
-    let to_pos = v3(x, y, 0.);
-    let to_scale = v3(scale, scale, 1.);
+    card.bounds.x = pos.0;
+    card.bounds.y = pos.1;
+    let to_pos = v3(pos.0, pos.1, 0.);
+    let to_scale = v3(scale.0, scale.1, 1.);
     if !animate || !scene.motion {
         for prop in [h!("Offset"), h!("Scale"), h!("Opacity")] {
             card.node.StopAnimation(prop)?;
@@ -574,7 +628,8 @@ impl View {
         mut card: Layer,
         x: f32,
         y: f32,
-        scale: f32,
+        scale_x: f32,
+        scale_y: f32,
         animate: bool,
     ) -> Result<()> {
         if let Some(old) = self.outgoing_stack.take() {
@@ -584,18 +639,34 @@ impl View {
             self.scene.remove(&card);
             return Ok(());
         }
-        animate_stack_pose(&self.scene, &mut card, x, y, scale, 0., true)?;
+        animate_stack_pose(&self.scene, &mut card, (x, y), (scale_x, scale_y), 0., true)?;
         self.outgoing_stack = Some(card);
         self.timer(CLEAR, STACK_MS.max(ARRIVE_MS) as u32 + 36);
         Ok(())
     }
 
-    fn spawn_stack_card(&self, media: Box2, scale: f32, dy: f32, opacity: f32) -> Result<Layer> {
-        let mut card = self
-            .scene
-            .layer(b(media.x, media.y + dy, media.w, media.h), 21.)?;
-        card.node.SetCenterPoint(v3(media.w * 0.5, 0., 0.))?;
-        card.node.SetScale(v3(scale, scale, 1.))?;
+    fn spawn_stack_card(
+        &self,
+        media: Box2,
+        scale_x: f32,
+        scale_y: f32,
+        dy: f32,
+        opacity: f32,
+    ) -> Result<Layer> {
+        // Use a single borderless surface visual (no `dock_shape::EDGE` rim or
+        // shadow box) so the spaced Concept C glass plates have zero side outlines.
+        let mut card = self.scene.detached_surface(
+            b(media.x, media.y + dy, media.w, STACK_CARD_H),
+            self.scene.scale,
+        )?;
+        self.media
+            .node
+            .Parent()?
+            .Children()?
+            .InsertBelow(&card.node, &self.media.node)?;
+        card.node
+            .SetCenterPoint(v3(media.w * 0.5, STACK_CARD_H, 0.))?;
+        card.node.SetScale(v3(scale_x, scale_y, 1.))?;
         card.node.SetOpacity(opacity)?;
         card.bounds.x = media.x;
         card.bounds.y = media.y + dy;
@@ -637,7 +708,7 @@ impl View {
                 && self.notice_stack.len() == 1
             {
                 let promoted = self.notice_stack.remove(0);
-                self.retire_stack_card(promoted, media.x, media.y, 1., true)?;
+                self.retire_stack_card(promoted, media.x, media.y - 2., 0.94, 0.65, true)?;
             } else {
                 self.clear_notice_stack();
             }
@@ -647,23 +718,22 @@ impl View {
         let resized = self
             .notice_stack
             .iter()
-            .any(|c| (c.bounds.w - media.w).abs() > 0.5 || (c.bounds.h - media.h).abs() > 0.5);
+            .any(|c| (c.bounds.w - media.w).abs() > 0.5 || (c.bounds.h - STACK_CARD_H).abs() > 0.5);
         if resized {
             self.clear_notice_stack();
         }
 
         match shift {
             StackShift::PushBack if animate && !resized && self.scene.motion => {
-                // Insert the displaced front alert at slot 0 starting from the
-                // front pill's exact pose so every existing card glides backward.
-                let start_op = if visible { 1. } else { 0. };
-                let card = self.spawn_stack_card(media, 1., 0., start_op)?;
+                // Insert the displaced alert tucked just behind the front pill's
+                // top crown so every card rises fluidly into its spaced glass tier.
+                let card = self.spawn_stack_card(media, 0.94, 0.65, -2., 0.)?;
                 self.notice_stack.insert(0, card);
                 if self.notice_stack.len() > want {
                     let evicted: Vec<_> = self.notice_stack.drain(want..).collect();
                     let mut iter = evicted.into_iter();
                     if let Some(first) = iter.next() {
-                        self.retire_stack_card(first, media.x, media.y - 19.5, 0.73, visible)?;
+                        self.retire_stack_card(first, media.x, media.y - 54., 0.48, 0.72, visible)?;
                     }
                     for old in iter {
                         self.scene.remove(&old);
@@ -671,11 +741,11 @@ impl View {
                 }
             }
             StackShift::PopForward if animate && !resized && self.scene.motion => {
-                // Slot 0 promoted to the front pill; glide it forward into media
-                // while shifting remaining stack cards smoothly forward.
+                // Slot 0 promoted to the front pill; glide it smoothly down into
+                // the front pill while remaining spaced tiers step forward.
                 if !self.notice_stack.is_empty() {
                     let promoted = self.notice_stack.remove(0);
-                    self.retire_stack_card(promoted, media.x, media.y, 1., visible)?;
+                    self.retire_stack_card(promoted, media.x, media.y - 2., 0.94, 0.65, visible)?;
                 }
                 if self.notice_stack.len() > want {
                     for old in self.notice_stack.drain(want..) {
@@ -683,7 +753,7 @@ impl View {
                     }
                 }
                 while self.notice_stack.len() < want {
-                    let card = self.spawn_stack_card(media, 0.73, -19.5, 0.)?;
+                    let card = self.spawn_stack_card(media, 0.48, 0.72, -54., 0.)?;
                     self.notice_stack.push(card);
                 }
             }
@@ -695,13 +765,13 @@ impl View {
                 }
                 while self.notice_stack.len() < want {
                     let slot = self.notice_stack.len();
-                    let (sc, dy, op) = STACK_POSES[slot];
-                    let (init_sc, init_dy, init_op) = if animate && self.scene.motion {
-                        (sc - 0.05, dy - 6., 0.)
+                    let (sx, sy, dy, op) = STACK_POSES[slot];
+                    let (init_sx, init_sy, init_dy, init_op) = if animate && self.scene.motion {
+                        (sx - 0.06, sy * 0.85, dy - 7., 0.)
                     } else {
-                        (sc, dy, if visible { op } else { 0. })
+                        (sx, sy, dy, if visible { op } else { 0. })
                     };
-                    let card = self.spawn_stack_card(media, init_sc, init_dy, init_op)?;
+                    let card = self.spawn_stack_card(media, init_sx, init_sy, init_dy, init_op)?;
                     self.notice_stack.push(card);
                 }
             }
@@ -727,13 +797,12 @@ impl View {
         }
 
         for (i, card) in self.notice_stack.iter_mut().enumerate() {
-            let (sc, dy, op) = STACK_POSES[i];
+            let (sx, sy, dy, op) = STACK_POSES[i];
             animate_stack_pose(
                 &self.scene,
                 card,
-                media.x,
-                media.y + dy,
-                sc,
+                (media.x, media.y + dy),
+                (sx, sy),
                 if visible { op } else { 0. },
                 animate,
             )?;
@@ -752,7 +821,7 @@ impl View {
 
     pub(crate) fn place_notice_stack(&mut self, media: Box2, duration: i64) -> Result<()> {
         for (i, card) in self.notice_stack.iter_mut().enumerate() {
-            let (_, dy, _) = STACK_POSES[i.min(MAX_STACK - 1)];
+            let (_, _, dy, _) = STACK_POSES[i.min(MAX_STACK - 1)];
             self.scene.slide(card, media.x, media.y + dy, duration)?;
         }
         Ok(())
@@ -760,7 +829,7 @@ impl View {
 
     pub(crate) fn show_notice_stack(&mut self, visible: bool, duration: i64) -> Result<()> {
         for (i, card) in self.notice_stack.iter().enumerate() {
-            let (_, _, op) = STACK_POSES[i.min(MAX_STACK - 1)];
+            let (_, _, _, op) = STACK_POSES[i.min(MAX_STACK - 1)];
             let target = if visible { op } else { 0. };
             if duration == 0 || !self.scene.motion {
                 card.node.StopAnimation(h!("Opacity"))?;
@@ -1205,15 +1274,26 @@ mod tests {
             prev_r = v;
         }
 
-        // Stack poses shrink uniformly, step up sleekly within 16 DIPs, and stay 100% opaque at rest.
-        for &(sc, dy, op) in &STACK_POSES {
+        // Concept C airy floating cards narrow monotonically and maintain crisp
+        // >= 2.5 DIP transparent air gaps between every tier (zero colliding outlines).
+        let mut prev_top = 0.0f32;
+        for (idx, &(sx, sy, dy, op)) in STACK_POSES.iter().enumerate() {
             assert_eq!(op, 1.0);
-            assert!((-16.0..0.0).contains(&dy));
-            assert!((0.75..1.0).contains(&sc));
+            assert!((0.55..0.95).contains(&sx));
+            assert!((0.75..=1.0).contains(&sy));
+            let bottom = dy + STACK_CARD_H;
+            let top = dy + STACK_CARD_H * (1. - sy);
+            assert!(
+                prev_top - bottom >= 2.5,
+                "slot {idx} air gap too small: prev_top={prev_top}, bottom={bottom}"
+            );
+            prev_top = top;
         }
         for pair in STACK_POSES.windows(2) {
             assert!(pair[0].0 > pair[1].0);
-            assert!(pair[0].1 > pair[1].1);
+            assert!(pair[0].2 > pair[1].2);
         }
+        assert_eq!(stack_reach(0), 0.);
+        assert!(stack_reach(3) >= 40. && stack_reach(3) <= 48.);
     }
 }

@@ -1350,6 +1350,105 @@ impl Canvas<'_> {
             }
         }
     }
+    /// Horizontal linear gradient filled into a rounded rectangle (used for
+    /// edge-fading specular top glints).
+    pub fn h_gradient(&self, a: Box2, r: f32, stops: &[(f32, u32)]) {
+        unsafe {
+            if let Ok(coll) = self.stops(stops) {
+                let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                    startPoint: v(a.x, a.y),
+                    endPoint: v(a.x + a.w, a.y),
+                };
+                if let Ok(br) = self.rt.CreateLinearGradientBrush(&props, None, &coll) {
+                    self.rt.FillRoundedRectangle(&a.rounded(r), &br);
+                }
+            }
+        }
+    }
+    /// Top-rounded floating glass plate (rounded top corners, softly squared
+    /// bottom corners) filled with a vertical linear gradient and zero border.
+    pub fn top_rounded_gradient(&self, a: Box2, top_r: f32, bot_r: f32, stops: &[(f32, u32)]) {
+        let rt_r = top_r.clamp(0., (a.w * 0.5).min(a.h));
+        let rb_r = bot_r.clamp(0., (a.w * 0.5).min((a.h - rt_r).max(0.)));
+        unsafe {
+            let Ok(factory) = self.rt.GetFactory() else {
+                return;
+            };
+            let Ok(path) = factory.CreatePathGeometry() else {
+                return;
+            };
+            let Ok(sink) = path.Open() else {
+                return;
+            };
+            let (l, t, r, bot) = (a.x, a.y, a.x + a.w, a.y + a.h);
+            sink.BeginFigure(v(l + rt_r, t), D2D1_FIGURE_BEGIN_FILLED);
+            sink.AddLine(v(r - rt_r, t));
+            if rt_r > 0. {
+                sink.AddArc(&D2D1_ARC_SEGMENT {
+                    point: v(r, t + rt_r),
+                    size: D2D_SIZE_F {
+                        width: rt_r,
+                        height: rt_r,
+                    },
+                    rotationAngle: 0.,
+                    sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                    arcSize: D2D1_ARC_SIZE_SMALL,
+                });
+            }
+            sink.AddLine(v(r, bot - rb_r));
+            if rb_r > 0. {
+                sink.AddArc(&D2D1_ARC_SEGMENT {
+                    point: v(r - rb_r, bot),
+                    size: D2D_SIZE_F {
+                        width: rb_r,
+                        height: rb_r,
+                    },
+                    rotationAngle: 0.,
+                    sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                    arcSize: D2D1_ARC_SIZE_SMALL,
+                });
+            }
+            sink.AddLine(v(l + rb_r, bot));
+            if rb_r > 0. {
+                sink.AddArc(&D2D1_ARC_SEGMENT {
+                    point: v(l, bot - rb_r),
+                    size: D2D_SIZE_F {
+                        width: rb_r,
+                        height: rb_r,
+                    },
+                    rotationAngle: 0.,
+                    sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                    arcSize: D2D1_ARC_SIZE_SMALL,
+                });
+            }
+            sink.AddLine(v(l, t + rt_r));
+            if rt_r > 0. {
+                sink.AddArc(&D2D1_ARC_SEGMENT {
+                    point: v(l + rt_r, t),
+                    size: D2D_SIZE_F {
+                        width: rt_r,
+                        height: rt_r,
+                    },
+                    rotationAngle: 0.,
+                    sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                    arcSize: D2D1_ARC_SIZE_SMALL,
+                });
+            }
+            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+            if sink.Close().is_err() {
+                return;
+            }
+            if let Ok(coll) = self.stops(stops) {
+                let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                    startPoint: v(a.x, a.y),
+                    endPoint: v(a.x, a.y + a.h),
+                };
+                if let Ok(br) = self.rt.CreateLinearGradientBrush(&props, None, &coll) {
+                    self.rt.FillGeometry(&path, &br, None);
+                }
+            }
+        }
+    }
     /// A radial color accent clipped to a rounded rectangle.
     pub fn reflection(&self, a: Box2, r: f32, at: (f32, f32), extent: (f32, f32), col: u32) {
         let fade = col & 0x00ff_ffff;

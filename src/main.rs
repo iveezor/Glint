@@ -742,7 +742,13 @@ impl View {
         };
         HIT.with_borrow_mut(|z| *z = (scale, hit));
         if self.notice_stack_depth() > 0 && self.panel.is_none() {
-            areas.push(b(l.media.x, l.media.y - 24., l.media.w, l.media.h + 24.));
+            let reach = banner::stack_reach(self.notice_stack_depth());
+            areas.push(b(
+                l.media.x,
+                l.media.y - reach,
+                l.media.w,
+                l.media.h + reach,
+            ));
         }
         if let Some(p) = &self.peek {
             // The compositor can paint anywhere along this path. Only the
@@ -4376,7 +4382,7 @@ impl App {
         };
         let x = (p.x - s.r.left) as f32 / s.scale;
         let stack_lift = if self.v.panel.is_none() {
-            self.v.notice_stack_depth() as f32 * 7.
+            banner::stack_reach(self.v.notice_stack_depth())
         } else {
             0.
         };

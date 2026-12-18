@@ -122,8 +122,7 @@ impl HardwareProfile {
         max_refresh_hz: u32,
         power: PowerState,
     ) -> PerfTier {
-        let low_battery = !power.on_ac_power
-            && power.battery_percent.is_some_and(|pct| pct <= 25);
+        let low_battery = !power.on_ac_power && power.battery_percent.is_some_and(|pct| pct <= 25);
         if power.battery_saver || low_battery || logical_cpus <= 4 || total_ram_mb <= 8_192 {
             PerfTier::LowSpec
         } else if power.on_ac_power
@@ -390,8 +389,12 @@ pub enum YieldReason {
     ExclusiveD3dFullscreen,
     SystemBusy,
     PresentationMode,
-    BorderlessFullscreen { process: String },
-    ForcedGameProfile { process: String },
+    BorderlessFullscreen {
+        process: String,
+    },
+    ForcedGameProfile {
+        process: String,
+    },
 }
 
 impl YieldReason {
@@ -498,7 +501,11 @@ impl GamingYieldEngine {
         self.perf_override.unwrap_or(self.hardware.tier)
     }
 
-    pub fn set_manual_override(&mut self, override_state: Option<bool>, now_ms: u64) -> YieldTransition {
+    pub fn set_manual_override(
+        &mut self,
+        override_state: Option<bool>,
+        now_ms: u64,
+    ) -> YieldTransition {
         self.manual_yield = override_state;
         let next = match override_state {
             Some(true) => YieldReason::ManualOverride,
@@ -521,7 +528,9 @@ impl GamingYieldEngine {
         fg: Option<&ForegroundSnapshot>,
         now_ms: u64,
     ) -> YieldTransition {
-        let proc_name = fg.map(|f| normalize_exe(&f.process_name)).unwrap_or_default();
+        let proc_name = fg
+            .map(|f| normalize_exe(&f.process_name))
+            .unwrap_or_default();
 
         // 1. Explicit manual override always wins.
         if let Some(force) = self.manual_yield {
@@ -833,7 +842,11 @@ mod tests {
 
     fn snap(proc_name: &str, borderless: bool) -> ForegroundSnapshot {
         let mon = (0, 0, 1920, 1080);
-        let win = if borderless { mon } else { (100, 100, 1280, 720) };
+        let win = if borderless {
+            mon
+        } else {
+            (100, 100, 1280, 720)
+        };
         ForegroundSnapshot {
             hwnd: 0x1234,
             process_name: proc_name.into(),
@@ -862,12 +875,30 @@ mod tests {
             battery_saver: false,
         };
 
-        assert_eq!(HardwareProfile::classify(4, 16_384, 144, ac), PerfTier::LowSpec);
-        assert_eq!(HardwareProfile::classify(8, 8_192, 144, ac), PerfTier::LowSpec);
-        assert_eq!(HardwareProfile::classify(16, 32_768, 240, saver), PerfTier::LowSpec);
-        assert_eq!(HardwareProfile::classify(16, 32_768, 240, low_batt), PerfTier::LowSpec);
-        assert_eq!(HardwareProfile::classify(8, 16_384, 60, ac), PerfTier::Balanced);
-        assert_eq!(HardwareProfile::classify(12, 32_768, 144, ac), PerfTier::HighRefresh);
+        assert_eq!(
+            HardwareProfile::classify(4, 16_384, 144, ac),
+            PerfTier::LowSpec
+        );
+        assert_eq!(
+            HardwareProfile::classify(8, 8_192, 144, ac),
+            PerfTier::LowSpec
+        );
+        assert_eq!(
+            HardwareProfile::classify(16, 32_768, 240, saver),
+            PerfTier::LowSpec
+        );
+        assert_eq!(
+            HardwareProfile::classify(16, 32_768, 240, low_batt),
+            PerfTier::LowSpec
+        );
+        assert_eq!(
+            HardwareProfile::classify(8, 16_384, 60, ac),
+            PerfTier::Balanced
+        );
+        assert_eq!(
+            HardwareProfile::classify(12, 32_768, 144, ac),
+            PerfTier::HighRefresh
+        );
 
         // Live Win32 hardware probe must return sane non-zero metrics.
         let live = HardwareProfile::detect();

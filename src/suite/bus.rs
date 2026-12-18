@@ -180,7 +180,10 @@ impl SuiteEvent {
             Self::Action(_) => DirtyFlags::DOCK,
             Self::ThemeChanged { .. } => DirtyFlags::THEME | DirtyFlags::DOCK | DirtyFlags::WIDGETS,
             Self::YieldStateChanged { .. } => {
-                DirtyFlags::GAMING_YIELD | DirtyFlags::DOCK | DirtyFlags::WIDGETS | DirtyFlags::CENTER_PILL
+                DirtyFlags::GAMING_YIELD
+                    | DirtyFlags::DOCK
+                    | DirtyFlags::WIDGETS
+                    | DirtyFlags::CENTER_PILL
             }
             Self::LiveActivity(_) | Self::LiveActivityCleared(_) => DirtyFlags::CENTER_PILL,
             Self::PrivacyStateChanged { .. } => DirtyFlags::PRIVACY_GUARD | DirtyFlags::CENTER_PILL,
@@ -337,10 +340,7 @@ impl SuiteHub {
     }
 
     pub fn snapshot(&self) -> HubSnapshot {
-        self.state
-            .read()
-            .map(|g| g.clone())
-            .unwrap_or_default()
+        self.state.read().map(|g| g.clone()).unwrap_or_default()
     }
 
     pub fn upsert_activity(&self, frame: LiveActivityFrame) -> Option<LiveActivityFrame> {
@@ -384,7 +384,12 @@ impl SuiteHub {
         }
     }
 
-    pub fn set_yield_state(&self, yielding_gpu: bool, suspend_polls: bool, held_notifications: u32) {
+    pub fn set_yield_state(
+        &self,
+        yielding_gpu: bool,
+        suspend_polls: bool,
+        held_notifications: u32,
+    ) {
         if let Ok(mut guard) = self.state.write() {
             guard.yielding_gpu = yielding_gpu;
             guard.suspend_polls = suspend_polls;
@@ -498,8 +503,8 @@ impl NamedPipeServer {
 
     /// Client helper that sends one `PipeMessage` JSON frame and returns the response line.
     pub fn send_request(pipe_name: &str, msg: &PipeMessage) -> io::Result<String> {
-        let mut payload =
-            serde_json::to_string(msg).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        let mut payload = serde_json::to_string(msg)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
         payload.push('\n');
         let wide = HSTRING::from(pipe_name);
         let mut last_err = None;
@@ -548,7 +553,9 @@ impl NamedPipeServer {
             let mut buf = vec![0u8; MAX_PIPE_FRAME_BYTES];
             let mut read = 0u32;
             let _ = unsafe { ReadFile(handle, Some(&mut buf), Some(&mut read), None) };
-            Ok(String::from_utf8_lossy(&buf[..read as usize]).trim().to_owned())
+            Ok(String::from_utf8_lossy(&buf[..read as usize])
+                .trim()
+                .to_owned())
         })();
 
         let _ = unsafe { CloseHandle(handle) };
@@ -586,8 +593,10 @@ fn serve_pipe_loop(
     // never disappears between clients (avoiding ERROR_FILE_NOT_FOUND races).
     while !stop.load(Ordering::Acquire) {
         let res = unsafe { ConnectNamedPipe(pipe, None) };
-        let connected =
-            res.is_ok() || res.err().is_some_and(|e| e.code() == ERROR_PIPE_CONNECTED.to_hresult());
+        let connected = res.is_ok()
+            || res
+                .err()
+                .is_some_and(|e| e.code() == ERROR_PIPE_CONNECTED.to_hresult());
         if stop.load(Ordering::Acquire) {
             let _ = unsafe { DisconnectNamedPipe(pipe) };
             break;

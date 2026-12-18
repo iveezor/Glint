@@ -103,7 +103,9 @@ impl MaterialFamily {
             Self::LiquidGlass => "High-refraction glass with luminous specular rim & Prism warp",
             Self::OledPureBlack => "True #000000 pixel-off surfaces with ultra-fine hairline edges",
             Self::WarmSlate => "Editorial warm graphite glass with amber-gold highlights",
-            Self::SolarAdaptive => "Smoothly shifts from Frosted Frost at noon to Nightfall at night",
+            Self::SolarAdaptive => {
+                "Smoothly shifts from Frosted Frost at noon to Nightfall at night"
+            }
         }
     }
 
@@ -321,11 +323,7 @@ impl OpticalTokens {
                 RIM_OPACITY_RANGE,
                 0.22,
             ),
-            corner_radius_scale: sanitize_clamp(
-                self.corner_radius_scale,
-                CORNER_SCALE_RANGE,
-                1.0,
-            ),
+            corner_radius_scale: sanitize_clamp(self.corner_radius_scale, CORNER_SCALE_RANGE, 1.0),
             dock_scale: sanitize_clamp(self.dock_scale, DOCK_SCALE_RANGE, 1.0),
             dock_spacing: sanitize_clamp(self.dock_spacing, DOCK_SPACING_RANGE, 9.0),
             prism_tint: self.prism_tint,
@@ -432,7 +430,11 @@ impl SurfacePalette {
             accent_danger: lerp_argb(self.accent_danger, other.accent_danger, t),
             tile_fill: lerp_argb(self.tile_fill, other.tile_fill, t),
             hover_fill: lerp_argb(self.hover_fill, other.hover_fill, t),
-            is_light: if t < 0.5 { self.is_light } else { other.is_light },
+            is_light: if t < 0.5 {
+                self.is_light
+            } else {
+                other.is_light
+            },
         }
     }
 }
@@ -571,9 +573,9 @@ pub fn surface_brush(
         tokens.surface_stops()
     };
     for (pos, argb) in stops {
-        gradient.ColorStops()?.Append(
-            &comp.CreateColorGradientStopWithOffsetAndColor(pos, comp_color(argb))?,
-        )?;
+        gradient
+            .ColorStops()?
+            .Append(&comp.CreateColorGradientStopWithOffsetAndColor(pos, comp_color(argb))?)?;
     }
     gradient.cast()
 }
@@ -938,7 +940,12 @@ impl ResponsiveMetrics {
         let (dock_pill_height, dock_gap, dock_center_pill_w, dock_height) = match compaction {
             DockCompaction::Full => (42.0, 9.0, 324.0, 64.0),
             DockCompaction::Compact => (36.0, 6.0, 264.0, 54.0),
-            DockCompaction::SplitStacked => (36.0, 6.0, (viewport_w - 2.0 * safe_margin_x).clamp(220.0, 324.0), 96.0),
+            DockCompaction::SplitStacked => (
+                36.0,
+                6.0,
+                (viewport_w - 2.0 * safe_margin_x).clamp(220.0, 324.0),
+                96.0,
+            ),
         };
 
         let usable_overlay_w = (viewport_w - 2.0 * safe_margin_x).max(240.0);
@@ -952,18 +959,26 @@ impl ResponsiveMetrics {
 
         // Fixed non-app pill footprint (clock + status + center + cpu + desk + 5 gaps).
         let fixed_wings = match compaction {
-            DockCompaction::Full => 204.0 + 130.0 + dock_center_pill_w + 110.0 + 80.0 + 5.0 * dock_gap,
-            DockCompaction::Compact => 154.0 + 112.0 + dock_center_pill_w + 96.0 + 68.0 + 5.0 * dock_gap,
+            DockCompaction::Full => {
+                204.0 + 130.0 + dock_center_pill_w + 110.0 + 80.0 + 5.0 * dock_gap
+            }
+            DockCompaction::Compact => {
+                154.0 + 112.0 + dock_center_pill_w + 96.0 + 68.0 + 5.0 * dock_gap
+            }
             // SplitStacked places the app strip cleanly on its own tier.
             DockCompaction::SplitStacked => 18.0,
         };
-        let dock_max_app_cols = (((dock_max_total_w - fixed_wings - 18.0) / 32.0).floor() as usize)
-            .clamp(4, 18);
+        let dock_max_app_cols =
+            (((dock_max_total_w - fixed_wings - 18.0) / 32.0).floor() as usize).clamp(4, 18);
 
         let clamp_pair = |ideal_w: f32, ideal_h: f32| -> (f32, f32) {
             (
-                ideal_w.min(usable_overlay_w).max(220.0_f32.min(usable_overlay_w)),
-                ideal_h.min(usable_overlay_h).max(140.0_f32.min(usable_overlay_h)),
+                ideal_w
+                    .min(usable_overlay_w)
+                    .max(220.0_f32.min(usable_overlay_w)),
+                ideal_h
+                    .min(usable_overlay_h)
+                    .max(140.0_f32.min(usable_overlay_h)),
             )
         };
 
@@ -1230,10 +1245,7 @@ fn write_atomic(path: &Path, data: &[u8]) -> Result<(), ThemeError> {
         .ok_or_else(|| ThemeError::Io("invalid target path".into()))?;
     let mut nonce = [0u8; 8];
     getrandom::fill(&mut nonce).map_err(|_| ThemeError::Io("randomness unavailable".into()))?;
-    let stem = path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("theme");
+    let stem = path.file_name().and_then(|s| s.to_str()).unwrap_or("theme");
     let tmp = parent.join(format!(
         "{stem}.{}.{:016x}.tmp",
         std::process::id(),
@@ -1274,8 +1286,18 @@ mod tests {
         assert_eq!(oled.palette.surface_mid & 0x00ff_ffff, 0);
         assert_eq!(oled.palette.surface_bottom & 0x00ff_ffff, 0);
         assert_eq!(oled.optics.frost_sigma, 0.0);
-        assert!(MaterialFamily::FrostedFrost.default_tokens().palette.is_light);
-        assert!(!MaterialFamily::NightfallObsidian.default_tokens().palette.is_light);
+        assert!(
+            MaterialFamily::FrostedFrost
+                .default_tokens()
+                .palette
+                .is_light
+        );
+        assert!(
+            !MaterialFamily::NightfallObsidian
+                .default_tokens()
+                .palette
+                .is_light
+        );
     }
 
     #[test]
@@ -1328,7 +1350,10 @@ mod tests {
 
         bad.tokens.optics.frost_sigma = 24.0;
         bad.schema_version = 99;
-        assert_eq!(bad.validate(), Err(ThemeError::UnsupportedSchemaVersion(99)));
+        assert_eq!(
+            bad.validate(),
+            Err(ThemeError::UnsupportedSchemaVersion(99))
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1354,36 +1379,134 @@ mod tests {
     #[test]
     fn responsive_metrics_guarantees_zero_overlap_across_all_8_resolution_profiles() {
         let profiles = [
-            ("1280x720@100%", 1280u32, 720u32, 96u32, ViewportClass::Compact, DockCompaction::Compact),
-            ("1366x768@100%", 1366, 768, 96, ViewportClass::Compact, DockCompaction::Compact),
-            ("1920x1080@100%", 1920, 1080, 96, ViewportClass::Standard, DockCompaction::Full),
-            ("1920x1080@125%", 1920, 1080, 120, ViewportClass::Standard, DockCompaction::Full),
-            ("2560x1440@150%", 2560, 1440, 144, ViewportClass::Standard, DockCompaction::Full),
-            ("3440x1440 Ultrawide", 3440, 1440, 96, ViewportClass::Ultrawide, DockCompaction::Full),
-            ("3840x2160@200%", 3840, 2160, 192, ViewportClass::Standard, DockCompaction::Full),
-            ("1080x1920 Portrait", 1080, 1920, 96, ViewportClass::Portrait, DockCompaction::SplitStacked),
-            ("1080x1920 Portrait@150%", 1080, 1920, 144, ViewportClass::Portrait, DockCompaction::SplitStacked),
+            (
+                "1280x720@100%",
+                1280u32,
+                720u32,
+                96u32,
+                ViewportClass::Compact,
+                DockCompaction::Compact,
+            ),
+            (
+                "1366x768@100%",
+                1366,
+                768,
+                96,
+                ViewportClass::Compact,
+                DockCompaction::Compact,
+            ),
+            (
+                "1920x1080@100%",
+                1920,
+                1080,
+                96,
+                ViewportClass::Standard,
+                DockCompaction::Full,
+            ),
+            (
+                "1920x1080@125%",
+                1920,
+                1080,
+                120,
+                ViewportClass::Standard,
+                DockCompaction::Full,
+            ),
+            (
+                "2560x1440@150%",
+                2560,
+                1440,
+                144,
+                ViewportClass::Standard,
+                DockCompaction::Full,
+            ),
+            (
+                "3440x1440 Ultrawide",
+                3440,
+                1440,
+                96,
+                ViewportClass::Ultrawide,
+                DockCompaction::Full,
+            ),
+            (
+                "3840x2160@200%",
+                3840,
+                2160,
+                192,
+                ViewportClass::Standard,
+                DockCompaction::Full,
+            ),
+            (
+                "1080x1920 Portrait",
+                1080,
+                1920,
+                96,
+                ViewportClass::Portrait,
+                DockCompaction::SplitStacked,
+            ),
+            (
+                "1080x1920 Portrait@150%",
+                1080,
+                1920,
+                144,
+                ViewportClass::Portrait,
+                DockCompaction::SplitStacked,
+            ),
         ];
 
         for (label, w, h, dpi, expected_class, expected_compaction) in profiles {
             let m = ResponsiveMetrics::for_viewport(w, h, dpi);
             assert_eq!(m.class, expected_class, "{label}");
             assert_eq!(m.compaction, expected_compaction, "{label}");
-            assert!(m.dock_max_total_w <= m.viewport_w - 2.0 * m.safe_margin_x + 0.01, "{label}");
+            assert!(
+                m.dock_max_total_w <= m.viewport_w - 2.0 * m.safe_margin_x + 0.01,
+                "{label}"
+            );
             assert!(m.dock_max_app_cols >= 4, "{label}");
 
             let dock = m.dock_band();
-            assert!(dock.x >= 0.0 && dock.x + dock.w <= m.viewport_w + 0.01, "{label}");
-            assert!(dock.y >= 0.0 && dock.y + dock.h <= m.viewport_h + 0.01, "{label}");
+            assert!(
+                dock.x >= 0.0 && dock.x + dock.w <= m.viewport_w + 0.01,
+                "{label}"
+            );
+            assert!(
+                dock.y >= 0.0 && dock.y + dock.h <= m.viewport_h + 0.01,
+                "{label}"
+            );
 
             for (name, rect) in [
                 ("palette", m.centered_overlay(m.palette_w, m.palette_max_h)),
-                ("clipboard", m.dock_anchored_panel(m.clipboard_strip_w, m.clipboard_strip_h, m.viewport_w * 0.5)),
-                ("audio", m.dock_anchored_panel(m.audio_panel_w, m.audio_panel_max_h, m.viewport_w * 0.15)),
-                ("quick_look", m.centered_overlay(m.quick_look_w, m.quick_look_h)),
-                ("studio", m.centered_overlay(m.studio_panel_w, m.studio_panel_h)),
-                ("popup_left", m.dock_anchored_panel(m.popup_card_w, m.popup_card_max_h, 0.0)),
-                ("popup_right", m.dock_anchored_panel(m.popup_card_w, m.popup_card_max_h, m.viewport_w)),
+                (
+                    "clipboard",
+                    m.dock_anchored_panel(
+                        m.clipboard_strip_w,
+                        m.clipboard_strip_h,
+                        m.viewport_w * 0.5,
+                    ),
+                ),
+                (
+                    "audio",
+                    m.dock_anchored_panel(
+                        m.audio_panel_w,
+                        m.audio_panel_max_h,
+                        m.viewport_w * 0.15,
+                    ),
+                ),
+                (
+                    "quick_look",
+                    m.centered_overlay(m.quick_look_w, m.quick_look_h),
+                ),
+                (
+                    "studio",
+                    m.centered_overlay(m.studio_panel_w, m.studio_panel_h),
+                ),
+                (
+                    "popup_left",
+                    m.dock_anchored_panel(m.popup_card_w, m.popup_card_max_h, 0.0),
+                ),
+                (
+                    "popup_right",
+                    m.dock_anchored_panel(m.popup_card_w, m.popup_card_max_h, m.viewport_w),
+                ),
                 ("oversized_stress", m.centered_overlay(4000.0, 4000.0)),
             ] {
                 assert!(
@@ -1404,7 +1527,10 @@ mod tests {
                 scaled.studio_panel_h,
                 scaled.viewport_w * 0.5,
             );
-            assert!(scaled.is_non_overlapping(card), "{label} scaled studio overlapped");
+            assert!(
+                scaled.is_non_overlapping(card),
+                "{label} scaled studio overlapped"
+            );
         }
     }
 }

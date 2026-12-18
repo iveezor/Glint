@@ -22,9 +22,9 @@ const MAX_STACK: usize = 3;
 // 3 DIP above the tier below it.
 const STACK_CARD_H: f32 = 11.5;
 const STACK_POSES: [(f32, f32, f32, f32); MAX_STACK] = [
-    (0.88, 1.00, -14.5, 1.0),
-    (0.74, 0.91, -29.0, 1.0),
-    (0.60, 0.83, -42.5, 1.0),
+    (0.88, 1.00, -14.5, 0.70), // 30% transparent
+    (0.74, 0.91, -29.0, 0.40), // 60% transparent
+    (0.60, 0.83, -42.5, 0.15), // 85% transparent
 ];
 
 pub fn stack_reach(depth: usize) -> f32 {
@@ -195,7 +195,7 @@ fn compact(c: &Canvas, n: &Notice, draw_title: bool) {
         (85., 53.),
         if timer { 0x2dffb857 } else { 0x295ba4ff },
     );
-    mark(c, n, b(9., 7., 28., 28.));
+    mark(c, n, b(8., 6., 30., 30.));
     let app_width = c.label_width(&n.app, 14).ceil().clamp(21., 95.) + 2.;
     c.bold(&n.app, b(46., 0., app_width, 41.), 14, WHITE);
     if draw_title {
@@ -220,61 +220,38 @@ fn paint_stack_card(c: &Canvas, n: &Notice, slot: usize) {
         1 => 9.0,
         _ => 8.5,
     };
-    // Borderless translucent midnight-glass plate fading gently toward its bottom
-    // edge so the 3 DIP air gap stays airy and free of side or corner outlines.
-    let (body_stops, bloom_col, glint_peak, glint_mid, glint_soft): (
-        &[(f32, u32)],
-        u32,
-        u32,
-        u32,
-        u32,
-    ) = match slot {
-        0 => (
-            &[(0.00, 0xe0192438), (0.55, 0xc8121a2a), (1.00, 0x7c0c121e)],
-            if timer { 0x26ffc56e } else { 0x2884ceff },
-            if timer { 0xe0ffe8be } else { 0xe6eaf8ff },
-            if timer { 0x5effcc7a } else { 0x628cd4ff },
-            if timer { 0x16ffb857 } else { 0x186bb6ff },
-        ),
-        1 => (
-            &[(0.00, 0xb8172134), (0.55, 0x98101826), (1.00, 0x520b101b)],
-            if timer { 0x1dffc56e } else { 0x2084ceff },
-            if timer { 0xc0ffe4b4 } else { 0xc8dff4ff },
-            if timer { 0x48ffc670 } else { 0x4c82ccff },
-            if timer { 0x10ffb857 } else { 0x1266b0ff },
-        ),
-        _ => (
-            &[(0.00, 0x86151e30), (0.55, 0x680e1523), (1.00, 0x32090e18)],
-            if timer { 0x14ffc56e } else { 0x1684ceff },
-            if timer { 0x96ffdfaa } else { 0xa0d4f0ff },
-            if timer { 0x34ffbe64 } else { 0x3878c4ff },
-            if timer { 0x0affb857 } else { 0x0c5ea8ff },
-        ),
+    // Uniform dark obsidian plate; overall transparency (30% / 60% / 85%) is
+    // driven cleanly by each card's Composition node opacity in `STACK_POSES`.
+    let body_stops: &[(f32, u32)] = &[(0.00, 0xf2161f30), (0.58, 0xe4101725), (1.00, 0xaa0b101b)];
+    let (bloom_col, glint_peak, glint_mid, glint_soft) = if timer {
+        (0x0cffbe66, 0x32ffe2b2, 0x16f0bc68, 0x06d09c50)
+    } else {
+        (0x0c78b8ff, 0x32c2dfff, 0x1680b8ec, 0x066098cc)
     };
     c.top_rounded_gradient(a, top_r, 2.0, body_stops);
-    // Soft radial aurora kiss tucked right below the center crown highlight.
+    // Whisper-soft ambient crown sheen (toned down so the front alert owns focus).
     c.reflection(
         a,
         top_r,
         (c.w * 0.5, 0.5),
-        (c.w * 0.30, c.h * 0.92),
+        (c.w * 0.28, c.h * 0.85),
         bloom_col,
     );
-    // Signature Concept C center-only luminous specular glint along the flat top
-    // crown — asymptotically fades to 0% alpha before reaching either rounded end.
-    let glint_pad = (top_r + 10.).min(c.w * 0.22);
+    // Subtle center-only top crown glint fading asymptotically to 0% before the
+    // rounded ends (no harsh glare, no side/corner outlines).
+    let glint_pad = (top_r + 12.).min(c.w * 0.24);
     let glint_w = (c.w - glint_pad * 2.).max(12.);
     let zero = glint_peak & 0x00ff_ffff;
     c.h_gradient(
-        b(glint_pad, 0.25, glint_w, 1.2),
-        0.6,
+        b(glint_pad, 0.25, glint_w, 1.0),
+        0.5,
         &[
             (0.00, zero),
-            (0.16, glint_soft),
-            (0.34, glint_mid),
+            (0.18, glint_soft),
+            (0.36, glint_mid),
             (0.50, glint_peak),
-            (0.66, glint_mid),
-            (0.84, glint_soft),
+            (0.64, glint_mid),
+            (0.82, glint_soft),
             (1.00, zero),
         ],
     );
@@ -843,13 +820,17 @@ impl View {
 }
 
 fn resolve_logo(s: &State, n: &mut Notice) {
-    if n.logo.w == 0 && n.id.is_some() {
+    if n.id.is_some() {
+        // Prefer the full-color installed app icon (matching the dock, e.g. WhatsApp's
+        // vibrant full-bleed icon) over UWP GetLogo's tiny padded outline badge.
         if let Some(source) = s
             .apps
             .iter()
             .find(|a| a.name.eq_ignore_ascii_case(&n.app) && a.image.w > 0)
         {
             n.logo = source.image.clone();
+        } else if n.logo.w > 0 {
+            n.logo = n.logo.clone().icon_ready(64);
         }
     }
 }
@@ -1274,11 +1255,13 @@ mod tests {
             prev_r = v;
         }
 
-        // Concept C airy floating cards narrow monotonically and maintain crisp
-        // >= 2.5 DIP transparent air gaps between every tier (zero colliding outlines).
+        // Concept C airy floating cards narrow monotonically, fade through exact
+        // 30% / 60% / 85% transparency (0.70 / 0.40 / 0.15 opacity), and keep
+        // crisp >= 2.5 DIP transparent air gaps between every tier.
+        let expected_op = [0.70f32, 0.40, 0.15];
         let mut prev_top = 0.0f32;
         for (idx, &(sx, sy, dy, op)) in STACK_POSES.iter().enumerate() {
-            assert_eq!(op, 1.0);
+            assert!((op - expected_op[idx]).abs() < 0.001);
             assert!((0.55..0.95).contains(&sx));
             assert!((0.75..=1.0).contains(&sy));
             let bottom = dy + STACK_CARD_H;

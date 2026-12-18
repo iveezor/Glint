@@ -119,7 +119,8 @@ fn gaussian(
     Ok(ink)
 }
 // Live GPU-blurred frosted desktop sample behind every Glint pill, panel,
-// flyout, and stacked notification card ("liquid-glass like, not too much").
+// flyout, and stacked notification card ("liquid-glass like, not too much":
+// 7.5 DIP sigma blurs text completely while preserving faint shapes & color).
 pub(super) unsafe fn panel_light(scene: &Scene, dock: HWND) -> Result<CompositionEffectBrush> {
     DwmSetWindowAttribute(
         dock,
@@ -131,7 +132,7 @@ pub(super) unsafe fn panel_light(scene: &Scene, dock: HWND) -> Result<Compositio
         .comp
         .CreateHostBackdropBrush()?
         .cast::<CompositionBrush>()?;
-    gaussian(scene, &host, (15. * scene.scale).clamp(10., 30.), false)
+    gaussian(scene, &host, (7.5 * scene.scale).clamp(5.5, 16.), false)
 }
 fn blur(scene: &Scene, source: &CompositionBrush) -> Result<CompositionMaskBrush> {
     let comp = &scene.comp;

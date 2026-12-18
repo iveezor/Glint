@@ -220,9 +220,9 @@ fn paint_stack_card(c: &Canvas, n: &Notice, slot: usize) {
         1 => 9.0,
         _ => 8.5,
     };
-    // Uniform dark obsidian plate; overall transparency (30% / 60% / 85%) is
-    // driven cleanly by each card's Composition node opacity in `STACK_POSES`.
-    let body_stops: &[(f32, u32)] = &[(0.00, 0xf2161f30), (0.58, 0xe4101725), (1.00, 0xaa0b101b)];
+    // Translucent midnight glass over live 7.5 DIP HostBackdrop Gaussian blur;
+    // overall depth fade (30% / 60% / 85% transparent) is driven by node opacity.
+    let body_stops: &[(f32, u32)] = &[(0.00, 0x94161f30), (0.58, 0x84101725), (1.00, 0x5c0b101b)];
     let (bloom_col, glint_peak, glint_mid, glint_soft) = if timer {
         (0x0cffbe66, 0x32ffe2b2, 0x16f0bc68, 0x06d09c50)
     } else {

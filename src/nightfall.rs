@@ -11,9 +11,9 @@ pub(super) fn finish(comp: &Compositor, rim: bool) -> Result<CompositionBrush> {
     gradient.SetStartPoint(v(0.12, 0.))?;
     gradient.SetEndPoint(v(0.85, 1.))?;
     let stops = if rim {
-        [(0., 0x26deeeff), (0.53, 0x10ffffff), (1., 0x05c8daff)]
+        [(0., 0x2cdeeeff), (0.53, 0x14ffffff), (1., 0x06c8daff)]
     } else {
-        [(0., 0xde192336), (0.58, 0xda101622), (1., 0xe0201d2a)]
+        [(0., 0xaa192336), (0.58, 0xa4101622), (1., 0xb0201d2a)]
     };
     for (pos, argb) in stops {
         gradient.ColorStops()?.Append(

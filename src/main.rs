@@ -52,7 +52,14 @@ use windows::{
     Win32::{
         Foundation::*,
         Graphics::{Dwm::*, Gdi::*},
-        System::{LibraryLoader::GetModuleHandleW, WinRT::*},
+        System::{
+            DataExchange::{
+                AddClipboardFormatListener, GetClipboardSequenceNumber,
+                RemoveClipboardFormatListener,
+            },
+            LibraryLoader::GetModuleHandleW,
+            WinRT::*,
+        },
         UI::{HiDpi::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
     },
 };
@@ -1557,6 +1564,9 @@ struct App {
     applied_theme_rev: u64,
     was_gaming_yielding: bool,
     suite_hotkeys: Vec<i32>,
+    file_index_rx: Option<Receiver<suite::palette::mft_index::FileIndex>>,
+    clipboard_listening: bool,
+    last_clipboard_seq: u32,
 }
 impl App {
     fn close_activity_consumers(&mut self) {
@@ -1638,6 +1648,12 @@ impl App {
     }
 
     fn tick_suite(&mut self) -> Result<bool> {
+        if let Some(rx) = &self.file_index_rx {
+            if let Ok(index) = rx.try_recv() {
+                self.suite.palette.palette.file_index = index;
+                self.file_index_rx = None;
+            }
+        }
         let now_ms = suite::vaults::clipboard_vault::now_epoch_ms();
         let metrics = self.v.screen.responsive_metrics();
         self.suite.set_app_count_hint(self.s.groups.len() + 1);
@@ -2261,7 +2277,7 @@ impl App {
             ui_surface::{SuitePanelTab, SuiteUiCmd},
             CaptureKind, SuiteAction,
         };
-        if self.hidden || self.suite.gaming_yield.should_block_edge_wake() {
+        if self.hidden || (spec.id != 112 && self.suite.gaming_yield.should_block_edge_wake()) {
             return Ok(());
         }
         if spec.id != 112 && !self.suite.config.is_enabled(spec.feature) {
@@ -2330,15 +2346,62 @@ impl App {
         Ok(())
     }
 
+    fn on_clipboard_update(&mut self) -> Result<()> {
+        if self.s.demo
+            || !self
+                .suite
+                .config
+                .is_enabled(suite::FeatureId::F02ClipboardVault)
+        {
+            return Ok(());
+        }
+        let seq = unsafe { GetClipboardSequenceNumber() };
+        if seq == 0 || seq == self.last_clipboard_seq {
+            return Ok(());
+        }
+        self.last_clipboard_seq = seq;
+        let Ok(cap) = suite::vaults::clipboard_vault::read_live_clipboard_snapshot(seq) else {
+            return Ok(());
+        };
+        let Some(payload) = cap.payload else {
+            return Ok(());
+        };
+        let now_ms = suite::vaults::clipboard_vault::now_epoch_ms();
+        if matches!(
+            self.suite
+                .vaults
+                .clipboard
+                .ingest(payload, &cap.privacy, cap.source_app, now_ms),
+            Ok(Some(_))
+        ) {
+            self.suite.bus.mark_dirty(suite::bus::DirtyFlags::CLIPBOARD);
+            if matches!(
+                self.s.mode,
+                Mode::Suite(suite::ui_surface::SuitePanelTab::Clipboard)
+            ) {
+                self.sync_suite_ui(true)?;
+                self.v.draw(&self.s)?;
+            }
+        }
+        Ok(())
+    }
+
     fn shutdown(&mut self) {
         self.suite.unbind_ui_hwnd();
         self.suite.stop_live_activity_pipe();
+        if self.clipboard_listening {
+            unsafe {
+                let _ = RemoveClipboardFormatListener(self.v.hwnd);
+            }
+            self.clipboard_listening = false;
+        }
         if !self.s.demo {
             let now_ms = suite::vaults::clipboard_vault::now_epoch_ms();
             self.suite.hardware.monitors.restore_night_shift(true);
             let _ = self.suite.overlays.caffeine.deactivate_manual(now_ms);
             self.suite.overlays.privacy_shield.set_manual_shield(false);
             let _ = self.suite.overlays.privacy_shield.sync_capture_exclusions();
+            let _ = self.suite.vaults.clipboard.save_default();
             let _ = self.suite.config.save();
             let _ = theme_studio::save_active_theme(self.suite.theme_studio.active());
         }
@@ -2495,6 +2558,7 @@ impl App {
             self.s.query.clear();
             self.s.selected = 0;
             self.s.suite_ui.palette_answer = None;
+            self.s.suite_ui.palette_files.clear();
         }
         if !matches!(m, Mode::Suite(suite::ui_surface::SuitePanelTab::Audio)) {
             self.suite.hardware.audio.set_panel_open(false);
@@ -2532,6 +2596,7 @@ impl App {
     fn results(&mut self) -> Result<()> {
         if self.s.query.is_empty() {
             self.s.suite_ui.palette_answer = None;
+            self.s.suite_ui.palette_files.clear();
             return self.mode(Mode::Home);
         }
         self.s.search();
@@ -2547,22 +2612,30 @@ impl App {
                     secondary: a.secondary.clone(),
                     copy_text: a.copy_text.clone(),
                 });
-        // Merge Glint 1.0 Command Palette Answer Card & matched 50-feature commands cleanly.
+        // Merge Glint 1.0 Command Palette Answer Card, indexed files (#1), and 50-feature commands cleanly.
+        self.s.suite_ui.palette_files.clear();
         let mut merged = Vec::with_capacity(7);
         if self.s.suite_ui.palette_answer.is_some() {
             merged.push(Target::SuiteAnswer);
         }
         let mut suite_hits = Vec::new();
         for res in &snap.snapshot.results {
-            if let Some(slug) = res.id.strip_prefix("cmd:") {
+            if let suite::palette::command_palette::PalettePrimaryAction::OpenFile { path } =
+                &res.primary_action
+            {
+                if self.s.suite_ui.palette_files.len() < 3 {
+                    self.s.suite_ui.palette_files.push((
+                        res.title.clone(),
+                        res.subtitle.clone(),
+                        path.clone(),
+                    ));
+                }
+            } else if let Some(slug) = res.id.strip_prefix("cmd:") {
                 if let Some(fid) = suite::FeatureId::from_slug(slug) {
-                    if !suite_hits.contains(&fid) {
+                    if !suite_hits.contains(&fid) && suite_hits.len() < 3 {
                         suite_hits.push(fid);
                     }
                 }
-            }
-            if suite_hits.len() >= 3 {
-                break;
             }
         }
         for &t in &self.s.results {
@@ -2571,6 +2644,11 @@ impl App {
             }
             if merged.len() < 4 {
                 merged.push(t);
+            }
+        }
+        for idx in 0..self.s.suite_ui.palette_files.len() {
+            if merged.len() < 6 {
+                merged.push(Target::SuiteFile(idx));
             }
         }
         for fid in suite_hits {
@@ -3157,6 +3235,12 @@ impl App {
                     }
                     Target::SuiteFeature(fid) => {
                         return self.run_suite_feature(fid);
+                    }
+                    Target::SuiteFile(i) => {
+                        let Some((_, _, path)) = self.s.suite_ui.palette_files.get(i) else {
+                            return Ok(());
+                        };
+                        path.clone()
                     }
                     Target::Window(i) => {
                         let Some(h) = self.s.wins.get(i).filter(|w| w.alive()).map(|w| w.hwnd)
@@ -4795,6 +4879,9 @@ impl App {
                 }
             }
             SETUP => self.rerun_setup()?,
+            WM_CLIPBOARDUPDATE => {
+                self.on_clipboard_update()?;
+            }
             m if m == suite::bus::SUITE_WAKE_MSG => {
                 let _ = self.tick_suite()?;
             }
@@ -5068,6 +5155,12 @@ unsafe fn run() -> Result<()> {
     v.apply_theme(&s.suite_ui.tokens)?;
     let applied_theme_rev = suite_rt.theme_studio.revision();
     let was_gaming_yielding = suite_rt.gaming_yield.should_yield_gpu();
+    let clipboard_listening = !demo && AddClipboardFormatListener(hwnd).is_ok();
+    let last_clipboard_seq = if clipboard_listening {
+        GetClipboardSequenceNumber()
+    } else {
+        0
+    };
     let mut app = App {
         flow: icon_flow::Flow::default(),
         widgets: widget_host::Host::default(),
@@ -5108,9 +5201,48 @@ unsafe fn run() -> Result<()> {
         applied_theme_rev,
         was_gaming_yielding,
         suite_hotkeys,
+        file_index_rx: None,
+        clipboard_listening,
+        last_clipboard_seq,
     };
     app.query_devices();
     app.reveal_dock(outcome)?;
+    if !demo {
+        // Seed real user-profile files (Desktop, Documents, Downloads) asynchronously after reveal
+        // so startup latency remains unaffected while #01 Command Palette finds user files immediately.
+        let (idx_tx, idx_rx) = std::sync::mpsc::sync_channel(1);
+        app.file_index_rx = Some(idx_rx);
+        let wake_hwnd = hwnd.0 as usize;
+        let _ = std::thread::Builder::new()
+            .name("glint-file-index".into())
+            .spawn(move || {
+                let roots: Vec<std::path::PathBuf> =
+                    suite::palette::mft_index::default_user_profile_roots()
+                        .into_iter()
+                        .filter(|p| {
+                            p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                                n.eq_ignore_ascii_case("Desktop")
+                                    || n.eq_ignore_ascii_case("Documents")
+                                    || n.eq_ignore_ascii_case("Downloads")
+                            })
+                        })
+                        .collect();
+                if !roots.is_empty() {
+                    let (index, _stats) =
+                        suite::palette::mft_index::scan_directories_parallel(&roots, 4, 8_000);
+                    let _ = idx_tx.send(index);
+                    let target = HWND(wake_hwnd as *mut core::ffi::c_void);
+                    unsafe {
+                        let _ = PostMessageW(
+                            Some(target),
+                            suite::bus::SUITE_WAKE_MSG,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
+                    }
+                }
+            });
+    }
     app.sync_widgets();
     app.sync_foreground()?;
     if demo && std::env::args().any(|arg| arg == "--demo-alerts") {

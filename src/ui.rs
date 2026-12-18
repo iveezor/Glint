@@ -309,20 +309,15 @@ pub fn media(c: &Canvas, s: &State) {
     {
         let accent = s.suite_ui.pill_accent;
         c.fill(b(13., 16.5, 8., 8.), 4., accent);
-        let has_prog = s.suite_ui.pill_progress.is_some();
-        c.bold(
-            &s.suite_ui.pill_title,
-            b(
-                28.,
-                if has_prog { 4. } else { 0. },
-                (c.w - 80.).max(80.),
-                if has_prog { 22. } else { 41. },
-            ),
-            13,
-            WHITE,
-        );
         if let Some(p) = s.suite_ui.pill_progress {
             let clamped = p.clamp(0.0, 1.0);
+            let pct = (clamped * 100.0).round() as u32;
+            let headline = crate::suite::ui_surface::format_live_activity_headline(
+                &s.suite_ui.pill_title,
+                &s.suite_ui.pill_subtitle,
+                Some(pct),
+            );
+            c.bold(&headline, b(28., 4., (c.w - 80.).max(80.), 22.), 13, WHITE);
             let bar = b(28., 28., (c.w - 82.).max(60.), 4.5);
             c.fill(bar, 2.25, 0x26ffffff);
             c.fill(
@@ -330,19 +325,22 @@ pub fn media(c: &Canvas, s: &State) {
                 2.25,
                 accent,
             );
-            c.right(
-                &format!("{}%", (clamped * 100.0).round() as u8),
-                b(c.w - 50., 0., 38., 41.),
-                12,
-                DIM,
+            c.right(&format!("{pct}%"), b(c.w - 50., 0., 38., 41.), 12, DIM);
+        } else {
+            c.bold(
+                &s.suite_ui.pill_title,
+                b(28., 0., (c.w - 80.).max(80.), 41.),
+                13,
+                WHITE,
             );
-        } else if !s.suite_ui.pill_subtitle.is_empty() {
-            c.right(
-                &s.suite_ui.pill_subtitle,
-                b(c.w - 78., 0., 66., 41.),
-                11,
-                DIM,
-            );
+            if !s.suite_ui.pill_subtitle.is_empty() {
+                c.right(
+                    &s.suite_ui.pill_subtitle,
+                    b(c.w - 78., 0., 66., 41.),
+                    11,
+                    DIM,
+                );
+            }
         }
         return;
     }

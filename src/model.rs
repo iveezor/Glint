@@ -25,6 +25,7 @@ pub enum Target {
     Setting(usize),
     SuiteAnswer,
     SuiteFeature(crate::suite::FeatureId),
+    SuiteFile(usize),
     Web,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -935,6 +936,13 @@ impl State {
                     .unwrap_or("Instant Answer"),
             ),
             Target::SuiteFeature(fid) => (fid.title(), "Glint 1.0 Feature"),
+            Target::SuiteFile(i) => self
+                .suite_ui
+                .palette_files
+                .get(i)
+                .map_or(("", "Indexed file"), |(name, parent, _)| {
+                    (name.as_str(), parent.as_str())
+                }),
             Target::Web => (&self.query, "Search the web"),
         }
     }

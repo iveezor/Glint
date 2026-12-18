@@ -166,9 +166,9 @@ impl MaterialFamily {
                     prism_magnetic_pull: 0.95,
                 },
                 palette: SurfacePalette {
-                    surface_top: 0xebeff5fc,
-                    surface_mid: 0xe6e4ecf7,
-                    surface_bottom: 0xebd9e4f2,
+                    surface_top: 0xf4eff5fc,
+                    surface_mid: 0xf1e4ecf7,
+                    surface_bottom: 0xf4d9e4f2,
                     rim_top: 0xffffffff,
                     rim_mid: 0xfff0f6ff,
                     rim_bottom: 0xffc2d7f0,
@@ -195,20 +195,22 @@ impl MaterialFamily {
                     prism_magnetic_pull: 1.25,
                 },
                 palette: SurfacePalette {
-                    surface_top: 0xd81b2840,
-                    surface_mid: 0xd2121b2d,
-                    surface_bottom: 0xda1c2238,
+                    // Rich frosted sapphire-obsidian glass (~92% opacity) so underlying bright text
+                    // never bleeds sharply through while keeping bright specular crystal depth.
+                    surface_top: 0xeb162844,
+                    surface_mid: 0xe80e1a2e,
+                    surface_bottom: 0xee16243d,
                     rim_top: 0xfff2faff,
                     rim_mid: 0xffffffff,
-                    rim_bottom: 0xff9ed6ff,
+                    rim_bottom: 0xff8ed8ff,
                     ink_primary: 0xfffcfdff,
-                    ink_secondary: 0xffcdd8ea,
-                    ink_muted: 0xff9eb0ca,
+                    ink_secondary: 0xffd2def0,
+                    ink_muted: 0xff9fb4d0,
                     accent_primary: 0xff8ad4ff,
                     accent_warm: 0xffffc799,
                     accent_danger: 0xffff7385,
-                    tile_fill: 0x1cf4f9ff,
-                    hover_fill: 0x24d8f0ff,
+                    tile_fill: 0x22f0f8ff,
+                    hover_fill: 0x2cd8f0ff,
                     is_light: false,
                 },
             },
@@ -270,7 +272,35 @@ impl MaterialFamily {
                     is_light: false,
                 },
             },
-            Self::SolarAdaptive => ThemeTokens::solar_at(0.35),
+            Self::SolarAdaptive => ThemeTokens {
+                optics: OpticalTokens {
+                    frost_sigma: 22.0,
+                    specular_rim_opacity: 0.28,
+                    corner_radius_scale: 1.0,
+                    dock_scale: 1.0,
+                    dock_spacing: 9.0,
+                    prism_tint: 0xffffd294,
+                    prism_velocity_stretch: 1.0,
+                    prism_magnetic_pull: 1.0,
+                },
+                palette: SurfacePalette {
+                    surface_top: 0xf4192036,
+                    surface_mid: 0xf21e2135,
+                    surface_bottom: 0xf52e232c,
+                    rim_top: 0xffffe8c4,
+                    rim_mid: 0xffe4d7d4,
+                    rim_bottom: 0xffb8a49c,
+                    ink_primary: 0xfffcf9f2,
+                    ink_secondary: 0xffd3d8e6,
+                    ink_muted: 0xff9fa8bd,
+                    accent_primary: 0xffffc97a,
+                    accent_warm: 0xfff59e4b,
+                    accent_danger: 0xffff747e,
+                    tile_fill: 0x1afff5e4,
+                    hover_fill: 0x24ffe0b0,
+                    is_light: false,
+                },
+            },
         }
     }
 
@@ -415,6 +445,24 @@ impl Default for SurfacePalette {
 impl SurfacePalette {
     pub fn lerp(self, other: Self, t: f32) -> Self {
         let t = t.clamp(0.0, 1.0);
+        // Preserve high-contrast text inks across dark <-> light solar transitions instead of
+        // blending white and near-black into low-contrast mid-gray near `t = 0.5`.
+        let use_other_ink = t >= 0.55;
+        let (ink_primary, ink_secondary, ink_muted, is_light) = if use_other_ink {
+            (
+                other.ink_primary,
+                other.ink_secondary,
+                other.ink_muted,
+                other.is_light,
+            )
+        } else {
+            (
+                self.ink_primary,
+                self.ink_secondary,
+                self.ink_muted,
+                self.is_light,
+            )
+        };
         Self {
             surface_top: lerp_argb(self.surface_top, other.surface_top, t),
             surface_mid: lerp_argb(self.surface_mid, other.surface_mid, t),
@@ -422,19 +470,15 @@ impl SurfacePalette {
             rim_top: lerp_argb(self.rim_top, other.rim_top, t),
             rim_mid: lerp_argb(self.rim_mid, other.rim_mid, t),
             rim_bottom: lerp_argb(self.rim_bottom, other.rim_bottom, t),
-            ink_primary: lerp_argb(self.ink_primary, other.ink_primary, t),
-            ink_secondary: lerp_argb(self.ink_secondary, other.ink_secondary, t),
-            ink_muted: lerp_argb(self.ink_muted, other.ink_muted, t),
+            ink_primary,
+            ink_secondary,
+            ink_muted,
             accent_primary: lerp_argb(self.accent_primary, other.accent_primary, t),
             accent_warm: lerp_argb(self.accent_warm, other.accent_warm, t),
             accent_danger: lerp_argb(self.accent_danger, other.accent_danger, t),
             tile_fill: lerp_argb(self.tile_fill, other.tile_fill, t),
             hover_fill: lerp_argb(self.hover_fill, other.hover_fill, t),
-            is_light: if t < 0.5 {
-                self.is_light
-            } else {
-                other.is_light
-            },
+            is_light,
         }
     }
 }

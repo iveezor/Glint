@@ -36,8 +36,9 @@ use windows::{
                 QUNS_PRESENTATION_MODE, QUNS_QUIET_TIME, QUNS_RUNNING_D3D_FULL_SCREEN,
             },
             WindowsAndMessaging::{
-                GetClassNameW, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId,
-                IsIconic, IsWindowVisible,
+                GetClassNameW, GetForegroundWindow, GetWindowLongW, GetWindowRect,
+                GetWindowThreadProcessId, IsIconic, IsWindowVisible, IsZoomed, GWL_STYLE,
+                WS_CAPTION, WS_THICKFRAME,
             },
         },
     },
@@ -238,6 +239,14 @@ impl ForegroundSnapshot {
             && win.2 >= mon.2 - TOL
             && win.3 >= mon.3 - TOL
     }
+
+    /// Returns `true` only for genuine borderless fullscreen surfaces — never standard
+    /// maximized or framed desktop windows (`IsZoomed` or `WS_CAPTION | WS_THICKFRAME`),
+    /// which naturally fill the full monitor rect when Glint hides the Windows taskbar.
+    pub fn is_borderless_window_style(is_zoomed: bool, style: u32) -> bool {
+        const FRAMED_MASK: u32 = WS_CAPTION.0 | WS_THICKFRAME.0;
+        !is_zoomed && (style & FRAMED_MASK) == 0
+    }
 }
 
 /// Probes the live Win32 foreground window for borderless fullscreen & process identification.
@@ -276,8 +285,14 @@ pub fn probe_foreground_window() -> Option<ForegroundSnapshot> {
         let window_rect = (wr.left, wr.top, wr.right, wr.bottom);
         let monitor_rect = (mr.left, mr.top, mr.right, mr.bottom);
         let process_name = process_exe_name(pid).unwrap_or_default();
-        let is_borderless_fullscreen =
-            !is_glint_own_window && ForegroundSnapshot::covers_monitor(window_rect, monitor_rect);
+        let is_zoomed = IsZoomed(hwnd).as_bool();
+        let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+        let is_shell_or_self = is_glint_own_window
+            || process_name.eq_ignore_ascii_case("explorer.exe")
+            || process_name.eq_ignore_ascii_case("glint.exe");
+        let is_borderless_fullscreen = !is_shell_or_self
+            && ForegroundSnapshot::is_borderless_window_style(is_zoomed, style)
+            && ForegroundSnapshot::covers_monitor(window_rect, monitor_rect);
 
         Some(ForegroundSnapshot {
             hwnd: hwnd.0 as isize,
@@ -1037,5 +1052,77 @@ mod tests {
             YieldTransition::Unchanged
         );
         assert!(!engine.should_yield_gpu());
+    }
+
+    #[test]
+    fn maximized_framed_windows_never_trigger_borderless_fullscreen_yield() {
+        let full_mon = (0, 0, 2880, 1800);
+        let maximized_rect = (-13, -13, 2893, 1813);
+        assert!(ForegroundSnapshot::covers_monitor(maximized_rect, full_mon));
+
+        // Normal maximized Firefox / VS Code with WS_CAPTION | WS_THICKFRAME must NEVER yield.
+        let framed = WS_CAPTION.0 | WS_THICKFRAME.0;
+        assert!(!ForegroundSnapshot::is_borderless_window_style(
+            true, framed
+        ));
+        assert!(!ForegroundSnapshot::is_borderless_window_style(
+            false,
+            WS_CAPTION.0
+        ));
+        assert!(!ForegroundSnapshot::is_borderless_window_style(
+            false,
+            WS_THICKFRAME.0
+        ));
+        assert!(!ForegroundSnapshot::is_borderless_window_style(true, 0));
+
+        // Genuine borderless fullscreen game (!IsZoomed, no caption/thickframe) DOES yield.
+        let borderless_popup = 0x9600_0000u32; // WS_POPUP | WS_VISIBLE | WS_CLIPSIBLINGS | WS_CLIPCHILDREN
+        assert!(ForegroundSnapshot::is_borderless_window_style(
+            false,
+            borderless_popup
+        ));
+
+        let mut engine = GamingYieldEngine::with_hardware(
+            GamingYieldConfig::default(),
+            HardwareProfile::from_metrics(16, 32_768, 120, PowerState::default()),
+        );
+        let firefox = ForegroundSnapshot {
+            hwnd: 0x2001,
+            process_name: "firefox.exe".into(),
+            window_rect: maximized_rect,
+            monitor_rect: full_mon,
+            is_borderless_fullscreen: ForegroundSnapshot::is_borderless_window_style(true, framed)
+                && ForegroundSnapshot::covers_monitor(maximized_rect, full_mon),
+            is_glint_own_window: false,
+        };
+        assert_eq!(
+            engine.evaluate(
+                NotificationState::AcceptsNotifications,
+                Some(&firefox),
+                10_000
+            ),
+            YieldTransition::Unchanged
+        );
+        assert!(!engine.should_yield_gpu());
+        assert!(!engine.should_block_edge_wake());
+
+        let game = ForegroundSnapshot {
+            hwnd: 0x2002,
+            process_name: "cyberpunk2077.exe".into(),
+            window_rect: full_mon,
+            monitor_rect: full_mon,
+            is_borderless_fullscreen: ForegroundSnapshot::is_borderless_window_style(
+                false,
+                borderless_popup,
+            ) && ForegroundSnapshot::covers_monitor(full_mon, full_mon),
+            is_glint_own_window: false,
+        };
+        assert!(matches!(
+            engine.evaluate(NotificationState::AcceptsNotifications, Some(&game), 20_000),
+            YieldTransition::EnteredYield {
+                reason: YieldReason::BorderlessFullscreen { .. }
+            }
+        ));
+        assert!(engine.should_yield_gpu());
     }
 }

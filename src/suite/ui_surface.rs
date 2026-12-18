@@ -233,8 +233,9 @@ pub struct SuiteUiSnapshot {
     pub topbar_enabled: bool,
     pub acoustics_enabled: bool,
     pub eyecare_enabled: bool,
-    // Command Palette (#1) live answer
+    // Command Palette (#1) live answer & indexed file hits `(name, parent_dir, full_path)`
     pub palette_answer: Option<PaletteAnswerUi>,
+    pub palette_files: Vec<(String, String, String)>,
     // Activity Monitor Pro (#28)
     pub show_consumers: bool,
     pub top_consumers: Vec<ConsumerRow>,
@@ -302,6 +303,7 @@ impl Default for SuiteUiSnapshot {
             acoustics_enabled: false,
             eyecare_enabled: false,
             palette_answer: None,
+            palette_files: Vec::new(),
             show_consumers: false,
             top_consumers: Vec::new(),
             health_50: Vec::new(),
@@ -580,6 +582,62 @@ impl SuiteUiSnapshot {
     pub fn overlay_for(&self, name_or_key: &str) -> Option<&DockAppOverlay> {
         let needle = name_or_key.trim().to_ascii_lowercase();
         self.app_overlays.iter().find(|o| o.key == needle)
+    }
+}
+
+/// Computes WCAG 2.1 sRGB relative luminance (`0.0..=1.0`) for an `0xAARRGGBB` color.
+pub fn relative_luminance(argb: u32) -> f32 {
+    fn linearize(channel: u32) -> f32 {
+        let s = (channel & 0xff) as f32 / 255.0;
+        if s <= 0.03928 {
+            s / 12.92
+        } else {
+            ((s + 0.055) / 1.055).powf(2.4)
+        }
+    }
+    let r = linearize(argb >> 16);
+    let g = linearize(argb >> 8);
+    let b = linearize(argb);
+    0.2126 * r + 0.7152 * g + 0.0722 * b
+}
+
+/// Returns high-contrast `(primary_ink, secondary_ink)` guaranteed WCAG AA/AAA against `surface_argb`.
+pub fn swatch_inks_for_surface(surface_argb: u32) -> (u32, u32) {
+    if relative_luminance(surface_argb) > 0.34 {
+        (0xff0f_1726, 0xff36_445a)
+    } else {
+        (0xfffc_fdff, 0xffd2_dbe8)
+    }
+}
+
+/// Truncates `text` cleanly with a trailing `'…'` only when it exceeds `max_chars`.
+pub fn truncate_ellipsis(text: &str, max_chars: usize) -> String {
+    let limit = max_chars.max(2);
+    if text.chars().count() <= limit {
+        return text.to_owned();
+    }
+    let mut out: String = text.chars().take(limit - 1).collect();
+    while out.ends_with([' ', '(', '[', '-', '·']) && out.len() > 1 {
+        out.pop();
+    }
+    out.push('…');
+    out
+}
+
+/// Formats a compact Dynamic Pill live-activity headline (`title · subtitle`) without repeating `pct%`.
+pub fn format_live_activity_headline(title: &str, subtitle: &str, pct: Option<u32>) -> String {
+    let mut clean = title.trim();
+    if let Some(p) = pct {
+        let suffix = format!(" · {p}%");
+        if let Some(stripped) = clean.strip_suffix(&suffix) {
+            clean = stripped.trim();
+        }
+    }
+    let sub = subtitle.trim();
+    if sub.is_empty() {
+        clean.to_owned()
+    } else {
+        format!("{clean} · {sub}")
     }
 }
 
@@ -960,7 +1018,13 @@ fn draw_material(
         hit.push((r, act));
         if let Some(c) = c {
             let t = fam.default_tokens();
-            c.gradient(r, 12.0, &t.surface_stops());
+            let stops = if fam == MaterialFamily::SolarAdaptive {
+                [(0.0, 0xff16_1e34), (0.58, 0xff23_243c), (1.0, 0xff3d_2a2d)]
+            } else {
+                t.surface_stops()
+            };
+            let (swatch_ink, swatch_dim) = swatch_inks_for_surface(stops[1].1);
+            c.gradient(r, 12.0, &stops);
             c.border(
                 inset(r, 0.7),
                 11.3,
@@ -987,7 +1051,7 @@ fn draw_material(
                     18.0,
                 ),
                 if card_w < 140.0 { 11 } else { 12 },
-                t.palette.ink_primary,
+                swatch_ink,
             );
             if card_h >= 44.0 {
                 c.text(
@@ -1005,7 +1069,7 @@ fn draw_material(
                         16.0,
                     ),
                     10,
-                    t.palette.ink_secondary,
+                    swatch_dim,
                 );
             }
         }
@@ -1291,7 +1355,8 @@ fn draw_audio(
                 chip_w,
                 24.0,
             );
-            let short: String = dev.name.chars().take(18).collect();
+            let max_chars = ((chip_w - 24.0) / 7.2).floor().max(16.0) as usize;
+            let short = truncate_ellipsis(&dev.name, max_chars);
             pill_button(
                 c,
                 hit,
@@ -2480,5 +2545,55 @@ mod tests {
         assert!(title.contains("Material"));
         assert_eq!(sub, "Glint 1.0 Feature");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn material_swatches_meet_wcag_contrast_and_audio_pill_formats_cleanly() {
+        fn contrast(a: u32, b: u32) -> f32 {
+            let la = relative_luminance(a);
+            let lb = relative_luminance(b);
+            (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+        }
+        for fam in MaterialFamily::ALL {
+            let t = fam.default_tokens();
+            let mid = if fam == MaterialFamily::SolarAdaptive {
+                0xff23_243c
+            } else {
+                t.palette.surface_mid
+            };
+            let (ink, dim) = swatch_inks_for_surface(mid);
+            assert!(
+                contrast(ink, mid) >= 7.0,
+                "{fam:?} primary swatch ink failed WCAG AAA"
+            );
+            assert!(
+                contrast(dim, mid) >= 4.5,
+                "{fam:?} secondary swatch ink failed WCAG AA"
+            );
+            // Liquid Glass must have >= 0.88 opacity so unblurred background text cannot bleed sharply.
+            if fam == MaterialFamily::LiquidGlass {
+                assert!((t.palette.surface_top >> 24) >= 0xe0);
+                assert!((t.palette.surface_mid >> 24) >= 0xe0);
+                assert!((t.palette.surface_bottom >> 24) >= 0xe0);
+            }
+        }
+
+        // Dynamic audio chip width leaves Realtek output name untruncated on wide pills.
+        let full = "Speakers (Realtek(R) Audio)";
+        let wide_budget = ((644.0f32 - 24.0) / 7.2).floor().max(16.0) as usize;
+        assert_eq!(truncate_ellipsis(full, wide_budget), full);
+        let narrow = truncate_ellipsis(full, 18);
+        assert!(narrow.ends_with('…'));
+        assert!(narrow.chars().count() <= 18);
+
+        // Dynamic Pill strips redundant "%", includes subtitle, and never duplicates "%".
+        assert_eq!(
+            format_live_activity_headline("Build #42 · 84%", "Release x64", Some(84)),
+            "Build #42 · Release x64"
+        );
+        assert_eq!(
+            format_live_activity_headline("Build #42 · 84%", "", Some(84)),
+            "Build #42"
+        );
     }
 }

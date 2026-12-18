@@ -820,19 +820,65 @@ pub fn probe_gatt_batteries() -> Vec<PeripheralBattery> {
     out
 }
 
-/// Merges batteries across PnP, XInput, and GATT, deduplicating matching names cleanly.
+/// Strips redundant Windows Bluetooth audio profile suffixes (e.g. `Hands-Free AG`, `Stereo`)
+/// so a dual-profile headset renders once under its clean base name.
+pub fn canonical_peripheral_name(name: &str) -> String {
+    const SUFFIXES: &[&str] = &[
+        " hands-free ag audio",
+        " hands-free ag",
+        " hands-free audio",
+        " hands-free",
+        " stereo",
+        " avrcp transport",
+        " headset",
+    ];
+    let mut trimmed = name.trim().to_owned();
+    loop {
+        let lower = trimmed.to_ascii_lowercase();
+        let mut stripped = false;
+        for suf in SUFFIXES {
+            if lower.ends_with(suf) && trimmed.len() > suf.len() {
+                trimmed.truncate(trimmed.len() - suf.len());
+                trimmed = trimmed.trim_end_matches([' ', '-', '·', ':']).to_owned();
+                stripped = true;
+                break;
+            }
+        }
+        if !stripped {
+            break;
+        }
+    }
+    trimmed
+}
+
+/// Merges batteries across PnP, XInput, and GATT, deduplicating matching & Bluetooth suffix names cleanly.
 pub fn merge_peripheral_batteries(
     pnp: Vec<PeripheralBattery>,
     xinput: Vec<PeripheralBattery>,
     gatt: Vec<PeripheralBattery>,
 ) -> Vec<PeripheralBattery> {
-    let mut merged = Vec::new();
-    let mut seen_names: HashSet<String> = HashSet::new();
+    let mut merged: Vec<PeripheralBattery> = Vec::new();
+    let mut index_by_canon: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
 
     // Prioritize GATT (direct BLE characteristic read) -> PnP -> XInput.
-    for item in gatt.into_iter().chain(pnp).chain(xinput) {
-        let norm = item.name.trim().to_ascii_lowercase();
-        if seen_names.insert(norm) {
+    for mut item in gatt.into_iter().chain(pnp).chain(xinput) {
+        let canon = canonical_peripheral_name(&item.name);
+        let key = canon.to_ascii_lowercase();
+        if key.is_empty() {
+            continue;
+        }
+        // Normalize display name to the cleanest base device name when a profile suffix was attached.
+        if canon.len() < item.name.trim().len() {
+            item.name = canon;
+        }
+        if let Some(&existing_idx) = index_by_canon.get(&key) {
+            // Prefer shorter base name if a cleaner entry arrives later.
+            if item.name.len() < merged[existing_idx].name.len() {
+                merged[existing_idx].name = item.name;
+            }
+        } else {
+            index_by_canon.insert(key, merged.len());
             merged.push(item);
         }
     }
@@ -1121,5 +1167,49 @@ mod tests {
             assert!(layout.tray_grid.y + layout.tray_grid.h <= layout.battery_strip.y + 0.01);
             assert!(layout.tray_columns >= 4);
         }
+    }
+
+    #[test]
+    fn peripheral_battery_merge_deduplicates_bluetooth_hands_free_and_stereo_suffixes() {
+        assert_eq!(
+            canonical_peripheral_name("Mojo Waves Hands-Free AG"),
+            "Mojo Waves"
+        );
+        assert_eq!(canonical_peripheral_name("Mojo Waves Stereo"), "Mojo Waves");
+        assert_eq!(
+            canonical_peripheral_name("WH-1000XM5 Hands-Free AG Audio"),
+            "WH-1000XM5"
+        );
+
+        let pnp = vec![
+            PeripheralBattery::new(
+                "bt-hfp",
+                "Mojo Waves Hands-Free AG",
+                100,
+                false,
+                BatterySource::BluetoothPnp,
+                "Bluetooth HFP",
+            ),
+            PeripheralBattery::new(
+                "bt-base",
+                "Mojo Waves",
+                100,
+                false,
+                BatterySource::BluetoothPnp,
+                "Bluetooth",
+            ),
+            PeripheralBattery::new(
+                "bt-stereo",
+                "Mojo Waves Stereo",
+                100,
+                false,
+                BatterySource::BluetoothPnp,
+                "Bluetooth A2DP",
+            ),
+        ];
+        let merged = merge_peripheral_batteries(pnp, Vec::new(), Vec::new());
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].name, "Mojo Waves");
+        assert_eq!(merged[0].percent, 100);
     }
 }

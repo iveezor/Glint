@@ -12,7 +12,17 @@
 //! - `perf`: Feature #20 Global Gaming & Fullscreen Auto-Yield + Low-Spec Adaptive Engine.
 
 pub mod bus;
+pub mod capture;
+pub mod continuity;
+pub mod hardware;
+pub mod overlays;
+pub mod palette;
 pub mod perf;
+pub mod productivity;
+pub mod shell_dock;
+pub mod vaults;
+pub mod widgets_v2;
+pub mod window_mgr;
 
 use crate::{shell, theme_studio::MaterialFamily};
 use serde::{Deserialize, Serialize};
@@ -539,6 +549,116 @@ pub enum SuiteAction {
     },
 }
 
+/// Runtime lifecycle status reported by each feature/domain for Wave 4 integration & diagnostics.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DomainStatus {
+    Ready,
+    Active,
+    Yielded,
+    Degraded,
+    Disabled,
+}
+
+/// Per-feature health report entry exposed by every domain module.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FeatureHealth {
+    pub feature: FeatureId,
+    pub status: DomainStatus,
+    pub summary: String,
+}
+
+impl FeatureHealth {
+    pub fn ready(feature: FeatureId, summary: impl Into<String>) -> Self {
+        Self {
+            feature,
+            status: DomainStatus::Ready,
+            summary: summary.into(),
+        }
+    }
+
+    pub fn active(feature: FeatureId, summary: impl Into<String>) -> Self {
+        Self {
+            feature,
+            status: DomainStatus::Active,
+            summary: summary.into(),
+        }
+    }
+
+    pub fn yielded(feature: FeatureId, summary: impl Into<String>) -> Self {
+        Self {
+            feature,
+            status: DomainStatus::Yielded,
+            summary: summary.into(),
+        }
+    }
+
+    pub fn degraded(feature: FeatureId, summary: impl Into<String>) -> Self {
+        Self {
+            feature,
+            status: DomainStatus::Degraded,
+            summary: summary.into(),
+        }
+    }
+
+    pub fn disabled(feature: FeatureId, summary: impl Into<String>) -> Self {
+        Self {
+            feature,
+            status: DomainStatus::Disabled,
+            summary: summary.into(),
+        }
+    }
+}
+
+/// Uniform result returned by `FeatureRuntime::handle_action`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum ActionOutcome {
+    Unhandled,
+    Handled {
+        feature: FeatureId,
+        message: String,
+        dirty: u64,
+    },
+    Rejected {
+        feature: FeatureId,
+        reason: String,
+    },
+}
+
+impl ActionOutcome {
+    pub fn handled(
+        feature: FeatureId,
+        message: impl Into<String>,
+        dirty: bus::DirtyFlags,
+    ) -> Self {
+        Self::Handled {
+            feature,
+            message: message.into(),
+            dirty: dirty.bits(),
+        }
+    }
+
+    pub fn rejected(feature: FeatureId, reason: impl Into<String>) -> Self {
+        Self::Rejected {
+            feature,
+            reason: reason.into(),
+        }
+    }
+
+    pub fn is_handled(&self) -> bool {
+        matches!(self, Self::Handled { .. })
+    }
+}
+
+/// Unified runtime contract implemented by every Glint 1.0 domain controller.
+pub trait FeatureRuntime {
+    fn domain_name(&self) -> &'static str;
+    fn owned_features(&self) -> &'static [FeatureId];
+    fn handle_action(&mut self, action: &SuiteAction) -> ActionOutcome;
+    fn health_report(&self) -> Vec<FeatureHealth>;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -628,5 +748,38 @@ mod tests {
         assert_eq!(decoded, action);
 
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn domain_scaffolds_implement_feature_runtime_contract() {
+        let mut domains: Vec<Box<dyn FeatureRuntime>> = vec![
+            Box::new(shell_dock::ShellDockDomain),
+            Box::new(window_mgr::WindowMgrDomain),
+            Box::new(overlays::OverlaysDomain),
+            Box::new(hardware::HardwareDomain),
+            Box::new(palette::PaletteDomain),
+            Box::new(vaults::VaultsDomain),
+            Box::new(capture::CaptureDomain),
+            Box::new(continuity::ContinuityDomain),
+            Box::new(widgets_v2::WidgetsV2Domain),
+            Box::new(productivity::ProductivityDomain),
+        ];
+        assert_eq!(domains.len(), 10);
+        for d in &mut domains {
+            assert!(!d.domain_name().is_empty());
+            assert_eq!(
+                d.handle_action(&SuiteAction::ToggleMicMute),
+                ActionOutcome::Unhandled
+            );
+            let _ = d.health_report();
+        }
+        let h = FeatureHealth::ready(FeatureId::F01CommandPalette, "ready");
+        assert_eq!(h.status, DomainStatus::Ready);
+        let ok = ActionOutcome::handled(
+            FeatureId::F03AudioStudio,
+            "muted",
+            bus::DirtyFlags::AUDIO,
+        );
+        assert!(ok.is_handled());
     }
 }

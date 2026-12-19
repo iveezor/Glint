@@ -77,6 +77,7 @@ unsafe fn exercise(hwnd: HWND) -> Result<()> {
             if owner == Owner::Activity {
                 assert_eq!(f.layer.bounds.h, 432.);
                 for expected in [
+                    Action::Suite(suite::ui_surface::SuiteUiCmd::ActivityToggleConsumers),
                     Action::Lift,
                     Action::Motion,
                     Action::Open("taskmgr.exe"),
@@ -84,11 +85,18 @@ unsafe fn exercise(hwnd: HWND) -> Result<()> {
                 ] {
                     assert!(f.hits.iter().any(|(_, a)| *a == expected));
                 }
-                // Read-only CPU & Memory cards (y < 250) must never register hover/click hits.
-                assert!(f
-                    .hits
-                    .iter()
-                    .all(|(r, a)| *a == Action::Dismiss || r.y >= 250.));
+                // Header controls are interactive, but neither graph is.
+                for card in ui::stat_cards() {
+                    for (r, action) in &f.hits {
+                        assert!(
+                            r.x + r.w <= card.x
+                                || r.x >= card.x + card.w
+                                || r.y + r.h <= card.y
+                                || r.y >= card.y + card.h,
+                            "{action:?} overlaps read-only card {card:?}"
+                        );
+                    }
+                }
             }
             if owner == Owner::Widgets {
                 for tab in 0..6 {

@@ -858,7 +858,10 @@ mod tests {
                     .icons
                     .iter()
                     .all(|icon| icon.node.Parent().unwrap() == right));
-                assert_eq!(crate::HIT.with_borrow(|(_, hit)| hit.len()), 2);
+                // Only the stationary center pill accepts input during arrival.
+                crate::HIT.with_borrow(|(_, hit)| {
+                    assert_eq!(hit.as_slice(), &[(view.layout.media, 21.)]);
+                });
                 view.cancel(crate::ARRIVED);
                 view.finish_arrival();
                 assert_eq!(view.apps.node.Parent().unwrap(), root);

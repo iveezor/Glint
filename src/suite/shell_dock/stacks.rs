@@ -23,7 +23,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
-        Arc,
+        mpsc, Arc,
     },
     thread::{self, JoinHandle},
     time::UNIX_EPOCH,
@@ -858,6 +858,7 @@ pub struct DirectoryChangeWatcher {
 }
 
 impl DirectoryChangeWatcher {
+    /// Wait for Windows to accept the first read, without waiting for a change.
     pub fn start(dir: &Path) -> io::Result<Self> {
         if !dir.is_dir() {
             return Err(io::Error::new(
@@ -899,10 +900,11 @@ impl DirectoryChangeWatcher {
         let stop_raw = stop_event.0 as isize;
         let io_raw = io_event.0 as isize;
 
+        let (ready_tx, ready_rx) = mpsc::sync_channel(1);
         let join = thread::Builder::new()
             .name("glint-stack-watch".into())
             .spawn(move || {
-                watch_dir_loop(dir_raw, stop_raw, io_raw, &t_seq, &t_stop);
+                watch_dir_loop(dir_raw, stop_raw, io_raw, &t_seq, &t_stop, ready_tx);
             })
             .inspect_err(|_| {
                 let _ = unsafe { CloseHandle(io_event) };
@@ -910,13 +912,19 @@ impl DirectoryChangeWatcher {
                 let _ = unsafe { CloseHandle(dir_handle) };
             })?;
 
-        Ok(Self {
+        let watcher = Self {
             path: dir.to_path_buf(),
             change_seq,
             stop_flag,
             stop_event_raw: stop_raw,
             join: Some(join),
-        })
+        };
+        // Construct the owner first so Drop also joins and closes the stop
+        // event if the first request fails or the worker exits early.
+        ready_rx
+            .recv()
+            .map_err(|_| io::Error::other("stack watcher exited during startup"))??;
+        Ok(watcher)
     }
 
     pub fn path(&self) -> &Path {
@@ -961,7 +969,9 @@ fn watch_dir_loop(
     io_raw: isize,
     change_seq: &AtomicU64,
     stop_flag: &AtomicBool,
+    ready: mpsc::SyncSender<io::Result<()>>,
 ) {
+    let mut ready = Some(ready);
     let dir_h = HANDLE(dir_raw as *mut core::ffi::c_void);
     let stop_h = HANDLE(stop_raw as *mut core::ffi::c_void);
     let io_h = HANDLE(io_raw as *mut core::ffi::c_void);
@@ -990,31 +1000,34 @@ fn watch_dir_loop(
                 None,
             )
         };
-        let pending = match res {
-            Ok(()) => true,
-            Err(e) if e.code() == ERROR_IO_PENDING.to_hresult() => true,
-            Err(_) => break,
-        };
-        if !pending {
-            break;
+        if let Err(e) = res {
+            if e.code() != ERROR_IO_PENDING.to_hresult() {
+                if let Some(tx) = ready.take() {
+                    let _ = tx.send(Err(io::Error::other(e)));
+                }
+                break;
+            }
+        }
+        // Opening the directory alone does not subscribe to changes.
+        if let Some(tx) = ready.take() {
+            let _ = tx.send(Ok(()));
         }
         let handles = [stop_h, io_h];
         let wait = unsafe { WaitForMultipleObjects(&handles, false, INFINITE) };
-        if wait == WAIT_OBJECT_0 || stop_flag.load(Ordering::Acquire) {
+        if wait.0 != WAIT_OBJECT_0.0 + 1 || stop_flag.load(Ordering::Acquire) {
+            // Even on a failed wait, drain the outstanding read before
+            // releasing the buffer and OVERLAPPED storage.
             unsafe {
                 let _ = CancelIoEx(dir_h, Some(&overlapped));
                 let _ = GetOverlappedResult(dir_h, &overlapped, &mut bytes_returned, true);
             }
             break;
         }
-        if wait.0 == WAIT_OBJECT_0.0 + 1 {
-            let mut transferred = 0u32;
-            if unsafe { GetOverlappedResult(dir_h, &overlapped, &mut transferred, false) }.is_ok()
-                && transferred > 0
-            {
-                change_seq.fetch_add(1, Ordering::AcqRel);
-            }
+        if unsafe { GetOverlappedResult(dir_h, &overlapped, &mut bytes_returned, true) }.is_err() {
+            break;
         }
+        // An overflow completes with zero bytes and also requires a rescan.
+        change_seq.fetch_add(1, Ordering::AcqRel);
     }
 
     unsafe {

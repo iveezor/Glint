@@ -1317,7 +1317,7 @@ mod tests {
         // Real Win32 ReadDirectoryChangesW watcher + fast poll_delta.
         let watcher = stacks::DirectoryChangeWatcher::start(&stack_dir).unwrap();
         let seq_before = watcher.change_seq();
-        std::thread::sleep(Duration::from_millis(30));
+        // The very first write after start returns must be observable.
         fs::write(stack_dir.join("live_watch_trigger.txt"), b"ping").unwrap();
         let mut noticed = false;
         for _ in 0..40 {

@@ -81,7 +81,17 @@ fn language() -> String {
 
 pub fn draw(c: &Canvas, s: &State, h: &mut ui::Hits) {
     use Action::{Desktop, Open};
-    c.bold("Desktop tools", b(22., 10., 265., 42.), 23, WHITE);
+    c.bold("Desktop tools", b(22., 10., 202., 42.), 23, WHITE);
+    let hub = b(228., 16., 102., 30.);
+    c.fill(hub, 10., 0x2c7cc6ff);
+    c.border(inset(hub, 0.5), 9.5, 0x70a7ccff, 0.9);
+    c.mid("Suite 1.0", hub, 12, WHITE);
+    h.push((
+        hub,
+        Action::Suite(crate::suite::ui_surface::SuiteUiCmd::OpenTab(
+            crate::suite::ui_surface::SuitePanelTab::Overview,
+        )),
+    ));
     for (x, g, action) in [
         (337., "\u{e713}", Open("ms-settings:")),
         (375., "\u{e711}", Action::Dismiss),

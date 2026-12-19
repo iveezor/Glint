@@ -847,22 +847,29 @@ mod tests {
                 assert_eq!(actual, screen.window_rect());
                 let root = view.media.node.Parent().unwrap();
                 let left = view.status.node.Parent().unwrap();
-                let right = view.apps.node.Parent().unwrap();
+                let right = view.cpu.node.Parent().unwrap();
                 assert_ne!(left, root);
                 assert_ne!(right, root);
                 assert_ne!(left, right);
                 assert_eq!(left, view.date.base.node.Parent().unwrap());
                 assert_eq!(right, view.desk.node.Parent().unwrap());
-                assert_eq!(right, view.cpu.node.Parent().unwrap());
+                // Orbit keeps the apps and their icons under Today while
+                // the two side groups slide out from behind the center.
+                assert_eq!(root, view.apps.node.Parent().unwrap());
                 assert!(view
                     .icons
                     .iter()
-                    .all(|icon| icon.node.Parent().unwrap() == right));
-                assert_eq!(crate::HIT.with_borrow(|(_, hit)| hit.len()), 2);
+                    .all(|icon| icon.node.Parent().unwrap() == root));
+                // Only the stationary center pill accepts input during arrival.
+                crate::HIT.with_borrow(|(_, hit)| {
+                    assert_eq!(hit.as_slice(), &[(view.layout.media, 21.)]);
+                });
                 view.cancel(crate::ARRIVED);
                 view.finish_arrival();
                 assert_eq!(view.apps.node.Parent().unwrap(), root);
                 assert_eq!(view.date.base.node.Parent().unwrap(), root);
+                assert_eq!(view.cpu.node.Parent().unwrap(), root);
+                assert_eq!(view.desk.node.Parent().unwrap(), root);
                 assert!(view
                     .icons
                     .iter()

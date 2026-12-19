@@ -150,6 +150,15 @@ impl Menu {
                     "Media & focus",
                 );
                 m.add("\u{e787}", "Open Today", Show(Mode::Day));
+                if s.toast.is_some() || s.pending_notices > 0 {
+                    let count = usize::from(s.toast.is_some()) + s.pending_notices;
+                    let label = if count > 1 {
+                        format!("Clear all notifications ({count})")
+                    } else {
+                        "Clear all notifications".to_string()
+                    };
+                    m.add("\u{e74d}", &label, ClearAllNotices);
+                }
                 if !s.song.title.is_empty() {
                     m.add(
                         if s.song.playing {
@@ -196,6 +205,15 @@ impl Menu {
                 m.add("\u{e787}", "Calendar", Desktop(Tool::Month));
                 m.add("\u{ea8f}", "Notifications", Desktop(Tool::Notifications));
                 m.add("\u{e787}", "Open Today", Show(Mode::Day));
+                if s.toast.is_some() || s.pending_notices > 0 {
+                    let count = usize::from(s.toast.is_some()) + s.pending_notices;
+                    let label = if count > 1 {
+                        format!("Clear all notifications ({count})")
+                    } else {
+                        "Clear all notifications".to_string()
+                    };
+                    m.add("\u{e74d}", &label, ClearAllNotices);
+                }
                 m.add(
                     "\u{e823}",
                     "Date and time settings",
@@ -352,6 +370,8 @@ pub struct Flyout {
     face: Option<QuickFace>,
     strips: Vec<panel::Strip>,
     selected: Option<usize>,
+    hover_pull: Option<(Action, f32, f32)>,
+    last_pull_draw: Option<std::time::Instant>,
 }
 pub fn above(origin: Box2, w: f32, h: f32, width: f32) -> Box2 {
     let y = if origin.y >= h + 8. {
@@ -396,7 +416,7 @@ impl Flyout {
         } else if owner == Owner::Controls {
             (panel::WIDTH, panel::HEIGHT)
         } else {
-            (396., 423.)
+            (396., 432.)
         };
         let source =
             source.filter(|_| !matches!(owner, Owner::App(_) | Owner::Live(_) | Owner::Start));
@@ -453,6 +473,8 @@ impl Flyout {
             face: None,
             strips: vec![],
             selected: None,
+            hover_pull: None,
+            last_pull_draw: None,
         };
         match owner {
             Owner::Calendar => scene.details(&mut f.layer, &[Detail::Clock])?,
@@ -505,11 +527,17 @@ impl Flyout {
                 self.face = Some(QuickFace { art, page, index });
             }
             let face = self.face.as_mut().unwrap();
+            let turned = (page, index) != (face.page, face.index);
+            if turned {
+                self.hover_pull = None;
+                self.last_pull_draw = None;
+            }
+            let hover = self.hover_pull;
             scene.paint(&face.art, |c| {
-                panel::draw(c, s, &mut self.hits, &mut meters)
+                panel::draw(c, s, hover, &mut self.hits, &mut meters)
             })?;
             panel::Strip::sync(&mut self.strips, meters, scene, &face.art, &s.quick)?;
-            if (page, index) != (face.page, face.index) {
+            if turned {
                 let backwards = if page == face.page {
                     index < face.index
                 } else {
@@ -526,6 +554,7 @@ impl Flyout {
         }
         scene.paint_details(&self.layer, s)?;
         let owner = self.owner;
+        let hover = self.hover_pull;
         let hits = &mut self.hits;
         hits.clear();
         scene.paint(&self.layer, |c| {
@@ -578,7 +607,7 @@ impl Flyout {
             } else if owner == Owner::Calendar {
                 crate::calendar::draw(c, s, hits);
             } else {
-                ui::system(c, s, hits);
+                ui::system(c, s, hover, hits);
             }
         })
     }
@@ -623,9 +652,80 @@ impl Flyout {
                 scene.opacity(highlight, 0., 48)?;
             }
         } else if let Some(buttons) = &mut self.buttons {
-            buttons.set(scene, next.map(|i| self.hits[i].0))?;
+            let active = next.filter(|&i| {
+                !matches!(
+                    self.hits[i].1,
+                    Action::Control(crate::quick::Command::Slide(_))
+                )
+            });
+            let quit = active.is_some_and(|i| self.hits[i].1 == Action::Exit);
+            buttons.set_quit_tint(quit)?;
+            buttons.set(scene, active.map(|i| self.hits[i].0))?;
         }
         self.selected = next;
+        Ok(())
+    }
+    pub fn clear_hover(&mut self, scene: &Scene, s: &State) -> Result<()> {
+        self.navigate(scene, None)?;
+        self.last_pull_draw = None;
+        if self.hover_pull.take().is_some() {
+            self.repaint_hover(scene, s)?;
+        }
+        Ok(())
+    }
+    fn repaint_hover(&mut self, scene: &Scene, s: &State) -> Result<()> {
+        let hover = self.hover_pull;
+        match self.owner {
+            Owner::Activity => {
+                let mut scratch = ui::Hits::new();
+                scene.paint(&self.layer, |c| ui::system(c, s, hover, &mut scratch))
+            }
+            Owner::Controls => {
+                if let Some(face) = &self.face {
+                    let mut scratch = ui::Hits::new();
+                    let mut meters = vec![];
+                    scene.paint(&face.art, |c| {
+                        panel::draw(c, s, hover, &mut scratch, &mut meters)
+                    })?;
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+    pub fn track(&mut self, scene: &Scene, local: (f32, f32), s: &State) -> Result<()> {
+        let prev_pull = self.hover_pull;
+        let hit = self.hits.iter().position(|(a, _)| a.has(local.0, local.1));
+        self.navigate(scene, hit)?;
+        if let Some(buttons) = &mut self.buttons {
+            buttons.track(scene, local)?;
+        }
+        if !matches!(self.owner, Owner::Activity | Owner::Controls) {
+            return Ok(());
+        }
+        let desired = hit.filter(|_| scene.motion).and_then(|i| {
+            let (rect, act) = self.hits[i];
+            if matches!(act, Action::Control(crate::quick::Command::Slide(_))) {
+                return None;
+            }
+            let (nx, ny) = magnetic_pull(rect, local);
+            Some((act, nx, ny))
+        });
+        let changed = match (prev_pull, desired) {
+            (None, None) => false,
+            (Some((a, ax, ay)), Some((b, bx, by))) if a == b => {
+                ((ax - bx).abs() > 0.05 || (ay - by).abs() > 0.05)
+                    && self
+                        .last_pull_draw
+                        .is_none_or(|t| t.elapsed().as_millis() >= 16)
+            }
+            _ => true,
+        };
+        if changed {
+            self.hover_pull = desired;
+            self.last_pull_draw = desired.map(|_| std::time::Instant::now());
+            self.repaint_hover(scene, s)?;
+        }
         Ok(())
     }
     pub fn step(&self, delta: i32) -> usize {
@@ -644,7 +744,7 @@ mod tests {
     fn popup_clamps_to_work_area() {
         for w in [1420., 1440., 1536., 1920., 2560.] {
             let l = Layout::new(w, 807., Mode::Bar);
-            let a = above(l.cpu, 396., 423., w);
+            let a = above(l.cpu, 396., 432., w);
             assert!(a.x > a.w && a.x + a.w <= w - 12. && a.y + a.h < l.cpu.y);
             assert!(!a.has(l.main.x + l.main.w * 0.5, l.main.y));
             for i in 0..10 {

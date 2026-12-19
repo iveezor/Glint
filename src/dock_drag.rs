@@ -34,7 +34,7 @@ impl Drag {
     fn target(self, x: f32, y: f32) -> usize {
         let l = self.layout;
         let row = ((y - l.apps.y) / 38.).floor() as usize;
-        let col = ((x - l.apps.x - 9.) / 32.).floor() as usize;
+        let col = ((x - l.grid_start()) / l.pitch()).floor() as usize;
         let row = row.min((l.slots - 1) / l.cols);
         (row * l.cols + col.min(l.cols - 1)).clamp(1, l.slots - 1)
     }
@@ -194,6 +194,7 @@ impl App {
             self.preview_press = None;
             self.v.drop_peek();
             self.v.lift(None)?;
+            self.v.apps.clear_glow(&self.v.scene)?;
             let held = &self.v.icons[d.from];
             self.v.scene.raise(held)?;
             self.v.scene.magnify(held, 1.05, 72)?;

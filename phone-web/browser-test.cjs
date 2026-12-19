@@ -63,7 +63,31 @@ const run=async()=>{
   page=await ctx.newPage();
   page.setDefaultTimeout(12000);
   page.on('pageerror',e=>fail.push(e.message));
-  page.on('console',m=>{if(m.type()==='error')fail.push(m.text().split('#')[0].slice(0,200));});
+  // WebKit on Windows reports the fixture's hard TCP disconnect as a
+  // console error. Allow one exact diagnostic for this socket while the
+  // fixture is forcing a drop. Other console errors still fail the test.
+  const resetMessage="WebSocket connection to '"+host.replace(/^http:/,'ws:')+"/wire' failed: WebSocket network error: error code 56";
+  let forcingDrop=false;
+  page.on('console',m=>{
+    if(m.type()!=='error')return;
+    if(ios&&forcingDrop&&m.text()===resetMessage){
+      forcingDrop=false;
+      console.log('WebKit reported the injected connection reset');
+      return;
+    }
+    fail.push(m.text().split('#')[0].slice(0,200));
+  });
+  async function interrupt(label,whileOffline){
+    forcingDrop=true;
+    try{
+      await action('drop');
+      await check(()=>state().online===false,label+' observed loss');
+      const checkpoint=state().bytes;
+      if(whileOffline)await whileOffline();
+      await check(()=>state().online===true,label+' reconnected');
+      return checkpoint;
+    }finally{forcingDrop=false;}
+  }
   page.on('worker',w=>w.on('close',()=>{}));
   const t0=performance.now();
   await page.goto(link);
@@ -86,6 +110,34 @@ const run=async()=>{
   await other.close();
   assert.ok(state().online);
   console.log('Second browser rejected');
+  // Synthetic offers only. Do not read or change either host clipboard.
+  assert.equal(await page.locator('#bridge').isVisible(),false);
+  await action('send-text');
+  await wait(120);
+  assert.equal(await page.locator('#incoming').inputValue(),'');
+  await action('enable-text');
+  await page.locator('#bridge').waitFor();
+  await page.locator('#outgoing').fill('Phone 🪄\nשלום');
+  await page.locator('#offer-text').click();
+  await check(()=>state().textPending,'pending text');
+  assert.equal(await page.locator('#outgoing').inputValue(),'');
+  await action('dismiss-text');
+  await check(()=>!state().textPending,'dismiss text');
+  await action('send-text');
+  await page.locator('#incoming').waitFor();
+  assert.equal(await page.locator('#incoming').inputValue(),'Glint 🪄\nשלום');
+  await page.locator('#revoke').click();
+  await check(()=>!state().textEnabled,'phone revoked text');
+  assert.equal(await page.locator('#incoming').inputValue(),'');
+  await action('enable-text');
+  await page.locator('#bridge').waitFor();
+  await page.locator('#outgoing').fill('discard on disconnect');
+  await page.locator('#offer-text').click();
+  await check(()=>state().textPending,'second offer');
+  await interrupt('text');
+  await check(()=>!state().textPending&&!state().textEnabled&&state().online,'reconnect clears text');
+  await page.locator('#bridge').waitFor({state:'hidden'});
+  console.log('Manual text, Unicode, dismissal, revoke and reconnect passed');
   const tiny=[{name:'photo.txt',mimeType:'text/plain',buffer:Buffer.from('🌈 a')},{name:'photo.txt',mimeType:'text/plain',buffer:Buffer.from('שלום b')},{name:'שלום 📷.bin',mimeType:'application/octet-stream',buffer:Buffer.alloc(0)}];
   await page.locator('#files').setInputFiles(tiny);
   await check(()=>state().received===3,'three uploads');
@@ -104,10 +156,7 @@ const run=async()=>{
   await snap('progress');
   if(process.env.GLINT_RECONNECT!=='0'){
     await check(()=>state().bytes>0,'upload started');
-    await action('drop');
-    await check(()=>state().online===false,'server observed loss');
-    const checkpoint=state().bytes;
-    await check(()=>state().online===true,'reconnected while sending');
+    const checkpoint=await interrupt('upload');
     assert.ok(state().bytes>=checkpoint||state().received===4,'upload resumed without rewinding');
     console.log('Upload reconnected at byte',checkpoint);
   }
@@ -125,10 +174,7 @@ const run=async()=>{
   await page.locator('#offers button').first().click();
   if(process.env.GLINT_RECONNECT!=='0'){
     await check(()=>state().bytes>0,'download started');
-    await action('drop');
-    await check(()=>state().online===false,'server observed loss mid-download');
-    const checkpoint=state().bytes;
-    await check(()=>state().online===true,'reconnected while receiving');
+    const checkpoint=await interrupt('download');
     assert.ok(state().bytes>=checkpoint||state().sent===1,'download resumed without rewinding');
     console.log('Download reconnected at byte',checkpoint);
   }
@@ -142,10 +188,10 @@ const run=async()=>{
   await page.locator('#files').setInputFiles(source);
   await check(()=>state().bytes>0,'cancel underway');
   if(process.env.GLINT_RECONNECT!=='0'){
-    await action('drop');
-    await check(()=>state().online===false,'disconnect before cancelling');
+    await interrupt('cancel',()=>action('cancel'));
+  }else{
+    await action('cancel');
   }
-  await action('cancel');
   await check(()=>state().bytes===null&&!fs.readdirSync(downloads).some(f=>f.endsWith('.part')),'partial deleted');
   await page.locator('#history').getByText(/Cancelled/).first().waitFor();
   await check(()=>state().online,'back after cancel');

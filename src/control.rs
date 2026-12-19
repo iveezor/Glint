@@ -43,7 +43,7 @@ impl App {
         let scene = &self.v.scene;
         if let Some(f) = &mut self.v.fly {
             if transition {
-                f.navigate(scene, None)?;
+                f.clear_hover(scene, &self.s)?;
             }
             f.draw(scene, &self.s)?;
         }
@@ -67,9 +67,18 @@ impl App {
                 }
             }
             if q.changing.is_none() {
-                let detail = show && q.page == Bluetooth
-                    || ((show && q.page == Main || interest & (1 << 21) != 0)
-                        && q.last_devices.is_none_or(|t| t.elapsed().as_secs() >= 12));
+                let watching = d.watching_bluetooth();
+                let bt_on = matches!(
+                    q.wireless.bluetooth,
+                    crate::radios::Switch::On | crate::radios::Switch::Loading
+                );
+                let detail = (bt_on && !q.bt_devices_ready)
+                    || (show && q.page == Bluetooth)
+                    || (q.last_devices.is_none()
+                        && (show && q.page == Main || interest & (1 << 21) != 0))
+                    || (!watching
+                        && q.wireless.bluetooth == crate::radios::Switch::On
+                        && q.last_devices.is_none_or(|t| t.elapsed().as_secs() >= 15));
                 if !only_widgets || show || interest & (3 << 20) != 0 {
                     d.wireless(detail);
                 }
@@ -83,6 +92,7 @@ impl App {
     }
     pub fn device_updates(&mut self) -> Result<()> {
         let mut tray = false;
+        let mut bt_sync = false;
         let mut changed = 0;
         let mut redraw = false;
         let mut note = None;
@@ -154,6 +164,9 @@ impl App {
                 }
                 Update::Radio(mut state, detail, error) => {
                     note = error.or(note);
+                    let phase_before = q.bluetooth_phase();
+                    let was_ready = q.bt_devices_ready;
+                    let prev_count = q.wireless.devices.as_ref().map_or(0, Vec::len);
                     if !detail && state.bluetooth == q.wireless.bluetooth {
                         state.devices = q.wireless.devices.clone();
                     }
@@ -166,8 +179,21 @@ impl App {
                         q.devices_ready = false;
                         q.last_devices = None;
                     }
+                    if state.bluetooth != crate::radios::Switch::On {
+                        q.bt_devices_ready = false;
+                    } else if let Some(devices) = &state.devices {
+                        if (was_ready && devices.len() > prev_count)
+                            || (phase_before == crate::quick::BluetoothPhase::Searching
+                                && !devices.is_empty())
+                        {
+                            q.bt_connected_pulse = q.bt_connected_pulse.wrapping_add(1);
+                            bt_sync = true;
+                        }
+                        q.bt_devices_ready = true;
+                    }
                     if q.changing.take().is_some() {
                         redraw = true;
+                        bt_sync = true;
                     }
                     if let Some((name, then)) = &q.joining {
                         if name.matches_profile(&state.connected) || then.elapsed().as_secs() >= 12
@@ -193,6 +219,9 @@ impl App {
                         tray = true;
                         redraw |= matches!(q.page, Main | Wifi | Bluetooth | Networks);
                         q.wireless = state;
+                    }
+                    if q.bluetooth_phase() != phase_before {
+                        bt_sync = true;
                     }
                 }
                 Update::Networks(res) => {
@@ -223,6 +252,9 @@ impl App {
         self.repaint_widgets(changed);
         if tray {
             self.paint_status()?;
+        }
+        if tray || bt_sync {
+            self.sync_bt_badge()?;
         }
         if refresh {
             self.query_devices();
@@ -436,6 +468,9 @@ impl App {
                 } else {
                     self.s.quick.simulate_switch(kind, on);
                     self.paint_status()?;
+                }
+                if kind == crate::radios::Kind::Bluetooth {
+                    self.sync_bt_badge()?;
                 }
                 self.s.quick.message = "";
                 self.paint_controls(false)?;

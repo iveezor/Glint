@@ -124,6 +124,12 @@ pub fn alias_score(route: &str, q: &str) -> Option<u8> {
 pub fn alias(route: &str, q: &str) -> bool {
     alias_score(route, q).is_some()
 }
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum BluetoothPhase {
+    Off,
+    Searching,
+    Connected,
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Command {
     Page(Page),
@@ -151,6 +157,8 @@ pub struct Controls {
     pub sound_ready: bool,
     pub light_ready: bool,
     pub devices_ready: bool,
+    pub bt_devices_ready: bool,
+    pub bt_connected_pulse: u64,
     pub last_devices: Option<Instant>,
     pub mixer_ready: bool,
     pub monitors: Vec<Monitor>,
@@ -220,6 +228,7 @@ impl Controls {
             sound_ready: true,
             light_ready: true,
             devices_ready: true,
+            bt_devices_ready: true,
             mixer_ready: true,
             monitors: vec![
                 Monitor {
@@ -294,6 +303,28 @@ impl Controls {
             self.sound.line(c).map(|l| l.level)
         }
     }
+    pub fn bluetooth_phase(&self) -> BluetoothPhase {
+        if self.changing == Some(Kind::Bluetooth) {
+            return if self.wireless.bluetooth == Switch::Off {
+                BluetoothPhase::Searching
+            } else {
+                BluetoothPhase::Off
+            };
+        }
+        if self.wireless.bluetooth != Switch::On {
+            return BluetoothPhase::Off;
+        }
+        if self
+            .wireless
+            .devices
+            .as_ref()
+            .is_some_and(|devices| !devices.is_empty())
+        {
+            BluetoothPhase::Connected
+        } else {
+            BluetoothPhase::Searching
+        }
+    }
     pub fn simulate_switch(&mut self, kind: Kind, on: bool) {
         let v = if on { Switch::On } else { Switch::Off };
         match kind {
@@ -307,9 +338,14 @@ impl Controls {
                 self.wireless.internet = on;
             }
             Kind::Bluetooth => {
+                let prev = self.wireless.devices.as_ref().map_or(0, Vec::len);
                 self.wireless.bluetooth = v;
                 self.wireless.devices =
                     on.then(|| vec!["Studio headphones".into(), "Travel mouse".into()]);
+                self.bt_devices_ready = on;
+                if on && prev == 0 {
+                    self.bt_connected_pulse = self.bt_connected_pulse.wrapping_add(1);
+                }
             }
         }
     }
@@ -365,5 +401,22 @@ mod tests {
         assert_eq!(q.destination(3000, 10), None);
         q.pin = "a".into();
         assert_eq!(q.destination(3300, 800), None);
+    }
+    #[test]
+    fn bluetooth_phase_distinguishes_off_searching_and_connected() {
+        let mut q = Controls::default();
+        assert_eq!(q.bluetooth_phase(), BluetoothPhase::Off);
+        q.wireless.bluetooth = Switch::Off;
+        q.changing = Some(Kind::Bluetooth);
+        assert_eq!(q.bluetooth_phase(), BluetoothPhase::Searching);
+        q.changing = None;
+        q.wireless.bluetooth = Switch::On;
+        assert_eq!(q.bluetooth_phase(), BluetoothPhase::Searching);
+        q.wireless.devices = Some(vec![]);
+        assert_eq!(q.bluetooth_phase(), BluetoothPhase::Searching);
+        q.wireless.devices = Some(vec!["AirPods".into()]);
+        assert_eq!(q.bluetooth_phase(), BluetoothPhase::Connected);
+        q.changing = Some(Kind::Bluetooth);
+        assert_eq!(q.bluetooth_phase(), BluetoothPhase::Off);
     }
 }

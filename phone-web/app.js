@@ -29,12 +29,22 @@ function touchSession(){
   try{sessionStorage.setItem('glint-session',JSON.stringify({...session,expiry:Date.now()+900000}));}catch{}
 }
 function showMessage(message){text('message',message);hide('message',!message);}
+let clipTimer,clipExpiry=0;
+function clearIncoming(){
+  clearTimeout(clipTimer);clipExpiry=0;
+  byId('incoming').value='';hide('received-text');
+}
+function bridge(enabled){
+  clearIncoming();
+  byId('outgoing').value='';text('clipstatus','');hide('bridge',!enabled);
+}
 function gate(title,body){
   text('gate-title',title);text('gate-text',body);hide('gate',false);hide('transfer');hide('disconnect');
 }
 function disconnected(message){
   if(ended)return;
   ended=true;
+  bridge(false);hide('photo');
   session=null;
   worker?.terminate();worker=null;
   try{sessionStorage.removeItem('glint-session');}catch{}
@@ -157,6 +167,7 @@ function event({data:p}){
       text('code',p.code.slice(0,3)+' '+p.code.slice(3));
       hide('code-box',false);hide('leave',false);break;
     case 'ready':
+      bridge(false);byId('photo').disabled=false;
       paired=true;touchSession();hide('gate');hide('disconnect',false);hide('transfer',false);
       text('status','Connected to your PC');
       byId('status').classList.remove('paused');byId('send').disabled=false;showMessage('');break;
@@ -165,7 +176,17 @@ function event({data:p}){
     case 'progress':updateProgress(p);break;
     case 'complete':complete(p);break;
     case 'warning':showMessage(p.message);break;
+    case 'bridge':bridge(p.enabled);break;
+    case 'clipstatus':text('clipstatus',p.message);break;
+    case 'clip':
+      if(byId('bridge').hidden)break;
+      clearIncoming();
+      byId('incoming').value=p.text;hide('received-text',false);
+      clipExpiry=Date.now()+60000;
+      clipTimer=setTimeout(clearIncoming,60000);
+      text('clipstatus','Review before copying.');break;
     case 'paused':
+      bridge(false);byId('photo').disabled=true;
       if(!paired){gate('Reconnecting','Check that both devices are on the same Wi-Fi.');hide('code-box');}
       else{
         text('status','Reconnecting… Keep this page open.');
@@ -204,12 +225,39 @@ function start(){
 }
 byId('leave').onclick=byId('disconnect').onclick=()=>send('stop');
 byId('send').onclick=()=>byId('files').click();
+byId('photo').onclick=()=>byId('camera').click();
+byId('offer-text').onclick=()=>{
+  const value=byId('outgoing').value;
+  if(!value.trim()||new TextEncoder().encode(value).length>2048||/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(value)){
+    text('clipstatus','Use plain text up to 2 KiB.');return;
+  }
+  send('clip',{text:value});
+  byId('outgoing').value='';
+  text('clipstatus','Offering text…');
+};
+byId('revoke').onclick=()=>{bridge(false);send('revoke');};
+byId('dismiss-text').onclick=clearIncoming;
+byId('copy-text').onclick=async()=>{
+  if(Date.now()>=clipExpiry)return clearIncoming();
+  const input=byId('incoming');
+  input.focus();input.select();input.setSelectionRange(0,input.value.length);
+  try{
+    // A local HTTP page normally has no Async Clipboard API.
+    if(navigator.clipboard?.writeText)await navigator.clipboard.writeText(input.value);
+    else if(!document.execCommand('copy'))throw Error();
+    clearIncoming();text('clipstatus','Copied to your clipboard.');
+  }catch{text('clipstatus','Long press the selected text and choose Copy.');}
+};
 byId('clear').onclick=clearHistory;
-byId('files').onchange=e=>{
+byId('camera').onchange=byId('files').onchange=e=>{
   const files=Array.from(e.target.files);
   e.target.value='';
   if(files.length){showMessage('');send('upload',{files});}
 };
-document.addEventListener('visibilitychange',()=>{if(!document.hidden)send('resume');});
+document.addEventListener('visibilitychange',()=>{
+  if(clipExpiry&&Date.now()>=clipExpiry)clearIncoming();
+  if(!document.hidden)send('resume');
+});
+window.addEventListener('pagehide',()=>bridge(false));
 window.addEventListener('online',()=>send('resume'));
 try{start();}catch{disconnected('Open this code in an up-to-date mobile browser.');}

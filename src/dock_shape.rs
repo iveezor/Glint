@@ -61,6 +61,16 @@ impl Picture {
         (1. - solid / 12.).clamp(0., 1.)
     }
 }
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) enum Orbit {
+    #[default]
+    Independent,
+    // Keep the original content visual, hit target and expansion owner.
+    Content,
+    Wing(f32),
+    Rail,
+}
+
 #[derive(Clone, Copy, Debug)]
 struct Profile {
     w: f32,
@@ -69,12 +79,30 @@ struct Profile {
     visible: f32,
     icon: Option<Crown>,
     panel: Option<Sheet>,
+    orbit: Orbit,
 }
 
 impl Profile {
     // A round cap with a horizontal tangent at the apex and both shoulders.
     // Returning the derivative too keeps adjacent Bezier segments tangent.
     fn arch(self, x: f32) -> (f32, f32) {
+        if self.orbit == Orbit::Rail && self.panel.is_none() {
+            // The plateau and the two shoulders belong to one clipped glass path.
+            // A cubic smoothstep meets the straight rail with zero slope.
+            let dx = x - self.w * 0.5;
+            let limit = (self.w * 0.5 - self.radius - 2.).min(184.);
+            let t = ((limit - dx.abs()) / 34.).clamp(0., 1.);
+            let (lift, slope) = self.hover_arch(x);
+            let weight = t * t * (3. - 2. * t);
+            let derivative = -dx.signum() * 6. * t * (1. - t) / 34.;
+            return (
+                lift - (42. + lift) * weight,
+                slope * (1. - weight) - (42. + lift) * derivative,
+            );
+        }
+        self.hover_arch(x)
+    }
+    fn hover_arch(self, x: f32) -> (f32, f32) {
         let Some(crown) = self.icon.filter(|_| self.panel.is_none()) else {
             return (0., 0.);
         };
@@ -130,6 +158,11 @@ impl Profile {
                 self.w - self.visible
             } else {
                 self.w
+                    + if let Orbit::Wing(extra) = self.orbit {
+                        extra
+                    } else {
+                        0.
+                    }
             };
             let (lift, slope) = arch(edge - dir * self.radius);
             let r = self
@@ -233,9 +266,20 @@ impl IGeometrySource2DInterop_Impl for Outline_Impl {
 
 pub(super) struct Pill {
     path: RefCell<CompositionPathGeometry>,
+    blur_visual: Option<SpriteVisual>,
+    blur_enabled: Cell<bool>,
+    blur_clip: RefCell<Option<CompositionGeometricClip>>,
     art: ShapeVisual,
     compact: SpriteVisual,
     fill: CompositionSpriteShape,
+    glow_visual: SpriteVisual,
+    glow_clip: RefCell<CompositionGeometricClip>,
+    glow_brush: CompositionRadialGradientBrush,
+    rim_visual: ShapeVisual,
+    rim_shape: CompositionSpriteShape,
+    glow_active: Cell<bool>,
+    last_cursor: Cell<Option<(f32, f32)>>,
+    prism_stretch: Cell<f32>,
     profile: Cell<Profile>,
     viewport: Cell<Box2>,
 }
@@ -246,6 +290,7 @@ impl Pill {
         compact: &SpriteVisual,
         area: Box2,
         radius: f32,
+        blur_brush: Option<&CompositionEffectBrush>,
     ) -> Result<Self> {
         let path = comp.CreatePathGeometry()?;
         let profile = Profile {
@@ -255,20 +300,78 @@ impl Pill {
             visible: area.w,
             icon: None,
             panel: None,
+            orbit: Orbit::Independent,
         };
         path.SetPath(&profile.outline().path()?)?;
+
+        // True frosted Liquid Glass backdrop visual clipped strictly to the live
+        // morphing pill/panel path and inserted BELOW `art` so `fill` tints over
+        // 100%-opaque Gaussian-blurred desktop pixels (zero sharp text bleed).
+        let (blur_visual, blur_clip) = if let Some(brush) = blur_brush {
+            let clip = comp.CreateGeometricClipWithGeometry(&path)?;
+            let vis = comp.CreateSpriteVisual()?;
+            vis.SetClip(&clip)?;
+            vis.SetBrush(brush)?;
+            vis.SetOpacity(1.)?;
+            (Some(vis), Some(clip))
+        } else {
+            (None, None)
+        };
+
         let art = comp.CreateShapeVisual()?;
         let fill = comp.CreateSpriteShapeWithGeometry(&path)?;
         fill.SetFillBrush(&nightfall::finish(comp, false)?)?;
-        fill.SetStrokeBrush(&nightfall::finish(comp, true)?)?;
-        fill.SetStrokeThickness(0.74)?;
         art.Shapes()?.Append(&fill)?;
+
+        let glow_brush = comp.CreateRadialGradientBrush()?;
+        glow_brush.SetMappingMode(CompositionMappingMode::Absolute)?;
+        let stops = glow_brush.ColorStops()?;
+        for (pos, argb) in [
+            (0.00, 0x44b8f2ff),
+            (0.20, 0x3086caff),
+            (0.40, 0x1c72a4f6),
+            (0.60, 0x0c787ce6),
+            (0.76, 0x04787ce6),
+            (0.90, 0x01787ce6),
+            (1.00, 0x00787ce6),
+        ] {
+            stops.Append(&comp.CreateColorGradientStopWithOffsetAndColor(pos, color(argb))?)?;
+        }
+        let glow_clip = comp.CreateGeometricClipWithGeometry(&path)?;
+        let glow_visual = comp.CreateSpriteVisual()?;
+        glow_visual.SetClip(&glow_clip)?;
+        glow_visual.SetBrush(&glow_brush)?;
+        glow_visual.SetOpacity(0.)?;
+
+        let rim_visual = comp.CreateShapeVisual()?;
+        let rim_shape = comp.CreateSpriteShapeWithGeometry(&path)?;
+        rim_shape.SetStrokeBrush(&nightfall::finish(comp, true)?)?;
+        rim_shape.SetStrokeThickness(0.74)?;
+        rim_visual.Shapes()?.Append(&rim_shape)?;
+
+        let art_kids = art.Children()?;
+        art_kids.InsertAtTop(&glow_visual)?;
+        art_kids.InsertAtTop(&rim_visual)?;
         parent.Children()?.InsertAtBottom(&art)?;
+        if let Some(vis) = &blur_visual {
+            parent.Children()?.InsertAtBottom(vis)?;
+        }
         let pill = Self {
             path: RefCell::new(path),
+            blur_visual,
+            blur_enabled: Cell::new(true),
+            blur_clip: RefCell::new(blur_clip),
             art,
             compact: compact.clone(),
             fill,
+            glow_visual,
+            glow_clip: RefCell::new(glow_clip),
+            glow_brush,
+            rim_visual,
+            rim_shape,
+            glow_active: Cell::new(false),
+            last_cursor: Cell::new(None),
+            prism_stretch: Cell::new(1.0),
             profile: Cell::new(profile),
             viewport: Cell::new(Box2::default()),
         };
@@ -284,6 +387,11 @@ impl Pill {
         let mut left = -5f32;
         let mut right = p.w + 5.;
         let mut top = -19f32;
+        match p.orbit {
+            Orbit::Wing(extra) => right += extra,
+            Orbit::Rail => top = -52.,
+            _ => {}
+        }
         if let Some(sheet) = p.panel {
             let a = sheet.rect;
             // Reserve a little room for elastic settling. Compact surfaces
@@ -299,9 +407,20 @@ impl Pill {
         }
         let area = b(left, top, right - left, p.h + 3. - top);
         if area != old {
+            if let Some(vis) = &self.blur_visual {
+                vis.SetOffset(xyz(left, top, 0.))?;
+                vis.SetSize(v(area.w, area.h))?;
+            }
+            if let Some(clip) = self.blur_clip.borrow().as_ref() {
+                clip.SetOffset(v(-left, -top))?;
+            }
             self.art.SetOffset(xyz(left, top, 0.))?;
             self.art.SetSize(v(area.w, area.h))?;
             self.fill.SetOffset(v(-left, -top))?;
+            self.glow_visual.SetSize(v(area.w, area.h))?;
+            self.glow_clip.borrow().SetOffset(v(-left, -top))?;
+            self.rim_visual.SetSize(v(area.w, area.h))?;
+            self.rim_shape.SetOffset(v(-left, -top))?;
             self.viewport.set(area);
         }
         Ok(())
@@ -309,7 +428,7 @@ impl Pill {
     fn update(&self, comp: &Compositor, next: Profile, duration: i64, resize: bool) -> Result<()> {
         let old = self.profile.replace(next);
         let prev_view = self.viewport.get();
-        if old.panel != next.panel {
+        if old.panel != next.panel || old.orbit != next.orbit {
             self.fit(duration > 0)?;
         }
         let next_view = self.viewport.get();
@@ -323,7 +442,18 @@ impl Pill {
                 let rest = comp.CreatePathGeometry()?;
                 rest.SetPath(&target)?;
                 let clip = comp.CreateGeometricClipWithGeometry(&rest)?;
+                let glow_clip = comp.CreateGeometricClipWithGeometry(&rest)?;
+                glow_clip.SetOffset(v(-next_view.x, -next_view.y))?;
+                if let Some(vis) = &self.blur_visual {
+                    let bclip = comp.CreateGeometricClipWithGeometry(&rest)?;
+                    bclip.SetOffset(v(-next_view.x, -next_view.y))?;
+                    vis.SetClip(&bclip)?;
+                    self.blur_clip.replace(Some(bclip));
+                }
                 self.fill.SetGeometry(&rest)?;
+                self.glow_visual.SetClip(&glow_clip)?;
+                self.glow_clip.replace(glow_clip);
+                self.rim_shape.SetGeometry(&rest)?;
                 self.compact.SetClip(&clip)?;
                 self.path.replace(rest);
                 return Ok(());
@@ -337,7 +467,11 @@ impl Pill {
         let a = comp.CreatePathKeyFrameAnimation()?;
         a.SetDuration(ms(duration))?;
         if let Some((from, to)) = old.icon.zip(next.icon).filter(|(from, to)| {
-            old.panel.is_none() && next.panel.is_none() && from.center != to.center
+            old.orbit != Orbit::Rail
+                && next.orbit != Orbit::Rail
+                && old.panel.is_none()
+                && next.panel.is_none()
+                && from.center != to.center
         }) {
             // Keep the first frame implicit even on a rapid reversal.
             // One extra path suffices for a single slot, three for skips.
@@ -409,6 +543,11 @@ impl Pill {
         clip.SetOffset(v(-rect.x, -rect.y))?;
         l.node.SetClip(&clip)?;
         let p = self.profile.get();
+        if self.glow_active.replace(false) {
+            self.last_cursor.set(None);
+            self.glow_visual.StopAnimation(h!("Opacity"))?;
+            self.glow_visual.SetOpacity(0.)?;
+        }
         if p.panel.is_none() {
             self.label(comp, false, duration)?;
         }
@@ -433,8 +572,129 @@ impl Pill {
         }
         Ok(())
     }
+    pub(super) fn track_glow(&self, scene: &Scene, local: (f32, f32)) -> Result<()> {
+        let p = self.profile.get();
+        if p.panel.is_some() {
+            return self.clear_glow(scene);
+        }
+        let view = self.viewport.get();
+        let min_x = (p.w - p.visible).max(0.);
+        let lx = local.0.clamp(min_x, p.w);
+        let ly = local.1.clamp(-14., p.h);
+        if !scene.motion {
+            let cx = p.w - p.visible * 0.5 - view.x;
+            let cy = p.h * 0.5 - view.y;
+            self.glow_brush.SetEllipseCenter(v(cx, cy))?;
+            self.glow_brush.SetEllipseRadius(v(114., 66.))?;
+            self.glow_brush.SetGradientOriginOffset(v(0., 0.))?;
+        } else {
+            let (vx, vy) = self.last_cursor.get().map_or((0., 0.), |(px, py)| {
+                ((lx - px).clamp(-18., 18.), (ly - py).clamp(-18., 18.))
+            });
+            self.last_cursor.set(Some((lx, ly)));
+            let stretch = self.prism_stretch.get().clamp(0.0, 2.0);
+            let rx = 114. * (1. + vx.abs() * 0.025 * stretch);
+            let ry = 66. * (1. + vy.abs() * 0.02 * stretch);
+            self.glow_brush
+                .SetEllipseCenter(v(lx - view.x, ly - view.y))?;
+            self.glow_brush.SetEllipseRadius(v(rx, ry))?;
+            self.glow_brush.SetGradientOriginOffset(v(
+                (-vx * 0.45).clamp(-10., 10.),
+                (-vy * 0.45).clamp(-8., 8.),
+            ))?;
+        }
+        if !self.glow_active.replace(true) {
+            scene.alpha(&self.glow_visual, 1., 140)?;
+        }
+        Ok(())
+    }
+    pub(super) fn apply_theme(
+        &self,
+        scene: &Scene,
+        tokens: &crate::theme_studio::ThemeTokens,
+    ) -> Result<()> {
+        let comp = &scene.comp;
+        let tokens = tokens.clamped();
+        let brush = scene.themed_frost(&tokens);
+        if let (Some(vis), Some(tint)) = (&self.blur_visual, &brush) {
+            vis.SetBrush(tint)?;
+        }
+        let clamped = tokens.for_backdrop(self.blur_visual.is_some() && brush.is_some());
+        self.blur_enabled.set(clamped.optics.frost_sigma > 0.);
+        if let Some(vis) = &self.blur_visual {
+            vis.SetOpacity(
+                if self.blur_enabled.get() && self.profile.get().orbit != Orbit::Content {
+                    1.0
+                } else {
+                    0.0
+                },
+            )?;
+        }
+        self.prism_stretch
+            .set(clamped.optics.prism_velocity_stretch);
+        self.fill
+            .SetFillBrush(&crate::theme_studio::surface_brush(comp, &clamped, false)?)?;
+        self.rim_shape
+            .SetStrokeBrush(&crate::theme_studio::surface_brush(comp, &clamped, true)?)?;
+        let stops = self.glow_brush.ColorStops()?;
+        stops.Clear()?;
+        for (pos, argb) in clamped.prism_glow_stops() {
+            stops.Append(&comp.CreateColorGradientStopWithOffsetAndColor(pos, color(argb))?)?;
+        }
+        Ok(())
+    }
+    pub(super) fn clear_glow(&self, scene: &Scene) -> Result<()> {
+        self.last_cursor.set(None);
+        if self.glow_active.replace(false) {
+            scene.alpha(&self.glow_visual, 0., 140)?;
+        }
+        Ok(())
+    }
 }
 impl Layer {
+    pub(crate) fn orbit_skin(&self, scene: &Scene, orbit: Orbit, duration: i64) -> Result<()> {
+        let Some(skin) = &self.skin else {
+            return Ok(());
+        };
+        let cur = skin.profile.get();
+        if cur.orbit == orbit {
+            return Ok(());
+        }
+        let opacity = if orbit == Orbit::Content { 0. } else { 1. };
+        skin.art.SetOpacity(opacity)?;
+        if let Some(vis) = &skin.blur_visual {
+            vis.SetOpacity(if skin.blur_enabled.get() { opacity } else { 0. })?;
+        }
+        skin.update(
+            &scene.comp,
+            Profile { orbit, ..cur },
+            if scene.motion { duration } else { 0 },
+            true,
+        )
+    }
+
+    pub fn apply_theme(
+        &self,
+        scene: &Scene,
+        tokens: &crate::theme_studio::ThemeTokens,
+    ) -> Result<()> {
+        if let Some(p) = &self.skin {
+            p.apply_theme(scene, tokens)?;
+        }
+        Ok(())
+    }
+    pub fn track_glow(&self, scene: &Scene, local: (f32, f32)) -> Result<()> {
+        if let Some(p) = &self.skin {
+            p.track_glow(scene, local)?;
+        }
+        Ok(())
+    }
+    pub fn clear_glow(&self, scene: &Scene) -> Result<()> {
+        if let Some(p) = &self.skin {
+            p.clear_glow(scene)?;
+        }
+        Ok(())
+    }
     pub fn holding_panel(&self) -> bool {
         self.skin
             .as_ref()
@@ -494,13 +754,6 @@ impl Scene {
     pub fn sheet(&self, area: Box2, r: f32) -> Result<Layer> {
         let mut layer = self.texture(area, 0., 1., None)?;
         layer.radius = r;
-        if let Some(brush) = &self.tint {
-            let light = self.comp.CreateSpriteVisual()?;
-            light.SetSize(v(area.w, area.h))?;
-            light.SetBrush(brush)?;
-            light.SetOpacity(0.135)?;
-            layer.node.Children()?.InsertAtBottom(&light)?;
-        }
         self.add_edges(&mut layer)?;
         Ok(layer)
     }
@@ -664,12 +917,33 @@ mod tests {
             w,
             h: l.apps.h,
             visible: w,
+            orbit: Orbit::Independent,
             radius: 17.5,
             icon: i.filter(|n| *n < l.cols).map(|n| Crown {
                 center: l.icon(n).x - l.apps.x + 16.,
                 roundness: 0.,
             }),
             panel: None,
+        }
+    }
+
+    #[test]
+    fn orbit_shoulders_stay_smooth_and_the_tab_survives_hover() {
+        let l = Layout::new(1440., 807., Mode::Bar).with_pins(6);
+        for i in 0..l.slots {
+            let p = Profile {
+                orbit: Orbit::Rail,
+                ..profile(l, Some(i))
+            };
+            let cx = p.w / 2.;
+            for dx in [-145., 0., 145.] {
+                assert_eq!(p.arch(cx + dx), (-42., 0.));
+            }
+            assert!(p.arch(cx + 184.).0.abs() < 0.001);
+            assert_eq!(
+                p.outline().curves.len(),
+                profile(l, None).outline().curves.len()
+            );
         }
     }
 
@@ -826,6 +1100,7 @@ mod tests {
                 h,
                 visible,
                 radius: h / 2.,
+                orbit: Orbit::Independent,
                 icon: None,
                 panel: None,
             };
@@ -867,6 +1142,7 @@ mod tests {
             w: 204.,
             h: 35.,
             visible: 204.,
+            orbit: Orbit::Independent,
             radius: 17.5,
             icon: None,
             panel: None,

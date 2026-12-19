@@ -32,6 +32,22 @@ fn demo_and_unopened_pages_have_no_service() {
     assert!(phone.service.is_none());
 }
 #[test]
+fn disabling_phone_revokes_approval() {
+    let mut phone = Phone::default();
+    phone.view.stage = Stage::Paired;
+    phone.view.online = true;
+    phone.view.text_enabled = true;
+    phone.view.text_offer = Some(clipboard::Offer::new("fixture".into()).unwrap());
+    assert!(phone.text_offer().is_some());
+    phone.set_enabled(false);
+    assert!(!phone.active());
+    assert!(!phone.text_enabled());
+    assert!(phone.text_offer().is_none());
+    assert!(phone.disabled);
+    assert!(phone.service.is_none());
+}
+
+#[test]
 #[ignore = "interactive fixture for the browser integration suite"]
 fn loopback_browser() {
     let Some(root) = env::var_os("GLINT_PHONE_QA").map(PathBuf::from) else {
@@ -68,7 +84,8 @@ fn loopback_browser() {
                 "stage":format!("{:?}",snapshot.stage),
                 "online":snapshot.online,"device":snapshot.device,"code":snapshot.code,
                 "received":snapshot.received,"sent":snapshot.sent,"offers":snapshot.offers,
-                "bytes":snapshot.progress.as_ref().map(|p|p.done),"message":snapshot.message
+                "bytes":snapshot.progress.as_ref().map(|p|p.done),"message":snapshot.message,
+                "textEnabled":snapshot.text_enabled,"textPending":snapshot.text_offer.is_some()
             });
             let tmp = root.join("state.json.tmp");
             let state = root.join("state.json");
@@ -88,6 +105,17 @@ fn loopback_browser() {
                     "drop" => Some(Request::DropConnection),
                     "approve" => Some(Request::Tap(Tap::Allow(snapshot.code))),
                     "wrong" => Some(Request::Tap(Tap::Allow(snapshot.code + 1))),
+                    "enable-text" => Some(Request::Text(
+                        snapshot.connection,
+                        clipboard::Command::Enable,
+                    )),
+                    "send-text" => Some(Request::Text(
+                        snapshot.connection,
+                        clipboard::Command::Send("Glint 🪄\nשלום".into()),
+                    )),
+                    "dismiss-text" => snapshot.text_offer.as_ref().map(|o| {
+                        Request::Text(snapshot.connection, clipboard::Command::Dismiss(o.id))
+                    }),
                     "cancel" => snapshot
                         .progress
                         .as_ref()

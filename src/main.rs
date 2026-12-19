@@ -1,4 +1,5 @@
 #![windows_subsystem = "windows"]
+mod actions;
 mod arrival;
 mod audio;
 mod banner;
@@ -35,7 +36,9 @@ mod workspace;
 use preview::Peek;
 mod icon_flow;
 mod shell;
+mod suite;
 mod taskbar;
+mod theme_studio;
 mod ui;
 mod update;
 mod widget_art;
@@ -50,7 +53,14 @@ use windows::{
     Win32::{
         Foundation::*,
         Graphics::{Dwm::*, Gdi::*},
-        System::{LibraryLoader::GetModuleHandleW, WinRT::*},
+        System::{
+            DataExchange::{
+                AddClipboardFormatListener, GetClipboardSequenceNumber,
+                RemoveClipboardFormatListener,
+            },
+            LibraryLoader::GetModuleHandleW,
+            WinRT::*,
+        },
         UI::{HiDpi::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
     },
 };
@@ -58,8 +68,11 @@ const LOST: u32 = WM_APP + 2;
 const REPOSITION: u32 = WM_APP + 3;
 const OPEN: u32 = WM_APP + 4;
 const INTRODUCE: u32 = WM_APP + 10;
+const CLIPBOARD_RETRY: usize = 24;
+const PRISM_FRAME: usize = 25;
 const WELCOME: usize = 21;
 const ARRIVED: usize = 22;
+const DEMO_ALERT: usize = 23;
 const WELCOME_MS: u32 = 5_000;
 const SETUP: u32 = WM_APP + 12;
 const LEAVE: u32 = 0x02a3;
@@ -83,6 +96,7 @@ const CANCEL_DRAG: u32 = WM_APP + 7;
 const PREVIEW_READY: u32 = WM_APP + 8;
 const FRAME_READY: u32 = WM_APP + 9;
 const FRAME_FALLBACK: usize = 15;
+const HSHELL_RUDEAPPACTIVATED: u32 = HSHELL_WINDOWACTIVATED | HSHELL_HIGHBIT;
 thread_local! {static PREVIEW_HIT:std::cell::Cell<Option<preview::Footprint>>=const{std::cell::Cell::new(None)};}
 thread_local! {static PREVIOUS:std::cell::Cell<HWND>=const{std::cell::Cell::new(HWND(std::ptr::null_mut()))};}
 thread_local! {static EDIT_HIT:std::cell::Cell<Option<Box2>>=const{std::cell::Cell::new(None)};}
@@ -90,6 +104,18 @@ thread_local! {static LIFTED_HIT:std::cell::Cell<Option<Box2>>=const{std::cell::
 thread_local! {static HIT:RefCell<(f32,Vec<(Box2,f32)>)>=const{RefCell::new((1.,Vec::new()))};}
 fn point(l: LPARAM) -> (f32, f32) {
     (l.0 as i16 as f32, (l.0 >> 16) as i16 as f32)
+}
+fn remember_previous(h: HWND) {
+    if h.0.is_null() {
+        return;
+    }
+    let mut pid = 0u32;
+    unsafe {
+        GetWindowThreadProcessId(h, Some(&mut pid));
+    }
+    if pid != 0 && pid != std::process::id() {
+        PREVIOUS.set(h);
+    }
 }
 unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     let post = |msg| {
@@ -132,7 +158,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
         }
         WM_CAPTURECHANGED | WM_CANCELMODE => post(CANCEL_DRAG),
         WM_ACTIVATE if w.0 & 65535 == 0 => post(LOST),
-        WM_ACTIVATE if l.0 != 0 => PREVIOUS.set(HWND(l.0 as _)),
+        WM_ACTIVATE if l.0 != 0 => remember_previous(HWND(l.0 as _)),
         WM_DISPLAYCHANGE | WM_DPICHANGED | WM_SETTINGCHANGE => post(REPOSITION),
         WM_ERASEBKGND => return LRESULT(1),
         WM_DESTROY => PostQuitMessage(0),
@@ -209,6 +235,13 @@ impl Screen {
     fn width(self) -> f32 {
         (self.r.right - self.r.left) as f32 / self.scale
     }
+    fn responsive_metrics(self) -> theme_studio::ResponsiveMetrics {
+        theme_studio::ResponsiveMetrics::for_viewport(
+            (self.bounds.right - self.bounds.left).max(320) as u32,
+            (self.bounds.bottom - self.bounds.top).max(240) as u32,
+            self.dpi,
+        )
+    }
     fn layout(self, mode: Mode) -> Layout {
         Layout::new(self.width(), 807., mode)
     }
@@ -272,6 +305,7 @@ struct DayHover {
     field: TaskEntry,
     light: Rollover,
     check: Layer,
+    check_rect: Option<Box2>,
 }
 impl DayHover {
     fn new(scene: &Scene, parent: &Layer) -> Result<Self> {
@@ -283,7 +317,24 @@ impl DayHover {
             field: TaskEntry::new(scene, parent)?,
             light,
             check,
+            check_rect: None,
         })
+    }
+    fn track(&mut self, scene: &Scene, local: (f32, f32)) -> Result<()> {
+        self.light.track(scene, local)?;
+        if let Some(t) = self.check_rect {
+            let (nx, ny) = if scene.motion {
+                paint::magnetic_pull(t, local)
+            } else {
+                (0., 0.)
+            };
+            self.check.node.SetOffset(windows_numerics::Vector3 {
+                X: t.x + 9. + nx * 2.5,
+                Y: t.y + ny * 1.8,
+                Z: 0.,
+            })?;
+        }
+        Ok(())
     }
     fn select(&mut self, scene: &Scene, hits: &ui::Hits, a: Action) -> Result<()> {
         let target = hits
@@ -292,6 +343,7 @@ impl DayHover {
             .map(|h| h.0);
         self.light.set(scene, target)?;
         if let Some(t) = target.filter(|_| matches!(a, Action::Done(_))) {
+            self.check_rect = Some(t);
             self.check.node.SetOffset(windows_numerics::Vector3 {
                 X: t.x + 9.,
                 Y: t.y,
@@ -299,6 +351,7 @@ impl DayHover {
             })?;
             self.check.node.SetIsVisible(true)
         } else {
+            self.check_rect = None;
             self.check.node.SetIsVisible(false)
         }
     }
@@ -308,9 +361,13 @@ struct View {
     arrival: Option<Entrance>,
     scene: Scene,
     tucked: bool,
-    dock_hover: [Rollover; 5],
+    dock_hover: [Rollover; 4],
+    magnetic_icon: Option<usize>,
     day_hover: Option<DayHover>,
     workspace_hover: Option<Rollover>,
+    panel_hover: Option<(Action, f32, f32)>,
+    last_panel_magnet: Option<Instant>,
+    pub(crate) bt_badge: panel::BluetoothBadge,
     screen: Screen,
     layout: Layout,
     hwnd: HWND,
@@ -318,6 +375,9 @@ struct View {
     media: Layer,
     banner: Option<Layer>,
     outgoing_banner: Option<Layer>,
+    pub(crate) notice_stack: Vec<Layer>,
+    pub(crate) outgoing_stack: Option<Layer>,
+    pub(crate) marquee: Option<banner::Marquee>,
     apps: Layer,
     cpu: Layer,
     desk: Layer,
@@ -344,8 +404,10 @@ impl View {
         let scene = Scene::new(hwnd, screen.scale, s.motion)?;
         let layout = screen.layout(Mode::Bar).with_pins(s.groups.len());
         let date = ClockPill::new(&scene, layout)?;
-        let media = scene.pill(layout.main, 21.)?;
+        // The rail paints the glass behind Today. Keep its content above
+        // the rail from the first frame, just as dock_stack does on reflow.
         let apps = scene.pill(layout.apps, 17.5)?;
+        let media = scene.pill(layout.main, 21.)?;
         let cpu = scene.pill(layout.cpu, 17.5)?;
         let desk = scene.pill(layout.desk, 17.5)?;
         let status = scene.pill(layout.status, 17.5)?;
@@ -359,16 +421,20 @@ impl View {
             Rollover::new(&scene, &date.base)?,
             Rollover::new(&scene, &status)?,
             Rollover::new_on_body(&scene, &media)?,
-            Rollover::new(&scene, &cpu)?,
             Rollover::new(&scene, &desk)?,
         ];
+        let bt_badge = panel::BluetoothBadge::new(&scene, &status.content)?;
         let mut v = Self {
             visible_pills: focus::ALL,
             arrival: None,
             tucked: false,
             dock_hover,
+            magnetic_icon: None,
             day_hover: None,
             workspace_hover: None,
+            panel_hover: None,
+            last_panel_magnet: None,
+            bt_badge,
             scene,
             screen,
             layout,
@@ -377,6 +443,9 @@ impl View {
             media,
             banner: None,
             outgoing_banner: None,
+            notice_stack: Vec::new(),
+            outgoing_stack: None,
+            marquee: None,
             apps,
             cpu,
             desk,
@@ -397,8 +466,16 @@ impl View {
             preview_due: None,
             trim_retries: 0,
         };
+        v.date.arrange(&v.scene, layout, 0)?;
+        v.orbit_skin(0)?;
         v.dock(s)?;
         v.scene.paint(&v.status, |c| panel::tray(c, &s.quick))?;
+        v.bt_badge.sync(
+            &v.scene,
+            s.quick.bluetooth_phase(),
+            s.quick.bt_connected_pulse,
+            focus::active(s),
+        )?;
         v.scene.paint(&v.desk, ui::desk)?;
         v.date.paint(&v.scene, s)?;
         v.scene.paint(&v.media, |c| ui::media(c, s))?;
@@ -416,6 +493,25 @@ impl View {
         unsafe {
             SetTimer(Some(self.hwnd), id, delay, None);
         }
+    }
+    fn apply_theme(&self, tokens: &theme_studio::ThemeTokens) -> Result<()> {
+        for layer in [
+            &self.date.base,
+            &self.status,
+            &self.media,
+            &self.apps,
+            &self.cpu,
+            &self.desk,
+        ] {
+            layer.apply_theme(&self.scene, tokens)?;
+        }
+        if let Some(panel) = &self.panel {
+            panel.apply_theme(&self.scene, tokens)?;
+        }
+        if let Some(fly) = &self.fly {
+            fly.layer.apply_theme(&self.scene, tokens)?;
+        }
+        Ok(())
     }
     fn cancel(&self, id: usize) {
         unsafe {
@@ -480,6 +576,25 @@ impl View {
             Bay::Desktop => &self.desk,
         }
     }
+    fn orbit_skin(&self, duration: i64) -> Result<()> {
+        let joined = self.layout.orbit() && self.visible_pills == focus::ALL;
+        for (layer, rest) in [
+            (&self.date.base, Orbit::Wing(self.layout.status.w)),
+            (&self.status, Orbit::Content),
+            (&self.apps, Orbit::Rail),
+            (&self.media, Orbit::Content),
+            (&self.cpu, Orbit::Wing(self.layout.desk.w)),
+            (&self.desk, Orbit::Content),
+        ] {
+            layer.orbit_skin(
+                &self.scene,
+                if joined { rest } else { Orbit::Independent },
+                duration,
+            )?;
+        }
+        Ok(())
+    }
+
     fn place(&mut self, next: Layout, duration: i64) -> Result<()> {
         self.date.arrange(&self.scene, next, duration)?;
         for (layer, bounds) in [
@@ -491,6 +606,7 @@ impl View {
         ] {
             self.scene.slide(layer, bounds.x, bounds.y, duration)?;
         }
+        self.place_notice_stack(next.media, duration)?;
         if let Some(panel) = &mut self.panel {
             self.scene
                 .slide(panel, next.main.x, next.main.y, duration)?;
@@ -500,7 +616,7 @@ impl View {
             self.scene.slide(icon, a.x + 2., a.y + 7., duration)?;
         }
         self.layout = next;
-        Ok(())
+        self.orbit_skin(duration)
     }
     fn dock(&mut self, s: &State) -> Result<()> {
         if self.layout.slots != s.groups.len() + 1 && self.fly.is_some() {
@@ -538,12 +654,19 @@ impl View {
         let resized = next.apps.w != self.apps.bounds.w || next.apps.h != self.apps.bounds.h;
         let reflow = resized || self.icons.len() < next.slots;
         if resized {
+            if let Some(old) = self.magnetic_icon.take() {
+                self.clear_icon_magnet(old, false)?;
+            }
             self.scene.remove(&self.apps);
             self.apps = self.scene.pill(next.apps, 17.5)?;
+            self.apps.apply_theme(&self.scene, &s.suite_ui.tokens)?;
         }
         while self.icons.len() > next.slots {
             let icon = self.icons.pop().unwrap();
             self.scene.remove(&icon);
+        }
+        if self.magnetic_icon.is_some_and(|i| i >= next.slots) {
+            self.magnetic_icon = None;
         }
         while self.icons.len() < next.slots {
             let a = next.icon(self.icons.len());
@@ -606,6 +729,12 @@ impl View {
         // The compact hit box ceases to exist while its pill is expanded.
         // Carry each layer’s real radius into the native hit test.
         let mut radii = vec![17.5, 21., 17.5, 17.5, 17.5, 17.5];
+        if l.orbit() && self.visible_pills == focus::ALL {
+            // Include the inner joins in the click region while retaining
+            // rounded outside corners and independent actions per subtarget.
+            areas[0].w += l.status.w;
+            areas[3].w += l.desk.w;
+        }
         if let Some(panel) = &self.panel {
             radii.push(panel.radius);
             areas[1] = Box2::default();
@@ -644,6 +773,15 @@ impl View {
                 .collect()
         };
         HIT.with_borrow_mut(|z| *z = (scale, hit));
+        if self.notice_stack_depth() > 0 && self.panel.is_none() {
+            let reach = banner::stack_reach(self.notice_stack_depth());
+            areas.push(b(
+                l.media.x,
+                l.media.y - reach,
+                l.media.w,
+                l.media.h + reach,
+            ));
+        }
         if let Some(p) = &self.peek {
             // The compositor can paint anywhere along this path. Only the
             // frame that is on screen actually receives pointer events.
@@ -760,6 +898,50 @@ impl View {
         }
         Ok(())
     }
+    fn track_panel_hover(&mut self, s: &State, x: f32, y: f32, a: Action) -> Result<()> {
+        if !matches!(self.mode, Mode::Day | Mode::Workspace | Mode::Suite(_)) {
+            return Ok(());
+        }
+        let local = (x - self.layout.main.x, y - self.layout.main.y);
+        if let Some(day) = &mut self.day_hover {
+            day.track(&self.scene, local)?;
+        }
+        if let Some(ws) = &mut self.workspace_hover {
+            ws.track(&self.scene, local)?;
+        }
+        let next = if a == Action::None || a == Action::Entry {
+            None
+        } else if !self.scene.motion {
+            matches!(self.mode, Mode::Suite(_)).then_some((a, 0.0, 0.0))
+        } else {
+            self.hits
+                .iter()
+                .find(|(_, act)| *act == a)
+                .map(|(rect, _)| {
+                    let (nx, ny) = paint::magnetic_pull(*rect, local);
+                    (a, nx, ny)
+                })
+        };
+        if self.panel_hover == next {
+            return Ok(());
+        }
+        let switched = self.panel_hover.map(|h| h.0) != next.map(|h| h.0);
+        if !switched
+            && self
+                .last_panel_magnet
+                .is_some_and(|t| t.elapsed().as_millis() < 16)
+        {
+            return Ok(());
+        }
+        self.panel_hover = next;
+        self.last_panel_magnet = next.map(|_| Instant::now());
+        if let Some(l) = &mut self.panel {
+            let hover = self.panel_hover;
+            self.scene
+                .paint(l, |c| ui::panel(c, s, hover, &mut self.hits))?;
+        }
+        Ok(())
+    }
     fn draw(&mut self, s: &State) -> Result<()> {
         if matches!(self.mode, Mode::Home | Mode::All) {
             let grid = if self.mode == Mode::Home {
@@ -776,7 +958,9 @@ impl View {
             if self.mode == Mode::Day {
                 self.scene.today_details(l, s)?;
             }
-            self.scene.paint(l, |c| ui::panel(c, s, &mut self.hits))?;
+            let hover = self.panel_hover;
+            self.scene
+                .paint(l, |c| ui::panel(c, s, hover, &mut self.hits))?;
             self.scene.paint_details(l, s)?;
             if let Some(day) = &mut self.day_hover {
                 day.field.set_visible(s.note.is_empty())?;
@@ -791,6 +975,8 @@ impl View {
     fn transition(&mut self, s: &State) -> Result<()> {
         self.day_hover = None;
         self.workspace_hover = None;
+        self.panel_hover = None;
+        self.last_panel_magnet = None;
         self.drop_peek();
         self.pop_down(false)?;
         self.select_grid(Action::None, false)?;
@@ -810,8 +996,10 @@ impl View {
         self.hits.clear();
         self.lift(None)?;
         let returning = self.media.bounds;
+        if !same_owner {
+            self.clear_dock_hover()?;
+        }
         if !same_owner && s.mode != Mode::Bar {
-            self.dock_hover[2].clear()?;
             self.scene.raise(&self.media)?;
         }
         let old = self.panel.take();
@@ -854,6 +1042,7 @@ impl View {
                 self.panel = Some(frame);
             } else {
                 let mut body = self.scene.sheet(to, PANEL_RADIUS)?;
+                body.apply_theme(&self.scene, &s.suite_ui.tokens)?;
                 if s.mode == Mode::Day {
                     self.scene.today_details(&mut body, s)?;
                     self.day_hover = Some(DayHover::new(&self.scene, &body)?);
@@ -863,11 +1052,15 @@ impl View {
                 self.panel = Some(body);
             }
             self.mode = s.mode;
+            self.pause_marquee();
+            self.show_notice_stack(false, opening)?;
             let surface = self.panel.as_ref().unwrap();
             self.scene.expand(surface, &self.media, opening)?;
             self.draw(s)?;
         } else {
             self.mode = Mode::Bar;
+            self.show_notice_stack(true, CLOSE_PANEL)?;
+            self.resume_marquee();
             if s.timer.is_some() || s.finished {
                 self.scene.paint(&self.media, |c| ui::media(c, s))?;
             }
@@ -899,6 +1092,10 @@ impl View {
                 let restored = self.screen.layout(Mode::Bar).with_pins(active.slots - 1);
                 self.place(restored, if animated { CLOSE_PANEL } else { 0 })?;
             }
+            if f.bay == Some(Bay::Center) && self.panel.is_none() {
+                self.show_notice_stack(true, if animated { CLOSE_PANEL } else { 0 })?;
+                self.resume_marquee();
+            }
             if animated {
                 self.finish_fly();
             }
@@ -923,16 +1120,24 @@ impl View {
     fn open_fly(&mut self, s: &State, owner: Owner, anchor: Box2) -> Result<()> {
         self.drop_peek();
         self.lift(None)?;
+        self.apps.clear_glow(&self.scene)?;
         let side = self.bay_for(anchor);
         if let Some(side) = side {
-            let i = match side {
-                Bay::Clock => 0,
-                Bay::Status => 1,
-                Bay::Center => 2,
-                Bay::Activity => 3,
-                Bay::Desktop => 4,
-            };
-            self.dock_hover[i].clear()?;
+            match side {
+                Bay::Clock => {
+                    self.dock_hover[0].clear()?;
+                    self.date.base.clear_glow(&self.scene)?;
+                }
+                Bay::Status => self.dock_hover[1].clear()?,
+                Bay::Center => {
+                    self.dock_hover[2].clear()?;
+                    self.media.clear_glow(&self.scene)?;
+                    self.pause_marquee();
+                    self.show_notice_stack(false, OPEN_PANEL)?;
+                }
+                Bay::Activity => self.cpu.clear_glow(&self.scene)?,
+                Bay::Desktop => self.dock_hover[3].clear()?,
+            }
         }
         let anchor = if side == Some(Bay::Status) {
             match owner {
@@ -988,6 +1193,7 @@ impl View {
             source,
         )?);
         if let Some(f) = &self.fly {
+            f.layer.apply_theme(&self.scene, &s.suite_ui.tokens)?;
             if let Some(old) = self
                 .retired
                 .as_ref()
@@ -1057,47 +1263,193 @@ impl View {
     fn lifted_hit(&self) {
         LIFTED_HIT.set(self.hover.map(|i| self.layout.lifted(i)));
     }
-    // Indicate which half of a shared pill will open. Each highlight is
-    // retained and changes only when entering a different control.
-    fn highlight_dock(&mut self, x: f32, y: f32) -> Result<()> {
-        let (x, y) = if self.fly.as_ref().is_some_and(|f| f.layer.bounds.has(x, y)) {
-            (-1., -1.)
-        } else {
-            (x, y)
+    fn clear_icon_magnet(&self, index: usize, animate: bool) -> Result<()> {
+        let Some(icon) = self.icons.get(index) else {
+            return Ok(());
         };
+        let zero = windows_numerics::Vector3 {
+            X: 0.,
+            Y: 0.,
+            Z: 0.,
+        };
+        let one = windows_numerics::Vector3 {
+            X: 1.,
+            Y: 1.,
+            Z: 1.,
+        };
+        icon.content.SetCenterPoint(windows_numerics::Vector3 {
+            X: 14.,
+            Y: 14.,
+            Z: 0.,
+        })?;
+        if animate && self.scene.motion {
+            let dur = windows::Foundation::TimeSpan {
+                Duration: 120 * 10_000,
+            };
+            let ease = self.scene.comp.CreateCubicBezierEasingFunction(
+                windows_numerics::Vector2 { X: 0.22, Y: 1. },
+                windows_numerics::Vector2 { X: 0.36, Y: 1. },
+            )?;
+            let off = self.scene.comp.CreateVector3KeyFrameAnimation()?;
+            off.SetDuration(dur)?;
+            off.InsertKeyFrameWithEasingFunction(1., zero, &ease)?;
+            icon.content.StartAnimation(h!("Offset"), &off)?;
+            let scl = self.scene.comp.CreateVector3KeyFrameAnimation()?;
+            scl.SetDuration(dur)?;
+            scl.InsertKeyFrameWithEasingFunction(1., one, &ease)?;
+            icon.content.StartAnimation(h!("Scale"), &scl)?;
+        } else {
+            icon.content.StopAnimation(h!("Offset"))?;
+            icon.content.StopAnimation(h!("Scale"))?;
+            icon.content.SetOffset(zero)?;
+            icon.content.SetScale(one)?;
+        }
+        Ok(())
+    }
+    fn track_icon_magnet(&mut self, x: f32, y: f32, active: Option<usize>) -> Result<()> {
+        if !self.scene.motion {
+            if let Some(old) = self.magnetic_icon.take() {
+                self.clear_icon_magnet(old, false)?;
+            }
+            return Ok(());
+        }
+        if let Some(old) = self.magnetic_icon.take_if(|&mut old| Some(old) != active) {
+            self.clear_icon_magnet(old, true)?;
+        }
+        if let Some((i, icon)) = active.and_then(|i| self.icons.get(i).map(|icon| (i, icon))) {
+            let icon_box = self.layout.icon(i);
+            let (nx, ny) = paint::magnetic_pull(icon_box, (x, y));
+            icon.content.StopAnimation(h!("Offset"))?;
+            icon.content.StopAnimation(h!("Scale"))?;
+            icon.content.SetCenterPoint(windows_numerics::Vector3 {
+                X: 14.,
+                Y: 14.,
+                Z: 0.,
+            })?;
+            icon.content.SetOffset(windows_numerics::Vector3 {
+                X: nx * 3.0,
+                Y: ny * 2.2,
+                Z: 0.,
+            })?;
+            icon.content.SetScale(windows_numerics::Vector3 {
+                X: 1.04,
+                Y: 1.04,
+                Z: 1.,
+            })?;
+            self.magnetic_icon = Some(i);
+        }
+        Ok(())
+    }
+    fn clear_dock_hover(&mut self) -> Result<()> {
+        for h in &mut self.dock_hover {
+            h.clear()?;
+        }
+        for p in [&self.date.base, &self.media, &self.apps, &self.cpu] {
+            p.clear_glow(&self.scene)?;
+        }
+        Ok(())
+    }
+    // Indicate which half of a shared pill will open, and drive path-exact
+    // Liquid Prism glow inside full pills (including the rising App Dock arch).
+    fn highlight_dock(&mut self, x: f32, y: f32) -> Result<()> {
+        let occluded = self.fly.as_ref().is_some_and(|f| f.layer.bounds.has(x, y));
+        let (x, y) = if occluded { (-1., -1.) } else { (x, y) };
         let l = self.layout;
-        let sections = [
-            (l.full_date(), l.date, 120.),
-            (l.status, l.status, 32.),
-            (l.media, l.media, 0.),
-            (l.cpu, l.cpu, 0.),
-            (l.desk, l.desk, 36.),
-        ];
-        let owners = [
-            &self.date.base,
-            &self.status,
-            &self.media,
-            &self.cpu,
-            &self.desk,
-        ];
-        for ((hint, (full, visible, split)), owner) in
-            self.dock_hover.iter_mut().zip(sections).zip(owners)
-        {
-            let rect = (!owner.holding_panel() && visible.has(x, y)).then(|| {
-                let k = if visible.w < full.w { 0. } else { split };
-                let mut part = b(visible.x - full.x, 0., visible.w, visible.h);
-                if k > 0. {
-                    if x < full.x + k {
-                        part.w = k;
-                    } else {
-                        part.x = k;
-                        part.w -= k;
-                    }
+        // Clock / Battery pill: Rollover on split halves; path-exact glow when shrunk to single battery pill.
+        let full_date = l.full_date();
+        if !self.date.base.holding_panel() && l.date.has(x, y) {
+            if l.date.w < full_date.w {
+                self.dock_hover[0].set(&self.scene, None)?;
+                self.date
+                    .base
+                    .track_glow(&self.scene, (x - full_date.x, y - full_date.y))?;
+            } else {
+                self.date.base.clear_glow(&self.scene)?;
+                let mut part = b(l.date.x - full_date.x, 0., l.date.w, l.date.h);
+                if x < full_date.x + 120. {
+                    part.w = 120.;
+                } else {
+                    part.x = 120.;
+                    part.w -= 120.;
+                }
+                self.dock_hover[0].set(&self.scene, Some(inset(part, 3.)))?;
+                self.dock_hover[0].track(&self.scene, (x - full_date.x, y - full_date.y))?;
+            }
+        } else {
+            self.dock_hover[0].set(&self.scene, None)?;
+            self.date.base.clear_glow(&self.scene)?;
+        }
+        // Status (Tools | Quick Settings) and Desktop (Exposé | Desktop) split pills.
+        for (idx, (rect, split, owner)) in [
+            (1usize, (l.status, 32., &self.status)),
+            (3usize, (l.desk, 36., &self.desk)),
+        ] {
+            let target = (!owner.holding_panel() && rect.has(x, y)).then(|| {
+                let mut part = b(0., 0., rect.w, rect.h);
+                if x < rect.x + split {
+                    part.w = split;
+                } else {
+                    part.x = split;
+                    part.w -= split;
                 }
                 inset(part, 3.)
             });
-            hint.set(&self.scene, rect)?;
+            self.dock_hover[idx].set(&self.scene, target)?;
+            if target.is_some() {
+                self.dock_hover[idx].track(&self.scene, (x - rect.x, y - rect.y))?;
+            }
         }
+        // Center / Notification pill: path-exact rimless glow on body (zero double border),
+        // circular Rollover reserved strictly for the active notification close button.
+        if !self.media.holding_panel() && self.panel.is_none() && l.media.has(x, y) {
+            let local = (x - l.media.x, y - l.media.y);
+            if self.banner.is_some()
+                && self.visible_pills == focus::ALL
+                && banner::dismiss_at(l.media).has(x, y)
+            {
+                self.media.clear_glow(&self.scene)?;
+                let close = inset(banner::dismiss_at(b(0., 0., l.media.w, l.media.h)), 5.);
+                self.dock_hover[2].set(&self.scene, Some(close))?;
+                self.dock_hover[2].track(&self.scene, local)?;
+            } else {
+                self.dock_hover[2].set(&self.scene, None)?;
+                self.media.track_glow(&self.scene, local)?;
+            }
+        } else {
+            self.dock_hover[2].set(&self.scene, None)?;
+            self.media.clear_glow(&self.scene)?;
+        }
+        // CPU / Activity pill: full-pill path-exact rimless glow (zero double border).
+        if !self.cpu.holding_panel() && l.cpu.has(x, y) {
+            self.cpu
+                .track_glow(&self.scene, (x - l.cpu.x, y - l.cpu.y))?;
+        } else {
+            self.cpu.clear_glow(&self.scene)?;
+        }
+        // App Dock pill: shares Pill's live arched CompositionPathGeometry so cursor glow
+        // floods cleanly up into the rising hover bulge with zero horizontal clip seam.
+        let slot = if occluded || self.visible_pills & 4 == 0 {
+            None
+        } else {
+            self.dock_slot(x, y)
+        };
+        let over_apps = !occluded
+            && self.visible_pills & 4 != 0
+            && !(self.panel.is_some() && l.main.has(x, y))
+            && !self.apps.holding_panel()
+            && (l.apps.has(x, y) || slot.is_some());
+        if over_apps {
+            self.apps.track_glow(
+                &self.scene,
+                (
+                    (x - l.apps.x).clamp(0., l.apps.w),
+                    (y - l.apps.y).clamp(-14., l.apps.h),
+                ),
+            )?;
+        } else {
+            self.apps.clear_glow(&self.scene)?;
+        }
+        self.track_icon_magnet(x, y, slot)?;
         Ok(())
     }
     fn dock_slot(&self, x: f32, y: f32) -> Option<usize> {
@@ -1110,6 +1462,9 @@ impl View {
         })
     }
     fn lift(&mut self, slot: Option<usize>) -> Result<()> {
+        if let Some(old) = self.magnetic_icon.take_if(|_| slot.is_none()) {
+            self.clear_icon_magnet(old, true)?;
+        }
         if self.hover == slot {
             return Ok(());
         }
@@ -1217,6 +1572,9 @@ struct App {
     session_audio: focus::Audio,
     listener: Option<notifications::Client>,
     pending: std::collections::VecDeque<notifications::Notice>,
+    demo_alerts: std::collections::VecDeque<notifications::Notice>,
+    pub(crate) notice_peek_until: Option<Instant>,
+    notice_touched: bool,
     v: View,
     s: State,
     rx: Receiver<shell::Update>,
@@ -1240,8 +1598,936 @@ struct App {
     keyboard_tile: Option<Box2>,
     preview_press: Option<(HWND, u32, bool)>,
     pub(crate) expose: Option<expose::Expose>,
+    pub(crate) suite: suite::runtime::SuiteRuntime,
+    applied_theme_rev: u64,
+    was_gaming_yielding: bool,
+    suite_hotkeys: Vec<i32>,
+    file_index_rx: Option<Receiver<suite::palette::mft_index::FileIndex>>,
+    clipboard_listening: bool,
+    last_clipboard_seq: u32,
+    clipboard_retry: Option<(u32, u8)>,
+    actions: actions::Actions,
 }
 impl App {
+    fn close_activity_consumers(&mut self) {
+        if self.s.suite_ui.show_consumers || self.suite.widgets_v2.activity.is_panel_open() {
+            self.s.suite_ui.show_consumers = false;
+            self.suite.widgets_v2.activity.set_panel_open(false);
+        }
+    }
+
+    fn sync_gaming_yield_backdrop(&mut self) {
+        let yielding = self.suite.gaming_yield.should_yield_gpu();
+        if yielding == self.was_gaming_yielding {
+            return;
+        }
+        self.was_gaming_yielding = yielding;
+        if yielding {
+            self.v.scene.park_backdrop();
+        } else if !self.hidden
+            && !self.v.tucked
+            && self.expose.is_none()
+            && self.v.arrival.is_none()
+            && unsafe { IsWindowVisible(self.v.hwnd).as_bool() }
+        {
+            self.v.scene.backdrop(true, false);
+        }
+    }
+    pub(crate) fn sync_app_overlays_and_repaint(&mut self) -> Result<()> {
+        let keys: Vec<String> = self
+            .s
+            .groups
+            .iter()
+            .map(|g| g.item(&self.s).name.clone())
+            .collect();
+        self.s
+            .suite_ui
+            .sync_app_overlays(&self.suite, keys.iter().map(String::as_str));
+        if !self.hidden && !self.v.tucked {
+            let layout = self.v.layout;
+            self.v
+                .scene
+                .paint(&self.v.apps, |c| ui::running(c, &self.s, layout))?;
+            for (i, icon) in self.v.icons.iter().enumerate() {
+                self.v.scene.paint(icon, |c| ui::app_icon(c, &self.s, i))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn sync_suite_ui(&mut self, include_full_studio: bool) -> Result<()> {
+        let metrics = self.v.screen.responsive_metrics();
+        self.suite.set_app_count_hint(self.s.groups.len() + 1);
+        self.s
+            .suite_ui
+            .sync_from(&self.suite, metrics, include_full_studio);
+        if include_full_studio {
+            self.s.suite_ui.phone_status = self.s.quick.phone.widget_status().into();
+        }
+        let keys: Vec<String> = self
+            .s
+            .groups
+            .iter()
+            .map(|g| g.item(&self.s).name.clone())
+            .collect();
+        self.s
+            .suite_ui
+            .sync_app_overlays(&self.suite, keys.iter().map(String::as_str));
+        let rev = self.suite.theme_studio.revision();
+        if self.applied_theme_rev != rev {
+            let tokens = self.suite.theme_studio.tokens();
+            self.v.apply_theme(&tokens)?;
+            self.applied_theme_rev = rev;
+        }
+        Ok(())
+    }
+
+    fn outcome_banner(outcome: &suite::ActionOutcome) -> String {
+        match outcome {
+            suite::ActionOutcome::Handled { message, .. } => message.clone(),
+            suite::ActionOutcome::Rejected { reason, .. } => reason.clone(),
+            suite::ActionOutcome::Unhandled => "Ready".into(),
+        }
+    }
+
+    fn tick_suite(&mut self) -> Result<bool> {
+        if let Some(rx) = &self.file_index_rx {
+            if let Ok(index) = rx.try_recv() {
+                self.suite.palette.palette.file_index = index;
+                self.file_index_rx = None;
+            }
+        }
+        let now_ms = suite::vaults::clipboard_vault::now_epoch_ms();
+        let metrics = self.v.screen.responsive_metrics();
+        self.suite.set_app_count_hint(self.s.groups.len() + 1);
+        self.suite.set_motion_allowed(self.s.motion);
+        let summary = self.suite.tick_background(now_ms, metrics);
+        self.sync_gaming_yield_backdrop();
+        if !summary.yielded
+            && !self.suite.config.reduce_motion
+            && self.s.motion
+            && !self.hidden
+            && !self.v.tucked
+            && self.suite.overlays.prism_pet.is_enabled()
+        {
+            self.v.timer(PRISM_FRAME, 42);
+        }
+        if summary.yielded {
+            actions::windows::suspend(self);
+            self.v.scene.park_backdrop();
+            self.sync_suite_ui(matches!(self.s.mode, Mode::Suite(_)))?;
+            return Ok(true);
+        }
+        let refreshed = actions::tick(self, now_ms);
+        let mut need_media_paint = summary.pipe_events_ingested > 0
+            || summary.dirty.contains(suite::bus::DirtyFlags::CENTER_PILL);
+        let mut need_apps_paint = summary.dirty.contains(suite::bus::DirtyFlags::DOCK)
+            || self.suite.overlays.prism_pet.is_enabled();
+        let mut need_panel_paint =
+            matches!(self.s.mode, Mode::Suite(_)) && (refreshed || !summary.dirty.is_empty());
+
+        // Poll Audio Studio VU meters strictly while Audio tab is open (0% CPU closed).
+        if matches!(
+            self.s.mode,
+            Mode::Suite(suite::ui_surface::SuitePanelTab::Audio)
+        ) && self.suite.hardware.audio.poll_vu_meters_if_open()
+        {
+            need_panel_paint = true;
+        }
+
+        // Poll Activity Monitor Pro grouped consumers strictly while expanded (0% CPU closed).
+        let activity_flyout_open = self
+            .v
+            .fly
+            .as_ref()
+            .is_some_and(|f| f.owner == Owner::Activity);
+        if !activity_flyout_open && self.s.suite_ui.show_consumers {
+            self.s.suite_ui.show_consumers = false;
+            self.suite.widgets_v2.activity.set_panel_open(false);
+        }
+        let activity_open = activity_flyout_open && self.s.suite_ui.show_consumers;
+        if activity_open {
+            let _ = self.suite.widgets_v2.activity.poll_if_open(now_ms);
+        }
+
+        if summary.dirty.contains(suite::bus::DirtyFlags::THEME) {
+            need_media_paint = true;
+            need_apps_paint = true;
+            need_panel_paint = true;
+        }
+
+        self.sync_suite_ui(matches!(self.s.mode, Mode::Suite(_)))?;
+
+        if !self.hidden && !self.v.tucked {
+            if need_media_paint && self.v.panel.is_none() {
+                self.v
+                    .scene
+                    .paint(&self.v.media, |c| ui::media(c, &self.s))?;
+            }
+            if need_apps_paint {
+                let layout = self.v.layout;
+                self.v
+                    .scene
+                    .paint(&self.v.apps, |c| ui::running(c, &self.s, layout))?;
+                for (i, icon) in self.v.icons.iter().enumerate() {
+                    self.v.scene.paint(icon, |c| ui::app_icon(c, &self.s, i))?;
+                }
+            }
+            if need_panel_paint && matches!(self.s.mode, Mode::Suite(_)) {
+                self.v.draw(&self.s)?;
+            }
+            if activity_open {
+                if let Some(f) = &mut self.v.fly {
+                    f.draw(&self.v.scene, &self.s)?;
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    fn handle_suite_cmd(&mut self, cmd: suite::ui_surface::SuiteUiCmd) -> Result<()> {
+        use suite::{
+            ui_surface::{SuitePanelTab, SuiteUiCmd, OVERVIEW_PER_PAGE, TOOLS_TOTAL_PAGES},
+            FeatureId, SuiteAction,
+        };
+        let now_ms = suite::vaults::clipboard_vault::now_epoch_ms();
+        match cmd {
+            SuiteUiCmd::DetailKey(key) => return self.detail_key(key),
+            SuiteUiCmd::DetailRow(index) => return self.detail_action(index),
+            SuiteUiCmd::OpenTab(tab) => {
+                self.s.suite_ui.detail = None;
+                if tab == SuitePanelTab::Clipboard
+                    && !self.suite.config.is_enabled(FeatureId::F02ClipboardVault)
+                {
+                    return self.run_suite_feature(FeatureId::F02ClipboardVault);
+                }
+                self.s.suite_ui.tab = tab;
+                let audio_open = tab == SuitePanelTab::Audio;
+                self.suite.hardware.audio.set_panel_open(audio_open);
+                if audio_open && !self.s.demo {
+                    let _ = self.suite.hardware.audio.refresh_live();
+                } else if tab == SuitePanelTab::Displays
+                    && !self.s.demo
+                    && self.suite.hardware.monitors.monitors().is_empty()
+                {
+                    let _ = self.suite.hardware.monitors.refresh_monitors();
+                } else if tab == SuitePanelTab::Tools
+                    && !self.s.demo
+                    && self.suite.hardware.tray.icons().is_empty()
+                {
+                    let _ = self.suite.hardware.tray.refresh_live(false);
+                }
+                self.sync_suite_ui(true)?;
+                return self.mode(Mode::Suite(tab));
+            }
+            SuiteUiCmd::OverviewPage(delta) => {
+                let total = self.s.suite_ui.health_50.len().max(50);
+                let pages = total.div_ceil(OVERVIEW_PER_PAGE).max(1) as i32;
+                self.s.suite_ui.overview_page = (self.s.suite_ui.overview_page as i32
+                    + delta as i32)
+                    .rem_euclid(pages) as usize;
+                return self.v.draw(&self.s);
+            }
+            SuiteUiCmd::ToolsPage(delta) => {
+                let pages = TOOLS_TOTAL_PAGES as i32;
+                self.s.suite_ui.tools_page =
+                    (self.s.suite_ui.tools_page as i32 + delta as i32).rem_euclid(pages) as usize;
+                return self.v.draw(&self.s);
+            }
+            SuiteUiCmd::ToggleFeature(fid) => {
+                let next = !self.suite.config.is_enabled(fid);
+                let out = self.suite.dispatch(&SuiteAction::SetFeatureEnabled {
+                    feature: fid,
+                    enabled: next,
+                });
+                self.s.suite_ui.status_banner = Self::outcome_banner(&out);
+                self.feature_changed(fid);
+            }
+            SuiteUiCmd::TriggerFeature(fid) => {
+                return self.run_suite_feature(fid);
+            }
+            SuiteUiCmd::SelectMaterial(family) => {
+                let out = self
+                    .suite
+                    .dispatch(&SuiteAction::ApplyThemeFamily { family });
+                self.s.suite_ui.status_banner = Self::outcome_banner(&out);
+                if !self.s.demo {
+                    let _ = theme_studio::save_active_theme(self.suite.theme_studio.active());
+                }
+            }
+            SuiteUiCmd::AdjustFrost(d) => {
+                let rev = self
+                    .suite
+                    .theme_studio
+                    .update_optics(|o| o.frost_sigma += d as f32);
+                self.suite.sync_after_theme_edit();
+                self.s.suite_ui.status_banner = format!(
+                    "Frost sigma: {:.0}px (rev {rev})",
+                    self.suite.theme_studio.tokens().optics.frost_sigma
+                );
+            }
+            SuiteUiCmd::AdjustRim(d) => {
+                let rev = self
+                    .suite
+                    .theme_studio
+                    .update_optics(|o| o.specular_rim_opacity += d as f32 * 0.01);
+                self.suite.sync_after_theme_edit();
+                self.s.suite_ui.status_banner = format!(
+                    "Specular rim: {:.0}% (rev {rev})",
+                    self.suite.theme_studio.tokens().optics.specular_rim_opacity * 100.0
+                );
+            }
+            SuiteUiCmd::AdjustCorner(d) => {
+                let rev = self
+                    .suite
+                    .theme_studio
+                    .update_optics(|o| o.corner_radius_scale += d as f32 * 0.01);
+                self.suite.sync_after_theme_edit();
+                self.s.suite_ui.status_banner = format!(
+                    "Corner radius scale: {:.2}x (rev {rev})",
+                    self.suite.theme_studio.tokens().optics.corner_radius_scale
+                );
+            }
+            SuiteUiCmd::AdjustDockScale(d) => {
+                let rev = self
+                    .suite
+                    .theme_studio
+                    .update_optics(|o| o.dock_scale += d as f32 * 0.01);
+                self.suite.sync_after_theme_edit();
+                self.s.suite_ui.status_banner = format!(
+                    "Dock scale: {:.0}% (rev {rev})",
+                    self.suite.theme_studio.tokens().optics.dock_scale * 100.0
+                );
+            }
+            SuiteUiCmd::AdjustPrismStretch(d) => {
+                let rev = self
+                    .suite
+                    .theme_studio
+                    .update_optics(|o| o.prism_velocity_stretch += d as f32 * 0.01);
+                self.suite.sync_after_theme_edit();
+                self.s.suite_ui.status_banner = format!(
+                    "Prism velocity stretch: {:.2}x (rev {rev})",
+                    self.suite
+                        .theme_studio
+                        .tokens()
+                        .optics
+                        .prism_velocity_stretch
+                );
+            }
+            SuiteUiCmd::ExportTheme => {
+                if self.s.demo {
+                    let msg = match self.suite.theme_studio.export_json() {
+                        Ok(j) => format!("Demo .glinttheme JSON valid ({} bytes)", j.len()),
+                        Err(e) => e.to_string(),
+                    };
+                    self.s.suite_ui.status_banner = msg;
+                } else {
+                    let active = self.suite.theme_studio.active().clone();
+                    let _ = theme_studio::save_active_theme(&active);
+                    match theme_studio::save_theme_to_dir(&theme_studio::themes_dir(), &active) {
+                        Ok(p) => {
+                            self.s.suite_ui.status_banner = format!("Saved {}", p.display());
+                        }
+                        Err(e) => self.s.suite_ui.status_banner = e.to_string(),
+                    }
+                }
+            }
+            SuiteUiCmd::ReloadSavedTheme => {
+                if !self.s.demo {
+                    let loaded = theme_studio::load_active_theme();
+                    match self.suite.theme_studio.apply_theme(loaded) {
+                        Ok(rev) => {
+                            self.suite.sync_after_theme_edit();
+                            self.s.suite_ui.status_banner = format!(
+                                "Reloaded `{}` (rev {rev})",
+                                self.suite.theme_studio.active().name
+                            );
+                        }
+                        Err(e) => self.s.suite_ui.status_banner = e.to_string(),
+                    }
+                } else {
+                    self.s.suite_ui.status_banner = "Demo mode: active theme intact".into();
+                }
+            }
+            SuiteUiCmd::ClipboardFilter(idx) => {
+                self.s.suite_ui.clipboard_filter = idx;
+            }
+            SuiteUiCmd::ClipboardPaste(idx) => {
+                if let Some(card) = self.s.suite_ui.clipboard_cards.get(idx).cloned() {
+                    let out = self.suite.dispatch(&SuiteAction::PasteClipboardItem {
+                        id: card.id,
+                        plain_text: false,
+                    });
+                    self.s.suite_ui.status_banner = Self::outcome_banner(&out);
+                }
+            }
+            SuiteUiCmd::ClipboardPin(idx) => {
+                if let Some(card) = self.s.suite_ui.clipboard_cards.get(idx).cloned() {
+                    let out = self.suite.dispatch(&SuiteAction::Custom {
+                        feature: FeatureId::F02ClipboardVault,
+                        command: "pin".into(),
+                        payload: Some(card.id),
+                    });
+                    self.s.suite_ui.status_banner = Self::outcome_banner(&out);
+                }
+            }
+            SuiteUiCmd::ClipboardClear => {
+                let out = self.suite.dispatch(&SuiteAction::Custom {
+                    feature: FeatureId::F02ClipboardVault,
+                    command: "clear".into(),
+                    payload: None,
+                });
+                self.s.suite_ui.status_banner = Self::outcome_banner(&out);
+            }
+            SuiteUiCmd::AudioToggleMic => {
+                let out = self.suite.dispatch(&SuiteAction::ToggleMicMute);
+                self.s.suite_ui.status_banner = Self::outcome_banner(&out);
+            }
+            SuiteUiCmd::AudioToggleA2dpLock => {
+                let locked = self
+                    .suite
+                    .hardware
+                    .codec_guard
+                    .is_a2dp_stereo_lock_enabled();
+                let out = self.suite.dispatch(&SuiteAction::Custom {
+                    feature: FeatureId::F39AudioCodecGuard,
+                    command: if locked { "lock_off" } else { "lock_on" }.into(),
+                    payload: None,
+                });
+                self.s.suite_ui.status_banner = Self::outcome_banner(&out);
+            }
+            SuiteUiCmd::AudioSelectDevice(idx) => {
+                if let Some(dev) = self.s.suite_ui.audio_devices.get(idx).cloned() {
+                    let out = self
+                        .suite
+                        .dispatch(&SuiteAction::SetMasterAudioDevice { device_id: dev.id });
+                    self.s.suite_ui.status_banner = Self::outcome_banner(&out);
+                }
+            }
+            SuiteUiCmd::AudioAppVolume(idx, delta) => {
+                if let Some(sess) = self.s.suite_ui.audio_sessions.get(idx).cloned() {
+                    let next = (sess.volume_pct as i16 + delta as i16).clamp(0, 100) as u8;
+                    let res = self
+                        .suite
+                        .hardware
+                        .audio
+                        .set_app_session_volume(&sess.session_id, next);
+                    self.s.suite_ui.status_banner = match res {
+                        Ok(()) => format!("{} volume -> {next}%", sess.app_name),
+                        Err(e) => e,
+                    };
+                }
+            }
+            SuiteUiCmd::AudioToggleAppMute(idx) => {
+                if let Some(sess) = self.s.suite_ui.audio_sessions.get(idx).cloned() {
+                    let res = self
+                        .suite
+                        .hardware
+                        .audio
+                        .set_app_session_mute(&sess.session_id, !sess.muted);
+                    self.s.suite_ui.status_banner = match res {
+                        Ok(()) => format!(
+                            "{} {}",
+                            sess.app_name,
+                            if !sess.muted { "muted" } else { "unmuted" }
+                        ),
+                        Err(e) => e,
+                    };
+                }
+            }
+            SuiteUiCmd::DisplayBrightness(idx, delta) => {
+                if let Some(mon) = self.s.suite_ui.monitors.get(idx).cloned() {
+                    let next = (mon.brightness as i16 + delta as i16).clamp(0, 100) as u8;
+                    let out = self.suite.dispatch(&SuiteAction::SetMonitorBrightness {
+                        monitor_id: mon.id,
+                        percent: next,
+                    });
+                    self.s.suite_ui.status_banner = Self::outcome_banner(&out);
+                }
+            }
+            SuiteUiCmd::DisplayInput(idx, vcp) => {
+                if let Some(mon) = self.s.suite_ui.monitors.get(idx).cloned() {
+                    let out = self.suite.dispatch(&SuiteAction::SetMonitorInput {
+                        monitor_id: mon.id,
+                        vcp_code: vcp,
+                    });
+                    self.s.suite_ui.status_banner = Self::outcome_banner(&out);
+                }
+            }
+            SuiteUiCmd::DisplayToggleLinkAll => {
+                let on = self.suite.hardware.monitors.is_link_all_enabled();
+                let out = self.suite.dispatch(&SuiteAction::Custom {
+                    feature: FeatureId::F09MonitorStudio,
+                    command: if on { "link_all_off" } else { "link_all_on" }.into(),
+                    payload: None,
+                });
+                self.s.suite_ui.status_banner = Self::outcome_banner(&out);
+            }
+            SuiteUiCmd::NightShiftDelta(dk) => {
+                let cur = self.suite.hardware.monitors.night_shift().current_kelvin as i32;
+                let next = (cur + dk as i32).clamp(2700, 6500) as u16;
+                let out = self
+                    .suite
+                    .dispatch(&SuiteAction::SetNightShiftKelvin { kelvin: next });
+                self.s.suite_ui.status_banner = Self::outcome_banner(&out);
+            }
+            SuiteUiCmd::NightShiftReset => {
+                let out = self.suite.dispatch(&SuiteAction::Custom {
+                    feature: FeatureId::F09MonitorStudio,
+                    command: "restore_gamma".into(),
+                    payload: None,
+                });
+                self.s.suite_ui.status_banner = Self::outcome_banner(&out);
+            }
+            SuiteUiCmd::WallpaperToggleReactive => {
+                let next = !self.suite.capture.wallpaper.reactive_tint_enabled;
+                self.suite.capture.wallpaper.reactive_tint_enabled = next;
+                self.s.suite_ui.status_banner = format!(
+                    "Ambient Wallpaper Reactive tint {}",
+                    if next { "ON" } else { "OFF" }
+                );
+            }
+            SuiteUiCmd::WallpaperNextSolarPack => {
+                use suite::capture::SolarPackId;
+                let next_id = match self.suite.capture.wallpaper.active_pack {
+                    SolarPackId::NightfallPeaks => "alpine-glacier",
+                    SolarPackId::AlpineGlacier => "horizon-dunes",
+                    SolarPackId::HorizonDunes => "nightfall-peaks",
+                };
+                let out = self.suite.dispatch(&SuiteAction::Custom {
+                    feature: FeatureId::F40WallpaperReactive,
+                    command: "set_solar_pack".into(),
+                    payload: Some(next_id.into()),
+                });
+                self.s.suite_ui.status_banner = Self::outcome_banner(&out);
+            }
+            SuiteUiCmd::ApplyWorkspace(idx) => return actions::windows::workspace(self, idx),
+            SuiteUiCmd::StartCapture(mode) => {
+                if !self.suite.config.is_enabled(FeatureId::F05CaptureStudio) || self.s.demo {
+                    return self.run_suite_feature(FeatureId::F05CaptureStudio);
+                }
+                self.s.suite_ui.status_banner =
+                    actions::capture::start(self, mode).unwrap_or_else(|e| e);
+            }
+            SuiteUiCmd::TriggerPower(action) => {
+                return actions::live::review_power(self, action);
+            }
+            SuiteUiCmd::ToggleKeepAwake => {
+                let out = if self.suite.overlays.caffeine.is_awake() {
+                    self.suite.dispatch(&SuiteAction::Custom {
+                        feature: FeatureId::F22KeepAwake,
+                        command: "awake_off".into(),
+                        payload: None,
+                    })
+                } else {
+                    self.suite.dispatch(&SuiteAction::SetKeepAwake {
+                        minutes: None,
+                        presentation: false,
+                    })
+                };
+                self.s.suite_ui.status_banner = Self::outcome_banner(&out);
+            }
+            SuiteUiCmd::TogglePresentation => {
+                let out = if self.suite.overlays.caffeine.is_presentation_mode() {
+                    self.suite.dispatch(&SuiteAction::Custom {
+                        feature: FeatureId::F22KeepAwake,
+                        command: "awake_off".into(),
+                        payload: None,
+                    })
+                } else {
+                    self.suite.dispatch(&SuiteAction::SetKeepAwake {
+                        minutes: None,
+                        presentation: true,
+                    })
+                };
+                self.s.suite_ui.status_banner = Self::outcome_banner(&out);
+            }
+            SuiteUiCmd::ToggleGamingYield => {
+                let yielding = self.suite.gaming_yield.should_yield_gpu();
+                let out = self.suite.dispatch(&SuiteAction::SetGamingYieldOverride {
+                    force_yield: if yielding { None } else { Some(true) },
+                });
+                self.s.suite_ui.status_banner = Self::outcome_banner(&out);
+            }
+            SuiteUiCmd::ToggleStreamerShield | SuiteUiCmd::TogglePanicBlur => {
+                if !self.suite.config.is_enabled(FeatureId::F42StreamerShield) || self.s.demo {
+                    return self.run_suite_feature(FeatureId::F42StreamerShield);
+                }
+                let key = if cmd == SuiteUiCmd::ToggleStreamerShield {
+                    1
+                } else {
+                    2
+                };
+                self.s.suite_ui.status_banner =
+                    actions::capture::run(self, FeatureId::F42StreamerShield, key, "")
+                        .unwrap_or_else(|e| e);
+            }
+            SuiteUiCmd::ToggleTopBar => {
+                let out = self.suite.dispatch(&SuiteAction::ToggleFeature {
+                    feature: FeatureId::F47TopMenuBar,
+                });
+                self.s.suite_ui.status_banner = Self::outcome_banner(&out);
+            }
+            SuiteUiCmd::ToggleVisualizer => {
+                let out = self.suite.dispatch(&SuiteAction::ToggleFeature {
+                    feature: FeatureId::F48MediaVisualizer,
+                });
+                self.s.suite_ui.status_banner = Self::outcome_banner(&out);
+            }
+            SuiteUiCmd::ToggleAcoustics => {
+                let out = self.suite.dispatch(&SuiteAction::ToggleFeature {
+                    feature: FeatureId::F45GlintAcoustics,
+                });
+                self.s.suite_ui.status_banner = Self::outcome_banner(&out);
+            }
+            SuiteUiCmd::ToggleEyeCare => {
+                let out = self.suite.dispatch(&SuiteAction::ToggleFeature {
+                    feature: FeatureId::F49EyeCareGuard,
+                });
+                self.s.suite_ui.status_banner = Self::outcome_banner(&out);
+            }
+            SuiteUiCmd::TogglePrismPet => {
+                let out = self.suite.dispatch(&SuiteAction::ToggleFeature {
+                    feature: FeatureId::F50PrismCompanion,
+                });
+                self.s.suite_ui.status_banner = Self::outcome_banner(&out);
+            }
+            SuiteUiCmd::TriggerPrismCelebrate => {
+                let out = self.suite.dispatch(&SuiteAction::TriggerPrismCelebration);
+                self.s.suite_ui.status_banner = Self::outcome_banner(&out);
+            }
+            SuiteUiCmd::CopyPaletteAnswer => {
+                if let Some(ans) = self.s.suite_ui.palette_answer.clone() {
+                    let msg = if ans.badge == "QR" {
+                        if !self.suite.config.is_enabled(FeatureId::F41QrTool) || self.s.demo {
+                            return self.run_suite_feature(FeatureId::F41QrTool);
+                        }
+                        actions::capture::copy_qr(&ans.copy_text).unwrap_or_else(|e| e)
+                    } else {
+                        suite::palette::dev_hub::copy_text_to_clipboard(&ans.copy_text)
+                            .map_or_else(|e| e, |_| "Copied to clipboard".into())
+                    };
+                    self.s.suite_ui.status_banner = msg.clone();
+                    return self.note(&msg);
+                }
+                return Ok(());
+            }
+            SuiteUiCmd::ActivityToggleConsumers => {
+                let show = !self.s.suite_ui.show_consumers;
+                self.s.suite_ui.show_consumers = show;
+                self.suite.widgets_v2.activity.set_panel_open(show);
+                if show {
+                    let _ = self.suite.widgets_v2.activity.poll_if_open(now_ms);
+                }
+                self.sync_suite_ui(false)?;
+                if let Some(f) = &mut self.v.fly {
+                    f.draw(&self.v.scene, &self.s)?;
+                }
+                return Ok(());
+            }
+            SuiteUiCmd::ActivityEcoProcess(pid) => {
+                let already = self
+                    .s
+                    .suite_ui
+                    .top_consumers
+                    .iter()
+                    .find(|r| r.pid == pid)
+                    .is_some_and(|r| r.eco_mode);
+                let out = self.suite.dispatch(&SuiteAction::SetProcessEcoMode {
+                    pid,
+                    enabled: !already,
+                });
+                self.s.suite_ui.status_banner = Self::outcome_banner(&out);
+                let _ = self.suite.widgets_v2.activity.poll_if_open(now_ms);
+                self.sync_suite_ui(false)?;
+                if let Some(f) = &mut self.v.fly {
+                    f.draw(&self.v.scene, &self.s)?;
+                }
+                return Ok(());
+            }
+        }
+
+        self.sync_gaming_yield_backdrop();
+        self.sync_suite_ui(matches!(self.s.mode, Mode::Suite(_)))?;
+        if !self.hidden && !self.v.tucked {
+            if self.v.panel.is_none() {
+                self.v
+                    .scene
+                    .paint(&self.v.media, |c| ui::media(c, &self.s))?;
+            }
+            let layout = self.v.layout;
+            self.v
+                .scene
+                .paint(&self.v.apps, |c| ui::running(c, &self.s, layout))?;
+        }
+        if matches!(self.s.mode, Mode::Suite(_)) {
+            self.v.draw(&self.s)?;
+        }
+        Ok(())
+    }
+
+    fn handle_suite_hotkey(&mut self, spec: winkey::SuiteHotkeySpec) -> Result<()> {
+        use suite::{
+            ui_surface::{SuitePanelTab, SuiteUiCmd},
+            CaptureKind,
+        };
+        if self.hidden || (spec.id != 112 && self.suite.gaming_yield.should_block_edge_wake()) {
+            return Ok(());
+        }
+        if spec.id != 112 && !self.suite.config.is_enabled(spec.feature) {
+            return Ok(());
+        }
+        self.close_expose(false);
+        self.return_tray();
+        self.follow(true)?;
+        self.wake(true)?;
+        match spec.id {
+            101 => {
+                if self.s.mode == Mode::Search {
+                    self.mode(Mode::Bar)?;
+                    self.restore_focus();
+                } else {
+                    self.s.query.clear();
+                    self.s.results.clear();
+                    self.s.suite_ui.palette_answer = None;
+                    self.mode(Mode::Search)?;
+                }
+            }
+            102 => self.handle_suite_cmd(SuiteUiCmd::OpenTab(SuitePanelTab::Clipboard))?,
+            103 => self.handle_suite_cmd(SuiteUiCmd::AudioToggleMic)?,
+            104 => self.handle_suite_cmd(SuiteUiCmd::StartCapture(CaptureKind::Region))?,
+            105 | 106 => {
+                self.s.suite_ui.status_banner =
+                    actions::capture::run(self, spec.feature, 1, "").unwrap_or_else(|e| e);
+                self.sync_suite_ui(matches!(self.s.mode, Mode::Suite(_)))?;
+            }
+            107 | 109 | 110 => self.run_suite_feature(spec.feature)?,
+            108 => self.handle_suite_cmd(SuiteUiCmd::TogglePanicBlur)?,
+            111 => self.handle_suite_cmd(SuiteUiCmd::OpenTab(SuitePanelTab::Material))?,
+            112 => {
+                if matches!(self.s.mode, Mode::Suite(_)) {
+                    self.mode(Mode::Bar)?;
+                    self.restore_focus();
+                } else {
+                    self.handle_suite_cmd(SuiteUiCmd::OpenTab(SuitePanelTab::Overview))?;
+                }
+            }
+            _ => (),
+        }
+        Ok(())
+    }
+
+    fn seed_file_index(&mut self) {
+        if self.s.demo
+            || !self
+                .suite
+                .config
+                .is_enabled(suite::FeatureId::F01CommandPalette)
+        {
+            self.file_index_rx = None;
+            self.suite.palette.palette.file_index = suite::palette::mft_index::FileIndex::new();
+            return;
+        }
+        let (idx_tx, idx_rx) = std::sync::mpsc::sync_channel(1);
+        self.file_index_rx = Some(idx_rx);
+        let wake_hwnd = self.v.hwnd.0 as usize;
+        let _ = std::thread::Builder::new()
+            .name("glint-file-index".into())
+            .spawn(move || {
+                let roots: Vec<std::path::PathBuf> =
+                    suite::palette::mft_index::default_user_profile_roots()
+                        .into_iter()
+                        .filter(|p| {
+                            p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                                n.eq_ignore_ascii_case("Desktop")
+                                    || n.eq_ignore_ascii_case("Documents")
+                                    || n.eq_ignore_ascii_case("Downloads")
+                            })
+                        })
+                        .collect();
+                if !roots.is_empty() {
+                    let (index, _stats) =
+                        suite::palette::mft_index::scan_directories_parallel(&roots, 4, 8_000);
+                    let _ = idx_tx.send(index);
+                    let target = HWND(wake_hwnd as *mut core::ffi::c_void);
+                    unsafe {
+                        let _ = PostMessageW(
+                            Some(target),
+                            suite::bus::SUITE_WAKE_MSG,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
+                    }
+                }
+            });
+    }
+
+    fn feature_changed(&mut self, id: suite::FeatureId) {
+        use suite::FeatureId::*;
+        if self.s.demo {
+            return;
+        }
+        let on = self.suite.config.is_enabled(id);
+        if id == F01CommandPalette {
+            self.seed_file_index();
+        }
+        if id == F12PhoneBridge {
+            self.s.quick.phone.set_enabled(on);
+        }
+        if id == F02ClipboardVault {
+            self.clipboard_retry = None;
+            self.v.cancel(CLIPBOARD_RETRY);
+            let listen = on && self.suite.vaults.clipboard.enabled;
+            unsafe {
+                if self.clipboard_listening && !listen {
+                    let _ = RemoveClipboardFormatListener(self.v.hwnd);
+                    self.clipboard_listening = false;
+                }
+                if !self.clipboard_listening && listen {
+                    self.last_clipboard_seq = GetClipboardSequenceNumber();
+                    self.clipboard_listening = AddClipboardFormatListener(self.v.hwnd).is_ok();
+                    if !self.clipboard_listening {
+                        self.s.suite_ui.status_banner =
+                            "Windows could not start clipboard monitoring".into();
+                    }
+                }
+            }
+            if let Some(issue) = self.suite.vaults.clipboard.persistence_error() {
+                self.s.suite_ui.status_banner = issue.to_string();
+            }
+            if !listen {
+                self.s.suite_ui.clipboard_cards.clear();
+            }
+        }
+        if matches!(
+            id,
+            F01CommandPalette
+                | F02ClipboardVault
+                | F03AudioStudio
+                | F05CaptureStudio
+                | F08GlintPocket
+                | F11MaterialStudio
+                | F15EmojiPicker
+                | F21PowerOverlay
+                | F26ColorPickerRuler
+                | F30WindowPinPip
+                | F38HotkeyRemapper
+                | F42StreamerShield
+        ) {
+            unsafe {
+                winkey::unregister_suite_hotkeys(self.v.hwnd, &self.suite_hotkeys);
+                self.suite_hotkeys =
+                    winkey::register_enabled_suite_hotkeys(self.v.hwnd, &self.suite.config);
+            }
+        }
+        actions::input::tick(self, suite::vaults::clipboard_vault::now_epoch_ms());
+        if let Err(e) = self.suite.config.save() {
+            self.s.suite_ui.status_banner = format!("Could not save preferences · {e}");
+        }
+    }
+
+    fn on_clipboard_update(&mut self) -> Result<()> {
+        if !self.clipboard_listening || !self.suite.vaults.clipboard.enabled {
+            return Ok(());
+        }
+
+        if self.s.demo
+            || !self
+                .suite
+                .config
+                .is_enabled(suite::FeatureId::F02ClipboardVault)
+        {
+            return Ok(());
+        }
+        let seq = unsafe { GetClipboardSequenceNumber() };
+        if seq == 0 || seq == self.last_clipboard_seq {
+            return Ok(());
+        }
+        let cap = match suite::vaults::clipboard_vault::read_live_clipboard_snapshot(seq) {
+            Ok(cap) => cap,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                let attempts = self
+                    .clipboard_retry
+                    .filter(|r| r.0 == seq)
+                    .map_or(0, |r| r.1);
+                if attempts < 6 {
+                    self.clipboard_retry = Some((seq, attempts + 1));
+                    self.v.timer(CLIPBOARD_RETRY, 16);
+                }
+                return Ok(());
+            }
+            Err(_) => return Ok(()),
+        };
+        self.last_clipboard_seq = seq;
+        self.clipboard_retry = None;
+        let Some(payload) = cap.payload else {
+            return Ok(());
+        };
+        let now_ms = suite::vaults::clipboard_vault::now_epoch_ms();
+        if matches!(
+            self.suite
+                .vaults
+                .clipboard
+                .ingest(payload, &cap.privacy, cap.source_app, now_ms),
+            Ok(Some(_))
+        ) {
+            self.suite.bus.mark_dirty(suite::bus::DirtyFlags::CLIPBOARD);
+            if matches!(
+                self.s.mode,
+                Mode::Suite(suite::ui_surface::SuitePanelTab::Clipboard)
+            ) {
+                self.sync_suite_ui(true)?;
+                self.v.draw(&self.s)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn shutdown(&mut self) {
+        actions::windows::suspend(self);
+        self.suite.unbind_ui_hwnd();
+        self.suite.stop_live_activity_pipe();
+        if self.clipboard_listening {
+            unsafe {
+                let _ = RemoveClipboardFormatListener(self.v.hwnd);
+            }
+            self.clipboard_listening = false;
+        }
+        if !self.s.demo {
+            let now_ms = suite::vaults::clipboard_vault::now_epoch_ms();
+            self.suite.hardware.monitors.restore_night_shift(true);
+            let _ = self.suite.overlays.caffeine.deactivate_manual(now_ms);
+            self.suite.overlays.privacy_shield.set_manual_shield(false);
+            let _ = self.suite.overlays.privacy_shield.sync_capture_exclusions();
+            let _ = self.suite.vaults.clipboard.save_default();
+            let _ = self.suite.config.save();
+            let _ = theme_studio::save_active_theme(self.suite.theme_studio.active());
+        }
+    }
+    pub(crate) fn sync_bt_badge(&mut self) -> Result<()> {
+        let paused = self.hidden
+            || self.v.tucked
+            || (self.v.visible_pills & 16 == 0)
+            || self.v.status.holding_panel();
+        self.v.bt_badge.sync(
+            &self.v.scene,
+            self.s.quick.bluetooth_phase(),
+            self.s.quick.bt_connected_pulse,
+            paused,
+        )
+    }
+    fn sync_foreground(&mut self) -> Result<()> {
+        if self.s.demo || self.hidden || self.v.tucked || self.dock_drag.is_some() {
+            return Ok(());
+        }
+        let fg = shell::foreground(self.v.hwnd, PREVIOUS.get());
+        if self.s.sync_foreground(fg) {
+            self.v
+                .scene
+                .paint(&self.v.apps, |c| ui::running(c, &self.s, self.v.layout))?;
+        }
+        Ok(())
+    }
     pub(crate) fn close_expose(&mut self, restore_focus: bool) {
         if self.expose.take().is_some() {
             self.v.frames.waiting = false;
@@ -1265,6 +2551,7 @@ impl App {
         self.cancel_dock_drag()?;
         self.mode(Mode::Bar)?;
         self.v.pop_down(false)?;
+        self.sync_bt_badge()?;
         self.v.drop_peek();
         if !self.s.demo && self.s.refresh_windows() {
             self.v.dock(&self.s)?;
@@ -1353,6 +2640,12 @@ impl App {
         self.apply_expose_outcome(outcome)
     }
     fn mode(&mut self, m: Mode) -> Result<()> {
+        if !matches!(m, Mode::Suite(suite::ui_surface::SuitePanelTab::Overview)) {
+            self.s.suite_ui.detail = None;
+        }
+        if !self.s.demo && m != self.s.mode && (m == Mode::Bar || self.s.mode == Mode::Bar) {
+            actions::devices::cue(self, if m == Mode::Bar { "close" } else { "open" });
+        }
         if m != Mode::Bar {
             self.close_expose(false);
         }
@@ -1360,12 +2653,22 @@ impl App {
         self.end_drag();
         self.surrogate = None;
         self.keyboard_tile = None;
+        self.close_activity_consumers();
         self.v.pop_down(false)?;
+        self.sync_bt_badge()?;
         // Launcher opens from retained content. Enumerating other processes
         // or extracting icons here would block first paint.
         if m != Mode::Search {
             self.s.query.clear();
             self.s.selected = 0;
+            self.s.suite_ui.palette_answer = None;
+            self.s.suite_ui.palette_files.clear();
+        }
+        if !matches!(m, Mode::Suite(suite::ui_surface::SuitePanelTab::Audio)) {
+            self.suite.hardware.audio.set_panel_open(false);
+        }
+        if let Mode::Suite(tab) = m {
+            self.s.suite_ui.tab = tab;
         }
         self.s.note.clear();
         self.s.page = 0;
@@ -1396,12 +2699,91 @@ impl App {
     }
     fn results(&mut self) -> Result<()> {
         if self.s.query.is_empty() {
+            self.s.suite_ui.palette_answer = None;
+            self.s.suite_ui.palette_files.clear();
             return self.mode(Mode::Home);
         }
         self.s.search();
+        let metrics = self.v.screen.responsive_metrics();
+        let snap = self.suite.palette_query(&self.s.query, metrics);
+        self.s.suite_ui.palette_answer =
+            snap.snapshot
+                .answer_card
+                .as_ref()
+                .map(|a| suite::ui_surface::PaletteAnswerUi {
+                    badge: a.badge.clone(),
+                    primary: a.primary.clone(),
+                    secondary: a.secondary.clone(),
+                    copy_text: a.copy_text.clone(),
+                });
+        // Merge Glint 1.0 Command Palette Answer Card, indexed files (#1), and 50-feature commands cleanly.
+        self.s.suite_ui.palette_files.clear();
+        let mut merged = Vec::with_capacity(10);
+        if self.s.suite_ui.palette_answer.is_some() {
+            merged.push(Target::SuiteAnswer);
+        }
+        let mut suite_hits = Vec::new();
+        for res in &snap.snapshot.results {
+            if let suite::palette::command_palette::PalettePrimaryAction::OpenFile { path } =
+                &res.primary_action
+            {
+                if self.s.suite_ui.palette_files.len() < 4 {
+                    self.s.suite_ui.palette_files.push((
+                        res.title.clone(),
+                        res.subtitle.clone(),
+                        path.clone(),
+                    ));
+                }
+            } else if let Some(slug) = res.id.strip_prefix("cmd:") {
+                if let Some(fid) = suite::FeatureId::from_slug(slug) {
+                    if !suite_hits.contains(&fid) && suite_hits.len() < 4 {
+                        suite_hits.push(fid);
+                    }
+                }
+            }
+        }
+        for &t in &self.s.results {
+            if matches!(t, Target::Web) {
+                continue;
+            }
+            if merged.len() < 5 {
+                merged.push(t);
+            }
+        }
+        for idx in 0..self.s.suite_ui.palette_files.len() {
+            if merged.len() < 9 {
+                merged.push(Target::SuiteFile(idx));
+            }
+        }
+        for fid in suite_hits {
+            if merged.len() < 9 {
+                merged.push(Target::SuiteFeature(fid));
+            }
+        }
+        for &t in &self.s.results {
+            if matches!(t, Target::Web) {
+                continue;
+            }
+            if merged.len() < 9 && !merged.contains(&t) {
+                merged.push(t);
+            }
+        }
+        merged.push(Target::Web);
+        self.s.results = merged;
+        self.s.selected = 0;
         self.mode(Mode::Search)
     }
     fn launch(&mut self, path: &str) -> Result<()> {
+        if path == "glint:suite" {
+            return self.handle_suite_cmd(suite::ui_surface::SuiteUiCmd::OpenTab(
+                suite::ui_surface::SuitePanelTab::Overview,
+            ));
+        }
+        if path == "glint:material" {
+            return self.handle_suite_cmd(suite::ui_surface::SuiteUiCmd::OpenTab(
+                suite::ui_surface::SuitePanelTab::Material,
+            ));
+        }
         if path == "glint:tasks" {
             if self.s.mode == Mode::Search {
                 self.mode(Mode::Bar)?;
@@ -1450,6 +2832,7 @@ impl App {
         self.v.draw(&self.s)
     }
     fn tasks(&mut self) -> Result<()> {
+        actions::productivity::today_changed(self);
         self.repaint_widgets((1 << 8) | (1 << 11));
         if !self.s.demo && !shell::save("today.txt", &self.s.tasks) {
             return self.note("Changes couldn’t be saved");
@@ -1460,10 +2843,7 @@ impl App {
         unsafe {
             let h = self.v.hwnd;
             if GetForegroundWindow() != h {
-                let previous = GetForegroundWindow();
-                if !previous.0.is_null() {
-                    PREVIOUS.set(previous);
-                }
+                remember_previous(GetForegroundWindow());
                 let _ = SetForegroundWindow(h);
             }
             let _ = SetFocus(Some(h));
@@ -1487,7 +2867,17 @@ impl App {
         // Let its next move arm a preview even within that same slot.
         self.v.lift(None)?;
         self.s.hot = Action::None;
+        if self
+            .v
+            .fly
+            .as_ref()
+            .is_some_and(|f| f.owner == Owner::Activity)
+        {
+            self.suite.widgets_v2.activity.set_panel_open(false);
+            self.s.suite_ui.show_consumers = false;
+        }
         self.v.pop_down(animated)?;
+        self.sync_bt_badge()?;
         if self.s.mode == Mode::Bar {
             self.restore_focus();
         } else if matches!(self.s.mode, Mode::Day | Mode::Search) {
@@ -1507,7 +2897,12 @@ impl App {
         if let Some(day) = &mut self.v.day_hover {
             day.select(&self.v.scene, &self.v.hits, Action::None)?;
         }
+        if self.v.panel_hover.take().is_some() {
+            self.v.last_panel_magnet = None;
+            self.v.draw(&self.s)?;
+        }
         self.v.open_fly(&self.s, owner, anchor)?;
+        self.sync_bt_badge()?;
         if self.v.fly.is_none() && self.s.mode == Mode::Bar {
             self.restore_focus();
         }
@@ -1571,7 +2966,16 @@ impl App {
         if action == Action::Activity {
             return self.fly(Owner::Activity, origin);
         }
-        if action == Action::Motion && f.owner == Owner::Activity {
+        if matches!(
+            action,
+            Action::Motion
+                | Action::WinKey
+                | Action::Suite(
+                    suite::ui_surface::SuiteUiCmd::ActivityToggleConsumers
+                        | suite::ui_surface::SuiteUiCmd::ActivityEcoProcess(_)
+                )
+        ) && f.owner == Owner::Activity
+        {
             self.s.hot = Action::None;
             self.act(action)?;
             if let Some(p) = &mut self.v.fly {
@@ -1582,6 +2986,7 @@ impl App {
         self.s.hot = Action::None;
         self.v
             .pop_down(!matches!(action, Action::Show(_) | Action::Expose))?;
+        self.sync_bt_badge()?;
         self.act(action)?;
         if matches!(
             action,
@@ -1618,6 +3023,7 @@ impl App {
             ) || !self.v.shares_fly_pill(anchor)
             {
                 self.v.pop_down(true)?;
+                self.sync_bt_badge()?;
                 let l = self.v.layout;
                 anchor = match action {
                     Action::Control(Quick::Page(QuickPage::Power)) => l.battery(),
@@ -1677,7 +3083,12 @@ impl App {
             return Ok(());
         }
         match action {
-            Action::Pin(i) => self.s.pin(i),
+            Action::Pin(i) => {
+                self.s.pin(i);
+                if !self.s.demo {
+                    actions::devices::cue(self, "pin");
+                }
+            }
             Action::DefaultDock => self.s.reset_dock(),
             Action::UndoDock => self.s.undo_dock(),
             _ => return Ok(()),
@@ -1709,6 +3120,7 @@ impl App {
         if focus::active(&self.s) {
             self.s.focus(focus::SESSION);
             self.session_change()?;
+            self.sync_bt_badge()?;
             self.v.cancel(CLOCK);
         }
         self.v.cancel(ARRIVED);
@@ -1716,6 +3128,7 @@ impl App {
         self.return_tray();
         self.mode(Mode::Bar)?;
         self.v.pop_down(false)?;
+        self.sync_bt_badge()?;
         self.v.drop_peek();
         self.suspend_notice()?;
         self.v.cancel(EDGE);
@@ -1727,6 +3140,9 @@ impl App {
         }
         let hwnd = self.v.hwnd;
         self.hidden = true;
+        actions::windows::suspend(self);
+        self.v.pause_marquee();
+        self.sync_bt_badge()?;
         shell::HIDDEN.store(true, std::sync::atomic::Ordering::Relaxed);
         unsafe {
             let _ = ShowWindow(hwnd, SW_HIDE);
@@ -1763,6 +3179,7 @@ impl App {
             .scene
             .paint(&self.v.media, |c| ui::media(c, &self.s))?;
         self.hidden = false;
+        self.sync_bt_badge()?;
         shell::HIDDEN.store(false, std::sync::atomic::Ordering::Relaxed);
         self.widgets.show(true);
         self.arrange_icons();
@@ -1787,6 +3204,7 @@ impl App {
     fn act(&mut self, a: Action) -> Result<()> {
         match a {
             Action::None => (),
+            Action::Suite(cmd) => return self.handle_suite_cmd(cmd),
             Action::WidgetTab(tab) => return self.widget_tab(tab),
             Action::Widget(id) => return self.toggle_widget(id),
             Action::Setup => return self.rerun_setup(),
@@ -1803,6 +3221,16 @@ impl App {
             Action::ToggleNotices => return self.toggle_notices(),
             Action::HideNotice => {
                 self.dismiss_notice()?;
+                self.v.dock_hover[2].clear()?;
+                self.v.media.clear_glow(&self.v.scene)?;
+                if self.s.mode == Mode::Bar {
+                    self.restore_focus();
+                }
+            }
+            Action::ClearAllNotices => {
+                self.clear_all_notices()?;
+                self.v.dock_hover[2].clear()?;
+                self.v.media.clear_glow(&self.v.scene)?;
                 if self.s.mode == Mode::Bar {
                     self.restore_focus();
                 }
@@ -1896,6 +3324,12 @@ impl App {
             Action::Motion => {
                 self.s.motion = !self.s.motion;
                 self.v.scene.motion = self.s.motion;
+                self.sync_bt_badge()?;
+                if self.s.motion {
+                    self.v.resume_marquee();
+                } else {
+                    self.v.pause_marquee();
+                }
                 self.v.draw(&self.s)?;
             }
             Action::Run(t) => {
@@ -1914,6 +3348,19 @@ impl App {
                         item.path.clone()
                     }
                     Target::Web => web(&self.s.query),
+                    Target::SuiteAnswer => {
+                        return self
+                            .handle_suite_cmd(suite::ui_surface::SuiteUiCmd::CopyPaletteAnswer);
+                    }
+                    Target::SuiteFeature(fid) => {
+                        return self.run_suite_feature(fid);
+                    }
+                    Target::SuiteFile(i) => {
+                        let Some((_, _, path)) = self.s.suite_ui.palette_files.get(i) else {
+                            return Ok(());
+                        };
+                        path.clone()
+                    }
                     Target::Window(i) => {
                         let Some(h) = self.s.wins.get(i).filter(|w| w.alive()).map(|w| w.hwnd)
                         else {
@@ -2047,6 +3494,8 @@ impl App {
             }
             Action::Workspace if self.s.mode == Mode::Workspace => {
                 self.s.hot = Action::None;
+                self.v.panel_hover = None;
+                self.v.last_panel_magnet = None;
                 self.keyboard_tile = None;
                 self.s.note.clear();
                 if self.s.refresh_windows() {
@@ -2071,6 +3520,8 @@ impl App {
                 }
                 self.s.page = (self.s.page + step).rem_euclid(count);
                 self.s.hot = Action::None;
+                self.v.panel_hover = None;
+                self.v.last_panel_magnet = None;
                 self.keyboard_tile = None;
                 self.s.note.clear();
                 return self.v.draw(&self.s);
@@ -2079,6 +3530,8 @@ impl App {
                 let pages = self.s.tasks.len().div_ceil(3).max(1) as i32;
                 self.s.page = (self.s.task_page() as i32 + step).rem_euclid(pages);
                 self.s.hot = Action::None;
+                self.v.panel_hover = None;
+                self.v.last_panel_magnet = None;
                 self.v.draw(&self.s)?;
             }
             Action::Page(step) => {
@@ -2109,6 +3562,8 @@ impl App {
                 if i < self.s.tasks.len() {
                     self.s.tasks.remove(i);
                     self.s.hot = Action::None;
+                    self.v.panel_hover = None;
+                    self.v.last_panel_magnet = None;
                     self.s.page = self.s.task_page() as i32;
                     self.tasks()?;
                 }
@@ -2128,6 +3583,7 @@ impl App {
                 self.repaint_widgets((1 << 9) | (1 << 10));
                 if active != focus::active(&self.s) {
                     self.session_change()?;
+                    self.sync_bt_badge()?;
                 }
                 if self.s.timer.is_some() {
                     self.v.timer(CLOCK, 1000);
@@ -2142,7 +3598,7 @@ impl App {
             Action::Media(n) => {
                 if !self.s.demo {
                     shell::control(n, &self.s.song);
-                } else if n == 0 {
+                } else if n == 0 && !self.s.song.title.is_empty() {
                     self.s.song.playing = !self.s.song.playing;
                     self.repaint_widgets(1 << 12);
                     self.v
@@ -2153,13 +3609,19 @@ impl App {
             }
             Action::Hide => {
                 self.close_expose(false);
+                self.close_activity_consumers();
                 self.s.quick.phone.stop();
                 self.s.welcome = false;
+                self.notice_peek_until = None;
+                self.notice_touched = false;
                 self.suspend_notice()?;
+                self.v.pause_marquee();
                 self.v.finish_arrival();
                 self.mode(Mode::Bar)?;
                 self.v.scene.backdrop(false, false);
                 self.hidden = true;
+                actions::windows::suspend(self);
+                self.sync_bt_badge()?;
                 self.widgets.show(false);
                 self.arrange_icons();
                 self.focus_audio();
@@ -2174,6 +3636,7 @@ impl App {
                     CLOCK,
                     WELCOME,
                     ARRIVED,
+                    DEMO_ALERT,
                     TRIM,
                     SETTLED,
                     END_FLY,
@@ -2211,19 +3674,19 @@ impl App {
     }
     fn mouse(&mut self, x: f32, y: f32) -> Result<()> {
         self.keyboard_tile = None;
+        if self.notice_peek_until.is_some() && x >= 0. && y >= 0. {
+            self.notice_touched = true;
+        }
         self.v.highlight_dock(x, y)?;
 
         if let Some(f) = &self.v.fly {
-            let hit = f.hit(x, y);
-            let slot = if f.layer.bounds.has(x, y) {
-                None
-            } else {
-                self.v.dock_slot(x, y)
-            };
+            let inside = f.layer.bounds.has(x, y);
+            let local = (x - f.layer.bounds.x, y - f.layer.bounds.y);
+            let slot = if inside { None } else { self.v.dock_slot(x, y) };
             self.v.lift(slot)?;
             self.s.hot = Action::None;
             let f = self.v.fly.as_mut().unwrap();
-            return f.navigate(&self.v.scene, hit);
+            return f.track(&self.v.scene, local, &self.s);
         }
         let a = self.v.hit(x, y);
         let over = self
@@ -2257,7 +3720,7 @@ impl App {
         }
         let prev = self.s.hot;
         if prev == a {
-            return Ok(());
+            return self.v.track_panel_hover(&self.s, x, y, a);
         }
         self.s.hot = a;
         if a == Action::Show(Mode::All) {
@@ -2279,17 +3742,22 @@ impl App {
         }
         let prev_selected = self.s.selected;
         if let Action::Run(t) = a {
-            if self.s.mode == Mode::Search && x < self.v.layout.main.x + 440. {
+            if self.s.mode == Mode::Search && x < self.v.layout.main.x + 394. {
                 if let Some(idx) = self.s.results.iter().position(|v| *v == t) {
                     self.s.selected = idx;
                 }
             }
         }
         if let Some(day) = &mut self.v.day_hover {
-            return day.select(&self.v.scene, &self.v.hits, a);
+            day.select(&self.v.scene, &self.v.hits, a)?;
+            return self.v.track_panel_hover(&self.s, x, y, a);
         }
         if self.s.mode == Mode::Workspace {
-            return self.v.select_workspace(a);
+            self.v.select_workspace(a)?;
+            return self.v.track_panel_hover(&self.s, x, y, a);
+        }
+        if matches!(self.s.mode, Mode::Suite(_)) {
+            return self.v.track_panel_hover(&self.s, x, y, a);
         }
         if self.s.mode == Mode::Search
             && self.s.selected == prev_selected
@@ -2307,6 +3775,9 @@ impl App {
         self.v.draw(&self.s)
     }
     fn key(&mut self, key: u16) -> Result<()> {
+        if self.v.fly.is_none() && self.s.suite_ui.detail.is_some() {
+            return self.detail_key(key);
+        }
         if self.in_widgets() && matches!(key, 33 | 34 | 37 | 39) {
             return self.move_widgets(matches!(key, 34 | 39));
         }
@@ -2339,6 +3810,10 @@ impl App {
                         };
                         self.s.hot = entries[i].1;
                         self.keyboard_tile = Some(entries[i].0);
+                        if self.v.panel_hover.take().is_some() {
+                            self.v.last_panel_magnet = None;
+                            self.v.draw(&self.s)?;
+                        }
                         return self.v.select_workspace(self.s.hot);
                     }
                 }
@@ -2371,6 +3846,10 @@ impl App {
                 let (r, action) = self.v.hits[i];
                 self.keyboard_tile = Some(r);
                 self.s.hot = action;
+                if self.v.panel_hover.take().is_some() {
+                    self.v.last_panel_magnet = None;
+                    self.v.draw(&self.s)?;
+                }
                 if let Some(day) = &mut self.v.day_hover {
                     self.s.entry.focused = action == Action::Entry;
                     day.field.render(&self.v.scene, &self.s.entry)?;
@@ -2424,7 +3903,9 @@ impl App {
                         self.v.draw_entry(&self.s)
                     };
                 }
-            } else if typing::paste(self.v.hwnd, &mut self.s.query) {
+            } else if matches!(self.s.mode, Mode::Home | Mode::Search | Mode::All)
+                && typing::paste(self.v.hwnd, &mut self.s.query)
+            {
                 self.s.note.clear();
                 return self.results();
             }
@@ -2482,6 +3963,7 @@ impl App {
                         key == 38 || (key == 9 && unsafe { GetKeyState(VK_SHIFT.0 as i32) < 0 });
                     let idx = f.step(if backwards { -1 } else { 1 });
                     self.s.hot = Action::None;
+                    f.clear_hover(&self.v.scene, &self.s)?;
                     f.navigate(&self.v.scene, Some(idx))
                 }
                 13 | 32 => self.choose_fly(self.v.fly.as_ref().and_then(Flyout::selected)),
@@ -2583,6 +4065,9 @@ impl App {
     fn input(&mut self, ch: char) -> Result<()> {
         if self.v.fly.is_some() {
             return Ok(());
+        }
+        if self.s.suite_ui.detail.is_some() {
+            return self.detail_char(ch);
         }
         let day = self.s.mode == Mode::Day;
         if !day && !matches!(self.s.mode, Mode::Home | Mode::Search | Mode::All) {
@@ -2691,10 +4176,16 @@ impl App {
                     self.s.hot = Action::None;
                     self.keyboard_tile = None;
                     self.s.index(list, files);
-                    self.s.stats.sample();
+                    if !self.s.demo {
+                        self.s.stats.sample();
+                    }
                     self.v.scene.paint(&self.v.cpu, |c| ui::cpu(c, &self.s))?;
                     if self.s.mode != Mode::Workspace {
                         self.s.refresh_windows();
+                        if !self.s.demo {
+                            self.s
+                                .sync_foreground(shell::foreground(self.v.hwnd, PREVIOUS.get()));
+                        }
                         self.repaint_widgets(1 << 22);
                     }
                     if self.s.mode == Mode::Search {
@@ -2750,6 +4241,8 @@ impl App {
         self.scanned = Instant::now();
         if self.s.refresh_windows() {
             self.reconcile_windows()?;
+        } else {
+            self.sync_foreground()?;
         }
         Ok(())
     }
@@ -2758,6 +4251,10 @@ impl App {
         let previous_hover = self.v.hover;
         let was_hot = matches!(self.s.hot, Action::Preview(_) | Action::CloseWin(_));
         self.s.hot = Action::None;
+        if !self.s.demo {
+            self.s
+                .sync_foreground(shell::foreground(self.v.hwnd, PREVIOUS.get()));
+        }
         self.v.dock(&self.s)?;
         if let Some(ex) = &mut self.expose {
             ex.sync_windows(&self.v.scene, self.v.hwnd, &mut self.v.frames, &self.s)?;
@@ -2804,6 +4301,10 @@ impl App {
             if visible {
                 self.v.scene.shelve(false, instant)?;
             }
+            self.sync_bt_badge()?;
+            if self.v.panel.is_none() {
+                self.v.resume_marquee();
+            }
             if self.s.sync_clock() {
                 self.poll_widgets(true)?;
             }
@@ -2814,6 +4315,7 @@ impl App {
             }
             self.v.date.paint(&self.v.scene, &self.s)?;
             self.v.scene.paint(&self.v.cpu, |c| ui::cpu(c, &self.s))?;
+            self.sync_foreground()?;
         } else if instant && visible {
             // A key press can arrive while the edge animation is still running.
             self.v.scene.shelve(false, true)?;
@@ -2866,6 +4368,7 @@ impl App {
         self.destination = None;
         let h = self.v.hwnd;
         let tucked = self.v.tucked;
+        self.close_activity_consumers();
         self.v.pop_down(false)?;
         self.s.mode = Mode::Bar;
         self.s.hot = Action::None;
@@ -2889,9 +4392,18 @@ impl App {
         } else {
             self.v.scene.detach()?;
             self.v = unsafe { View::new(h, &self.s, screen)? };
+            self.v.apply_theme(&self.s.suite_ui.tokens)?;
+            if self.s.toast.is_some() && !self.pending.is_empty() {
+                let layout = self.v.layout;
+                self.v.sync_notice_stack(&self.pending, &layout, false)?;
+            }
             self.v.reset_grids(&self.s)?;
         }
         self.v.tucked = tucked;
+        if self.hidden || tucked {
+            self.v.pause_marquee();
+        }
+        self.sync_bt_badge()?;
         if self.hidden || unsafe { !IsWindowVisible(h).as_bool() } {
             self.v.scene.backdrop(false, false);
         } else {
@@ -2925,12 +4437,17 @@ impl App {
     fn follow(&mut self, hotkey: bool) -> Result<bool> {
         let q = &self.s.quick;
         if self.s.demo
+            || (!hotkey
+                && self
+                    .suite
+                    .config
+                    .is_enabled(suite::FeatureId::F14MultiMonitorDocks))
             || !q.pin.is_empty()
             || q.monitors.len() < 2
             || self.s.mode != Mode::Bar
             || self.v.fly.is_some()
             || self.expose.is_some()
-            || (self.s.toast.is_some() && !hotkey)
+            || (self.notice_peek_until.is_some_and(|t| Instant::now() < t) && !hotkey)
             || self.v.peek.is_some()
         {
             self.destination = None;
@@ -2989,16 +4506,34 @@ impl App {
                 .any(|key| GetAsyncKeyState(key.0 as i32) < 0)
         };
         let x = (p.x - s.r.left) as f32 / s.scale;
+        let stack_lift = if self.v.panel.is_none() {
+            banner::stack_reach(self.v.notice_stack_depth())
+        } else {
+            0.
+        };
         Some(edge::Pointer {
             in_span: x >= l.date.x - 20. && x <= l.desk.x + l.desk.w + 20.,
             bottom: (s.edge_bottom - p.y) as f32 / s.scale,
-            lift: (s.edge_bottom - s.r.bottom) as f32 / s.scale + l.apps.h - 35.,
+            lift: (s.edge_bottom - s.r.bottom) as f32 / s.scale + l.hover_lift() + stack_lift,
             pressed,
         })
     }
     fn edge_tick(&mut self) -> Result<()> {
+        if self.v.tucked && self.suite.gaming_yield.should_block_edge_wake() {
+            self.edge.reset();
+            return Ok(());
+        }
         if focus::active(&self.s) && !self.hidden && self.visit.is_none() && self.expose.is_none() {
-            return self.focus_tick();
+            self.focus_tick()?;
+            return self.sync_bt_badge();
+        }
+        if self.s.toast.is_none()
+            || self
+                .notice_peek_until
+                .is_some_and(|until| Instant::now() >= until)
+        {
+            self.notice_peek_until = None;
+            self.notice_touched = false;
         }
         // A Nightfall return lasts longer than the idle grace interval.
         // Never tuck the dock or switch monitors before the pill lands.
@@ -3006,7 +4541,7 @@ impl App {
             || self.dock_drag.is_some()
             || self.s.welcome
             || self.visit.is_some()
-            || self.s.toast.is_some()
+            || self.notice_peek_until.is_some()
             || self.v.closing.is_some()
             || self.v.retired.is_some()
             || self.s.mode != Mode::Bar
@@ -3032,9 +4567,11 @@ impl App {
                 self.v.highlight_dock(-1., -1.)?;
                 self.v.cancel_preview();
                 self.v.lift(None)?;
+                self.v.pause_marquee();
 
                 self.restore_focus();
                 self.v.tucked = true;
+                self.sync_bt_badge()?;
                 self.v.release_input();
                 self.v.scene.shelve(true, false)?;
                 if self.v.scene.motion {
@@ -3052,6 +4589,25 @@ impl App {
             self.v.cancel(id);
         }
         match id {
+            CLIPBOARD_RETRY => {
+                if self
+                    .clipboard_retry
+                    .is_some_and(|r| r.0 == unsafe { GetClipboardSequenceNumber() })
+                {
+                    self.on_clipboard_update()?;
+                }
+            }
+            PRISM_FRAME => {
+                if self.s.motion
+                    && !self.suite.config.reduce_motion
+                    && !self.hidden
+                    && !self.v.tucked
+                    && self.suite.overlays.prism_pet.is_enabled()
+                    && !self.suite.gaming_yield.should_yield_gpu()
+                {
+                    self.tick_suite()?;
+                }
+            }
             WELCOME => {
                 if self.s.welcome && self.s.mode == Mode::Bar {
                     self.v.retire_greeting(&self.s)?;
@@ -3063,6 +4619,14 @@ impl App {
                 self.updates()?;
                 self.update_dock()?;
             }
+            DEMO_ALERT => {
+                if let Some(next) = self.demo_alerts.pop_front() {
+                    self.receive(next)?;
+                    if !self.demo_alerts.is_empty() {
+                        self.v.timer(DEMO_ALERT, 650);
+                    }
+                }
+            }
             banner::EXPIRE => self.expire_notice()?,
             banner::PENDING => self.present()?,
             banner::CLEAR => self.v.finish_banner()?,
@@ -3073,6 +4637,9 @@ impl App {
             PARK if self.v.tucked => self.v.region(false),
             POLL => {
                 if self.hidden {
+                    return Ok(());
+                }
+                if self.tick_suite()? {
                     return Ok(());
                 }
                 if self.s.hide_taskbar && self.visit.is_none() {
@@ -3117,7 +4684,9 @@ impl App {
                 }
                 let prev = (self.s.stats.battery, self.s.stats.ac);
                 let prev_cpu = (self.s.stats.cpu, self.s.stats.samples, self.s.stats.history);
-                self.s.stats.sample();
+                if !self.s.demo {
+                    self.s.stats.sample();
+                }
                 let old_day = calendar::Date::from(self.s.now);
                 let clock_changed = self.s.sync_clock();
                 self.poll_widgets(clock_changed)?;
@@ -3129,6 +4698,7 @@ impl App {
                 if self.v.tucked {
                     return Ok(());
                 }
+                self.sync_foreground()?;
                 self.query_devices();
                 let power_changed = prev != (self.s.stats.battery, self.s.stats.ac);
                 if power_changed && matches!(self.s.quick.page, QuickPage::Main | QuickPage::Power)
@@ -3167,6 +4737,7 @@ impl App {
                 self.repaint_widgets((1 << 9) | (1 << 10));
                 if timer.is_some_and(|(_, n)| n == focus::SESSION) && self.s.timer.is_none() {
                     self.session_change()?;
+                    self.sync_bt_badge()?;
                 }
                 if let Some((_, n)) = timer.filter(|_| self.s.finished) {
                     self.receive(notifications::Notice::timer(n == 1500))?;
@@ -3234,6 +4805,9 @@ impl App {
         Ok(())
     }
     fn event(&mut self, msg: &MSG) -> Result<()> {
+        if !self.s.demo && actions::windows::event(self, msg)? {
+            return Ok(());
+        }
         let (w, l) = (msg.wParam.0, msg.lParam);
         let h = self.v.hwnd;
         if self.s.welcome
@@ -3377,6 +4951,26 @@ impl App {
                 let step = ((w >> 16) as i16).signum() as i32;
                 self.calendar_change(calendar::Change::Month(-step))?;
             }
+            WM_MOUSEWHEEL
+                if self.v.fly.is_none()
+                    && self.s.suite_ui.detail.is_some()
+                    && (w >> 16) as i16 != 0 =>
+            {
+                let up = (w >> 16) as i16 > 0;
+                let pip = suite::FeatureId::F30WindowPinPip;
+                if w & 0x08 != 0
+                    && self.s.suite_ui.detail.as_ref().is_some_and(|v| v.id == pip)
+                    && self.suite.config.is_enabled(pip)
+                    && !self.s.demo
+                {
+                    let result = actions::capture::run(self, pip, if up { 4 } else { 3 }, "");
+                    self.s.suite_ui.status_banner = result.unwrap_or_else(|e| e);
+                    self.actions.refresh = true;
+                    self.v.draw(&self.s)?;
+                } else {
+                    self.detail_key(if up { 38 } else { 40 })?;
+                }
+            }
             WM_MOUSEWHEEL if ((w >> 16) as i16) != 0 && self.in_widgets() => {
                 self.move_widgets(((w >> 16) as i16) < 0)?;
             }
@@ -3422,9 +5016,16 @@ impl App {
             }
             LEAVE => {
                 self.tracking = false;
+                if self.notice_touched {
+                    self.notice_peek_until = None;
+                    self.notice_touched = false;
+                }
                 self.mouse(-1., -1.)?;
             }
             WM_KEYDOWN => {
+                if self.s.suite_ui.detail.is_some() && w == 13 && l.0 & (1 << 30) != 0 {
+                    return Ok(());
+                }
                 if let Some(ex) = &mut self.expose {
                     let outcome = ex.handle_key(
                         &self.v.scene,
@@ -3454,11 +5055,27 @@ impl App {
                 }
             }
             SETUP => self.rerun_setup()?,
+            WM_CLIPBOARDUPDATE => {
+                self.on_clipboard_update()?;
+            }
+            m if m == suite::bus::SUITE_WAKE_MSG => {
+                let _ = self.tick_suite()?;
+            }
             winkey::WORKSPACE if !self.hidden => {
                 self.return_tray();
                 self.follow(true)?;
                 self.wake(true)?;
                 self.toggle_expose()?;
+            }
+            WM_HOTKEY if (2100..=2299).contains(&w) => {
+                if !self.s.demo {
+                    actions::input::hotkey(self, w as i32);
+                }
+            }
+            WM_HOTKEY if winkey::suite_hotkey_by_id(w as i32).is_some() => {
+                if let Some(spec) = winkey::suite_hotkey_by_id(w as i32) {
+                    self.handle_suite_hotkey(spec)?;
+                }
             }
             WM_HOTKEY | OPEN | winkey::TOGGLE | INTRODUCE => {
                 self.close_expose(false);
@@ -3490,7 +5107,13 @@ impl App {
                         self.arrange_icons();
                         self.repaint_widgets(u32::MAX);
                         self.focus_audio();
-                        self.s.stats.sample();
+                        self.sync_bt_badge()?;
+                        if self.v.panel.is_none() {
+                            self.v.resume_marquee();
+                        }
+                        if !self.s.demo {
+                            self.s.stats.sample();
+                        }
                         self.s.sync_clock();
                         self.query_devices();
                         self.v.date.paint(&self.v.scene, &self.s)?;
@@ -3523,7 +5146,9 @@ impl App {
                 if GetForegroundWindow() != h && !self.s.quick.phone.picking() {
                     self.end_drag();
                     self.close_expose(false);
+                    self.close_activity_consumers();
                     self.v.pop_down(true)?;
+                    self.sync_bt_badge()?;
                     self.v.drop_peek();
                     if self.s.mode != Mode::Bar {
                         self.mode(Mode::Bar)?;
@@ -3556,21 +5181,24 @@ impl App {
             }
             FRAME_READY => self.v.animate_preview(&self.s)?,
             WM_TIMER => self.timer(w)?,
-            m if m != 0
-                && m == self.shell_message
-                && !self.hidden
-                && (!self.v.tucked || self.widget_interest() & (1 << 22) != 0)
-                && matches!(w as u32, HSHELL_WINDOWCREATED | HSHELL_WINDOWDESTROYED) =>
-            {
-                self.v.timer(
-                    WINDOWS_CHANGED,
-                    if self.v.peek.is_some() || self.expose.is_some() {
-                        64
-                    } else {
-                        160
-                    },
-                );
-            }
+            m if m != 0 && m == self.shell_message && !self.hidden => match w as u32 {
+                HSHELL_WINDOWCREATED | HSHELL_WINDOWDESTROYED
+                    if !self.v.tucked || self.widget_interest() & (1 << 22) != 0 =>
+                {
+                    self.v.timer(
+                        WINDOWS_CHANGED,
+                        if self.v.peek.is_some() || self.expose.is_some() {
+                            64
+                        } else {
+                            160
+                        },
+                    );
+                }
+                HSHELL_WINDOWACTIVATED | HSHELL_RUDEAPPACTIVATED if !self.v.tucked => {
+                    self.sync_foreground()?;
+                }
+                _ => (),
+            },
             _ => (),
         }
         Ok(())
@@ -3584,7 +5212,8 @@ unsafe fn run() -> Result<()> {
         threadType: DQTYPE_THREAD_CURRENT,
         apartmentType: DQTAT_COM_STA,
     })?;
-    let demo = std::env::args().any(|x| x == "--demo");
+    let preview_today = std::env::args().any(|x| x == "--demo-today");
+    let demo = preview_today || std::env::args().any(|x| x == "--demo");
     let installed = !demo && std::env::args().any(|x| x == "--after-install");
     let rerun = !demo && std::env::args().any(|x| x == "--setup");
     let class = if demo {
@@ -3659,6 +5288,10 @@ unsafe fn run() -> Result<()> {
         return Ok(());
     }
     let mut s = State::new(demo, motion.as_bool());
+    if preview_today {
+        s.song = Default::default();
+        s.auto_hide = false;
+    }
     s.welcome = outcome.saved || installed;
     if !demo {
         let mods = MOD_NOREPEAT | MOD_CONTROL | MOD_ALT;
@@ -3680,13 +5313,56 @@ unsafe fn run() -> Result<()> {
     s.key_available = !demo || router.is_some();
     let (rx, icons, listener) = shell::workers(hwnd, demo, s.alerts);
     s.icons = Some(icons);
-    let v = View::new(hwnd, &s, Screen::current(&s)?)?;
+    let suite_rt = if demo {
+        suite::runtime::SuiteRuntime::new_simulated(
+            suite::perf::HardwareProfile::from_metrics(
+                8,
+                16_384,
+                120,
+                suite::perf::PowerState::default(),
+            ),
+            std::env::temp_dir().join("glint-demo-marketplace"),
+        )
+    } else {
+        let mut rt = suite::runtime::SuiteRuntime::load_or_default();
+        if rt.config.is_enabled(suite::FeatureId::F06DynamicPill) {
+            let _ = rt.start_live_activity_pipe(None);
+        }
+        rt
+    };
+    suite_rt.bind_ui_hwnd(hwnd, suite::bus::SUITE_WAKE_MSG);
+    let suite_hotkeys = if !demo {
+        winkey::register_enabled_suite_hotkeys(hwnd, &suite_rt.config)
+    } else {
+        Vec::new()
+    };
+    let screen = Screen::current(&s)?;
+    s.suite_ui
+        .sync_from(&suite_rt, screen.responsive_metrics(), false);
+    let v = View::new(hwnd, &s, screen)?;
+    v.apply_theme(&s.suite_ui.tokens)?;
+    let applied_theme_rev = suite_rt.theme_studio.revision();
+    let was_gaming_yielding = suite_rt.gaming_yield.should_yield_gpu();
+    let clipboard_listening = !demo
+        && suite_rt
+            .config
+            .is_enabled(suite::FeatureId::F02ClipboardVault)
+        && suite_rt.vaults.clipboard.enabled
+        && AddClipboardFormatListener(hwnd).is_ok();
+    let last_clipboard_seq = if clipboard_listening {
+        GetClipboardSequenceNumber()
+    } else {
+        0
+    };
     let mut app = App {
         flow: icon_flow::Flow::default(),
         widgets: widget_host::Host::default(),
         session_audio: focus::Audio::default(),
         listener,
         pending: std::collections::VecDeque::new(),
+        demo_alerts: std::collections::VecDeque::new(),
+        notice_peek_until: None,
+        notice_touched: false,
         v,
         s,
         rx,
@@ -3714,25 +5390,51 @@ unsafe fn run() -> Result<()> {
         keyboard_tile: None,
         preview_press: None,
         expose: None,
+        suite: suite_rt,
+        applied_theme_rev,
+        was_gaming_yielding,
+        suite_hotkeys,
+        file_index_rx: None,
+        clipboard_listening,
+        last_clipboard_seq,
+        clipboard_retry: None,
+        actions: actions::Actions::default(),
     };
     app.query_devices();
     app.reveal_dock(outcome)?;
+    app.seed_file_index();
     app.sync_widgets();
+    app.sync_foreground()?;
     if demo && std::env::args().any(|arg| arg == "--demo-alerts") {
-        for (i, (app_name, title, body)) in [
-            ("Messages", "Maya", "See you at 7?"),
-            ("Chat", "Alex", "I’ll bring the camera."),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            app.receive(notifications::Notice {
+        let samples = [
+            ("Calendar", "Standup in 5 minutes", "Room 4B · Product sync"),
+            (
+                "Mail",
+                "Invoice #4821 approved",
+                "Finance team confirmed transfer",
+            ),
+            ("Messages", "Maya", "See you at 7 by the harbor?"),
+            ("Chat", "Alex", "I’ll bring the camera and lenses."),
+            (
+                "Slack",
+                "Design review moved to 3:30 PM — bring the latest Nightfall motion prototypes and dock polish notes",
+                "Updated room and review agenda",
+            ),
+        ];
+        for (i, (app_name, title, body)) in samples.into_iter().enumerate() {
+            app.demo_alerts.push_back(notifications::Notice {
                 id: Some(notifications::Stamp(i as u32, 1)),
                 app: app_name.into(),
                 title: title.into(),
                 body: body.into(),
                 logo: Picture::default(),
-            })?;
+            });
+        }
+        if let Some(first) = app.demo_alerts.pop_front() {
+            app.receive(first)?;
+            if !app.demo_alerts.is_empty() {
+                app.v.timer(DEMO_ALERT, 650);
+            }
         }
     }
     let mut msg = MSG::default();
@@ -3762,10 +5464,12 @@ unsafe fn run() -> Result<()> {
     if !demo {
         let _ = UnregisterHotKey(Some(hwnd), 1);
         let _ = UnregisterHotKey(Some(hwnd), 2);
+        winkey::unregister_suite_hotkeys(hwnd, &app.suite_hotkeys);
     }
     if app.shell_message != 0 {
         let _ = DeregisterShellHookWindow(hwnd);
     }
+    app.shutdown();
     drop(app);
     let _ = DestroyWindow(hwnd);
     drop(queue);

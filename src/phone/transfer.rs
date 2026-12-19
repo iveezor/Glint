@@ -1,4 +1,5 @@
 use super::{
+    clipboard::{self, Command},
     files::{Incoming, Offer, MAX_FILES},
     wire::{Peer, CHUNK, JSON_LIMIT, WINDOW},
     Progress, Snapshot,
@@ -19,6 +20,8 @@ enum Packet {
     Get { id: u32, offset: u64 },
     Ack { id: u32, offset: u64 },
     Cancel { id: u32 },
+    Clip { text: String },
+    Revoke,
     Ping,
     Bye,
 }
@@ -91,6 +94,7 @@ impl Transfer {
         peer.json(json!({"op":"list","files":self.state.offers}))
     }
     pub fn pause(&mut self) {
+        self.revoke_text();
         self.credit = false;
         self.state.online = false;
         if let Some(p) = self.state.progress.as_mut() {
@@ -98,6 +102,8 @@ impl Transfer {
         }
     }
     pub fn connected(&mut self, peer: &mut Peer) -> io::Result<()> {
+        self.revoke_text();
+        self.state.connection = clipboard::next_id();
         self.state.online = true;
         self.credit = false;
         peer.json(
@@ -105,6 +111,57 @@ impl Transfer {
             "chunk":CHUNK,"window":WINDOW}),
         )?;
         self.list(peer)
+    }
+    pub fn revoke_text(&mut self) {
+        if self.state.text_enabled {
+            self.state.message = "Clipboard sharing off.".into();
+        }
+        self.state.text_enabled = false;
+        if let Some(offer) = self.state.text_offer.take() {
+            offer.withdraw();
+        }
+    }
+    pub fn text_command(&mut self, peer: &mut Peer, cmd: Command) -> io::Result<()> {
+        match cmd {
+            Command::Enable => {
+                self.state.text_enabled = true;
+                self.state.message = "Paste text on your phone or send from Phone Bridge.".into();
+                peer.json(json!({"op":"bridge","enabled":true}))?;
+            }
+            Command::Revoke => {
+                self.revoke_text();
+                peer.json(json!({"op":"bridge","enabled":false}))?;
+            }
+            Command::Send(text) if self.state.text_enabled => {
+                peer.json(json!({"op":"clip","text":text}))?;
+                self.state.message = "Text sent. Copy it on your phone within 60 seconds.".into();
+            }
+            Command::Dismiss(id) if self.state.text_offer.as_ref().is_some_and(|o| o.id == id) => {
+                self.state.text_offer.take().unwrap().withdraw();
+                self.state.message.clear();
+                peer.json(json!({"op":"clipstatus","message":"Text offer closed."}))?;
+            }
+            _ => return Ok(()),
+        }
+        self.last_activity = Instant::now();
+        Ok(())
+    }
+    fn accept_offer(&mut self, text: String) -> &'static str {
+        if !self.state.text_enabled {
+            return "Enable text in Phone Bridge on your PC first.";
+        }
+        if self.state.text_offer.is_some() {
+            return "Review the previous offer on your PC first.";
+        }
+        match clipboard::Offer::new(text) {
+            Err(e) => e,
+            Ok(offer) => {
+                self.state.text_offer = Some(offer);
+                self.last_activity = Instant::now();
+                self.state.message = "Review incoming text in Phone Bridge.".into();
+                "Approve in Phone Bridge on your PC within 60 seconds."
+            }
+        }
     }
     fn contains(&self, id: u32) -> bool {
         self.state.progress.as_ref().is_some_and(|p| p.id == id)
@@ -307,7 +364,14 @@ impl Transfer {
             self.chunk(peer, id, &data[5..])?;
             return Ok(true);
         }
-        if data.first() != Some(&0) || data.len() > JSON_LIMIT {
+        // Up to 2 KiB of text can double in length after JSON escaping.
+        // Keep the existing tighter handshake and file-control limit.
+        let limit = if self.state.text_enabled {
+            JSON_LIMIT + 64
+        } else {
+            JSON_LIMIT
+        };
+        if data.first() != Some(&0) || data.len() > limit {
             return Err(io::ErrorKind::InvalidData.into());
         }
         let packet: Packet =
@@ -321,6 +385,11 @@ impl Transfer {
                 peer.json(cancelled(id))?;
             }
             Packet::Ping => peer.json(json!({"op":"pong"}))?,
+            Packet::Clip { text } => {
+                let message = self.accept_offer(text);
+                peer.json(json!({"op":"clipstatus","message":message}))?;
+            }
+            Packet::Revoke => self.text_command(peer, Command::Revoke)?,
             Packet::Bye => return Ok(false),
         }
         Ok(true)
@@ -328,4 +397,30 @@ impl Transfer {
 }
 pub fn cancelled(id: u32) -> Value {
     json!({"op":"cancel","id":id})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn file_approval_does_not_enable_text_and_disconnect_revokes_it() {
+        let mut t = Transfer::new(
+            PathBuf::new(),
+            Snapshot {
+                stage: super::super::Stage::Paired,
+                online: true,
+                ..Default::default()
+            },
+        );
+        t.accept_offer("first".into());
+        assert!(t.state.text_offer.is_none());
+        t.state.text_enabled = true;
+        t.accept_offer("second".into());
+        let id = t.state.text_offer.as_ref().unwrap().id;
+        t.accept_offer("replacement".into());
+        assert_eq!(t.state.text_offer.as_ref().unwrap().id, id);
+        t.pause();
+        assert!(t.state.text_offer.is_none() && !t.state.text_enabled);
+    }
 }

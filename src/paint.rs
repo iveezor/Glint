@@ -21,6 +21,7 @@ pub use nightfall::{Detail, PANEL_RADIUS};
 #[path = "page_edges.rs"]
 mod page_edges;
 pub use clock_pill::ClockPill;
+pub(crate) use dock_shape::Orbit;
 pub use dock_shape::{color as comp_color, Crown};
 pub fn nightfall_finish(comp: &Compositor, rim: bool) -> Result<CompositionBrush> {
     nightfall::finish(comp, rim)
@@ -292,6 +293,7 @@ pub struct Scene {
     pub comp: Compositor,
     edges: Option<CompositionNineGridBrush>,
     tint: Option<CompositionEffectBrush>,
+    active_frost: RefCell<Option<(f32, CompositionEffectBrush)>>,
     dev: CompositionGraphicsDevice,
     _target: DesktopWindowTarget,
     root: ContainerVisual,
@@ -315,14 +317,120 @@ pub struct Layer {
     surface: CompositionDrawingSurface,
     pub bounds: Box2,
 }
-/// Compositor-only rollover for unrelated control sizes. No surface allocation
-/// or Direct2D repaint when crossing from one button to the next.
+pub fn magnetic_pull(target: Box2, local: (f32, f32)) -> (f32, f32) {
+    let hw = (target.w * 0.5).max(1.);
+    let hh = (target.h * 0.5).max(1.);
+    let nx = ((local.0 - (target.x + hw)) / hw).clamp(-1., 1.);
+    let ny = ((local.1 - (target.y + hh)) / hh).clamp(-1., 1.);
+    (nx, ny)
+}
+/// Compositor-only Liquid Prism Warp rollover for unrelated control sizes.
+/// Zero surface allocations or Direct2D repaints when tracking cursor motion.
 pub struct Rollover {
+    comp: Compositor,
     node: SpriteVisual,
     shape: CompositionRoundedRectangleGeometry,
+    fill_brush: CompositionRadialGradientBrush,
+    border_visual: ShapeVisual,
+    border_geom: CompositionRoundedRectangleGeometry,
+    rim_brush: CompositionRadialGradientBrush,
     target: Option<Box2>,
+    last_cursor: Option<(f32, f32)>,
+    quit_tint: bool,
 }
 impl Rollover {
+    const STROKE: f32 = 1.25;
+    fn radius_for(a: Box2) -> f32 {
+        match a.h {
+            169. => 19.,
+            87. => 17.5,
+            85. => 19.5,
+            73. | 65. => 17.5,
+            72. | 56. | 49. => 16.5,
+            71. | 59. | 55. => 17.5,
+            60. => 18.5,
+            54. => 12.,
+            53. if a.w == 56. => 26.5,
+            52. => 15.5,
+            46. | 44. if a.w > 60. => 14.,
+            44. if a.w == 44. => 22.,
+            43. => 16.,
+            39. if a.w == 40. => 19.5,
+            39. => 15.5,
+            34. => 17.,
+            22. | 32. if a.w == a.h => a.w * 0.5,
+            30. => 9.,
+            28. if a.w > 40. => 10.,
+            28. | 29. | 36. => a.w.min(a.h) * 0.5,
+            _ => (a.h * 0.30).min(12.),
+        }
+    }
+    fn set_stops(
+        comp: &Compositor,
+        brush: &CompositionRadialGradientBrush,
+        stops: &[(f32, u32)],
+    ) -> Result<()> {
+        let list = brush.ColorStops()?;
+        list.Clear()?;
+        for &(pos, argb) in stops {
+            list.Append(&comp.CreateColorGradientStopWithOffsetAndColor(pos, comp_color(argb))?)?;
+        }
+        Ok(())
+    }
+    fn apply_palette(&self) -> Result<()> {
+        if self.quit_tint {
+            Self::set_stops(
+                &self.comp,
+                &self.fill_brush,
+                &[
+                    (0.00, 0x4cff9cac),
+                    (0.22, 0x36ff7e98),
+                    (0.44, 0x20ff688a),
+                    (0.64, 0x0eff6288),
+                    (0.80, 0x05ff6288),
+                    (0.92, 0x01ff6288),
+                    (1.00, 0x00ff6288),
+                ],
+            )?;
+            Self::set_stops(
+                &self.comp,
+                &self.rim_brush,
+                &[
+                    (0.00, 0xe6ffb4be),
+                    (0.28, 0x92ff889c),
+                    (0.56, 0x42ff6c88),
+                    (0.80, 0x18ff6288),
+                    (1.00, 0x08ff6288),
+                ],
+            )
+        } else {
+            Self::set_stops(
+                &self.comp,
+                &self.fill_brush,
+                &[
+                    (0.00, 0x3ebcf6ff),
+                    (0.20, 0x2c86caff),
+                    (0.40, 0x1a72a4f6),
+                    (0.60, 0x0c787ce6),
+                    (0.76, 0x05787ce6),
+                    (0.90, 0x02787ce6),
+                    (1.00, 0x00787ce6),
+                ],
+            )?;
+            Self::set_stops(
+                &self.comp,
+                &self.rim_brush,
+                &[
+                    (0.00, 0xe0cdfaff),
+                    (0.24, 0x90a0d2ff),
+                    (0.48, 0x4e88b8ff),
+                    (0.70, 0x249e96f5),
+                    (0.86, 0x0e848ce8),
+                    (1.00, 0x06787ce6),
+                ],
+            )
+        }
+    }
     pub fn new(scene: &Scene, parent: &Layer) -> Result<Self> {
         Self::attach(scene, &parent.content.Children()?)
     }
@@ -332,48 +440,115 @@ impl Rollover {
         Self::attach(scene, &parent.content.Parent()?.Children()?)
     }
     fn attach(scene: &Scene, children: &VisualCollection) -> Result<Self> {
-        let shape = scene.comp.CreateRoundedRectangleGeometry()?;
-        let node = scene.comp.CreateSpriteVisual()?;
-        node.SetClip(&scene.comp.CreateGeometricClipWithGeometry(&shape)?)?;
-        node.SetBrush(&scene.comp.CreateColorBrushWithColor(windows::UI::Color {
-            R: 255,
-            G: 255,
-            B: 255,
-            A: 17,
-        })?)?;
+        let comp = scene.comp.clone();
+        let shape = comp.CreateRoundedRectangleGeometry()?;
+        let node = comp.CreateSpriteVisual()?;
+        node.SetClip(&comp.CreateGeometricClipWithGeometry(&shape)?)?;
+        let fill_brush = comp.CreateRadialGradientBrush()?;
+        fill_brush.SetMappingMode(CompositionMappingMode::Absolute)?;
+        node.SetBrush(&fill_brush)?;
+
+        let border_geom = comp.CreateRoundedRectangleGeometry()?;
+        let rim_brush = comp.CreateRadialGradientBrush()?;
+        rim_brush.SetMappingMode(CompositionMappingMode::Absolute)?;
+        let border_shape = comp.CreateSpriteShapeWithGeometry(&border_geom)?;
+        border_shape.SetStrokeThickness(Self::STROKE)?;
+        border_shape.SetStrokeBrush(&rim_brush)?;
+        let border_visual = comp.CreateShapeVisual()?;
+        border_visual.Shapes()?.Append(&border_shape)?;
+        node.Children()?.InsertAtTop(&border_visual)?;
+
         node.SetOpacity(0.)?;
         children.InsertAtTop(&node)?;
-        Ok(Self {
+        let rollover = Self {
+            comp,
             node,
             shape,
+            fill_brush,
+            border_visual,
+            border_geom,
+            rim_brush,
             target: None,
-        })
+            last_cursor: None,
+            quit_tint: false,
+        };
+        rollover.apply_palette()?;
+        Ok(rollover)
+    }
+    pub fn set_quit_tint(&mut self, quit: bool) -> Result<()> {
+        if self.quit_tint != quit {
+            self.quit_tint = quit;
+            self.apply_palette()?;
+        }
+        Ok(())
     }
     pub fn clear(&mut self) -> Result<()> {
         self.target = None;
+        self.last_cursor = None;
         self.node.StopAnimation(h!("Opacity"))?;
         self.node.SetOpacity(0.)
+    }
+    fn center_spotlight(&self, a: Box2) -> Result<()> {
+        let cx = a.w * 0.5;
+        let cy = a.h * 0.5;
+        let r = (a.w.max(a.h) * 0.92).clamp(64., 220.);
+        let ry = r * 0.78;
+        self.fill_brush.SetEllipseCenter(v(cx, cy))?;
+        self.fill_brush.SetEllipseRadius(v(r, ry))?;
+        self.fill_brush.SetGradientOriginOffset(v(0., 0.))?;
+        self.rim_brush.SetEllipseCenter(v(cx, cy))?;
+        self.rim_brush.SetEllipseRadius(v(r * 0.78, r * 0.78))?;
+        self.rim_brush.SetGradientOriginOffset(v(0., 0.))?;
+        Ok(())
+    }
+    pub fn track(&mut self, scene: &Scene, local: (f32, f32)) -> Result<()> {
+        let Some(a) = self.target else {
+            return Ok(());
+        };
+        if !scene.motion {
+            return self.center_spotlight(a);
+        }
+        let lx = (local.0 - a.x).clamp(0., a.w);
+        let ly = (local.1 - a.y).clamp(0., a.h);
+        let (vx, vy) = self.last_cursor.map_or((0., 0.), |(px, py)| {
+            ((lx - px).clamp(-18., 18.), (ly - py).clamp(-18., 18.))
+        });
+        self.last_cursor = Some((lx, ly));
+        let r = (a.w.max(a.h) * 0.92).clamp(64., 220.);
+        let rx = r * (1. + vx.abs() * 0.025);
+        let ry = r * (0.78 + vy.abs() * 0.02);
+        self.fill_brush.SetEllipseCenter(v(lx, ly))?;
+        self.fill_brush.SetEllipseRadius(v(rx, ry))?;
+        self.fill_brush.SetGradientOriginOffset(v(
+            (-vx * 0.45).clamp(-10., 10.),
+            (-vy * 0.45).clamp(-8., 8.),
+        ))?;
+        self.rim_brush.SetEllipseCenter(v(lx, ly))?;
+        self.rim_brush.SetEllipseRadius(v(r * 0.78, r * 0.78))?;
+        self.rim_brush
+            .SetGradientOriginOffset(v(-vx * 0.25, -vy * 0.25))?;
+        Ok(())
     }
     pub fn set(&mut self, scene: &Scene, target: Option<Box2>) -> Result<()> {
         if self.target == target {
             return Ok(());
         }
+        self.last_cursor = None;
         if let Some(a) = target {
-            let radius = match a.h {
-                87. => 18.,
-                85. => 17.,
-                73. | 71. | 65. | 59. => 16.,
-                72. | 56. | 55. | 52. | 49. => 15.,
-                44. if a.w == 44. => 22.,
-                53. if a.w == 56. => 26.5,
-                39. if a.w == 40. => 19.5,
-                28. | 29. | 36. => a.w.min(a.h) * 0.5,
-                43. => 18.,
-                _ => (a.h * 0.30).min(12.),
-            };
+            let radius = Self::radius_for(a);
             self.shape.SetSize(v(a.w, a.h))?;
             self.shape.SetCornerRadius(v(radius, radius))?;
             self.node.SetSize(v(a.w, a.h))?;
+            let half = Self::STROKE * 0.5;
+            self.border_visual.SetSize(v(a.w, a.h))?;
+            self.border_geom.SetOffset(v(half, half))?;
+            self.border_geom.SetSize(v(
+                (a.w - Self::STROKE).max(0.),
+                (a.h - Self::STROKE).max(0.),
+            ))?;
+            let inner_r = (radius - half).max(0.);
+            self.border_geom.SetCornerRadius(v(inner_r, inner_r))?;
+            self.center_spotlight(a)?;
             let to = xyz(a.x, a.y, 0.);
             if scene.motion
                 && self.target.is_some_and(|old| {
@@ -434,6 +609,7 @@ impl Scene {
             veil: None,
             edges: None,
             tint: None,
+            active_frost: RefCell::new(None),
             comp,
             dev,
             root,
@@ -463,6 +639,7 @@ impl Scene {
             veil: None,
             edges: None,
             tint: None,
+            active_frost: RefCell::new(None),
             comp,
             dev: self.dev.clone(),
             _target: target,
@@ -476,7 +653,7 @@ impl Scene {
     }
     pub fn shelve(&self, tucked: bool, immediate: bool) -> Result<()> {
         self.backdrop(!tucked, !immediate);
-        let pos = xyz(0., if tucked { 60. * self.scale } else { 0. }, 0.);
+        let pos = xyz(0., if tucked { 80. * self.scale } else { 0. }, 0.);
         let alpha = if tucked { 0. } else { 1. };
         if immediate || !self.motion {
             self.root.StopAnimation(h!("Offset"))?;
@@ -544,7 +721,7 @@ impl Scene {
         body.SetSize(v(w, h))?;
         let mut mask = None;
         let skin = pill
-            .then(|| dock_shape::Pill::new(&self.comp, &node, &body, area, r))
+            .then(|| dock_shape::Pill::new(&self.comp, &node, &body, area, r, self.tint.as_ref()))
             .transpose()?
             .map(Rc::new);
         if r > 0. {
@@ -555,8 +732,16 @@ impl Scene {
                 shape.SetSize(v(w, h))?;
                 shape.SetCornerRadius(v(r, r))?;
                 body.SetClip(&self.comp.CreateGeometricClipWithGeometry(&shape)?)?;
-                mask = Some(shape);
+                mask = Some(shape.clone());
                 body.SetBrush(&nightfall::finish(&self.comp, false)?)?;
+                if let Some(brush) = &self.tint {
+                    let blur = self.comp.CreateSpriteVisual()?;
+                    blur.SetSize(v(w, h))?;
+                    blur.SetBrush(brush)?;
+                    blur.SetClip(&self.comp.CreateGeometricClipWithGeometry(&shape)?)?;
+                    blur.SetOpacity(1.)?;
+                    node.Children()?.InsertAtBottom(&blur)?;
+                }
             }
             let shadow = self.comp.CreateDropShadow()?;
             shadow.SetBlurRadius(if h > 90. { 20. } else { 10. })?;
@@ -625,6 +810,107 @@ impl Scene {
             node,
             surface,
             bounds: area,
+        })
+    }
+    // One effect brush is shared by all simultaneously visible Orbit surfaces.
+    // Recreate it only when the requested optical radius actually changes.
+    fn themed_frost(
+        &self,
+        tokens: &crate::theme_studio::ThemeTokens,
+    ) -> Option<CompositionEffectBrush> {
+        self.tint.as_ref()?;
+        if tokens.optics.frost_sigma <= 0.5 {
+            return None;
+        }
+        let sigma = tokens.effective_frost_sigma(self.scale, false, false);
+        if let Some((radius, brush)) = self.active_frost.borrow().as_ref() {
+            if *radius == sigma {
+                return Some(brush.clone());
+            }
+        }
+        let brush = backdrop::frost(self, sigma).ok()?;
+        self.active_frost.replace(Some((sigma, brush.clone())));
+        Some(brush)
+    }
+
+    pub(crate) fn glass_blur(&self) -> Option<&CompositionEffectBrush> {
+        self.tint.as_ref()
+    }
+    pub fn surface_brush(&self, l: &Layer) -> Result<CompositionSurfaceBrush> {
+        let brush = self.comp.CreateSurfaceBrushWithSurface(&l.surface)?;
+        brush.SetStretch(CompositionStretch::Fill)?;
+        brush.SetBitmapInterpolationMode(CompositionBitmapInterpolationMode::Linear)?;
+        Ok(brush)
+    }
+    fn text_format(&self, size: u8, kind: u8, center: bool) -> Option<IDWriteTextFormat> {
+        let size = size.max(1);
+        let key = (size, kind, center);
+        let mut cache = self.formats.borrow_mut();
+        if let Some(fmt) = cache.get(&key) {
+            return Some(fmt.clone());
+        }
+        unsafe {
+            let family = if kind == 2 {
+                w!("Segoe Fluent Icons")
+            } else {
+                w!("Segoe UI Variable Text")
+            };
+            let weight = if kind == 1 {
+                DWRITE_FONT_WEIGHT_SEMI_BOLD
+            } else {
+                DWRITE_FONT_WEIGHT_NORMAL
+            };
+            let fmt = self
+                .text
+                .CreateTextFormat(
+                    family,
+                    None,
+                    weight,
+                    DWRITE_FONT_STYLE_NORMAL,
+                    DWRITE_FONT_STRETCH_NORMAL,
+                    size as f32,
+                    w!("en-US"),
+                )
+                .ok()?;
+            let _ = fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+            let _ = fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            if center {
+                let _ = fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+            } else if kind == 3 {
+                let _ = fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
+            }
+            if kind != 2 {
+                if let Ok(mark) = self.text.CreateEllipsisTrimmingSign(&fmt) {
+                    let _ = fmt.SetTrimming(
+                        &DWRITE_TRIMMING {
+                            granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+                            ..Default::default()
+                        },
+                        &mark,
+                    );
+                }
+            }
+            cache.insert(key, fmt.clone());
+            Some(fmt)
+        }
+    }
+    pub fn text_width(&self, text: &str, size: i32, bold: bool) -> f32 {
+        if text.is_empty() {
+            return 0.;
+        }
+        let size = size.clamp(1, 255) as u8;
+        let kind = if bold { 1 } else { 0 };
+        let Some(fmt) = self.text_format(size, kind, false) else {
+            return 76.;
+        };
+        Canvas::with_utf16(text, |utf| unsafe {
+            let measure = || -> Result<f32> {
+                let l = self.text.CreateTextLayout(utf, &fmt, 4096., 42.)?;
+                let mut m = DWRITE_TEXT_METRICS::default();
+                l.GetMetrics(&mut m)?;
+                Ok(m.width)
+            };
+            measure().unwrap_or(76.)
         })
     }
     pub fn attach(&self, l: &Layer) -> Result<()> {
@@ -1100,6 +1386,105 @@ impl Canvas<'_> {
             }
         }
     }
+    /// Horizontal linear gradient filled into a rounded rectangle (used for
+    /// edge-fading specular top glints).
+    pub fn h_gradient(&self, a: Box2, r: f32, stops: &[(f32, u32)]) {
+        unsafe {
+            if let Ok(coll) = self.stops(stops) {
+                let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                    startPoint: v(a.x, a.y),
+                    endPoint: v(a.x + a.w, a.y),
+                };
+                if let Ok(br) = self.rt.CreateLinearGradientBrush(&props, None, &coll) {
+                    self.rt.FillRoundedRectangle(&a.rounded(r), &br);
+                }
+            }
+        }
+    }
+    /// Top-rounded floating glass plate (rounded top corners, softly squared
+    /// bottom corners) filled with a vertical linear gradient and zero border.
+    pub fn top_rounded_gradient(&self, a: Box2, top_r: f32, bot_r: f32, stops: &[(f32, u32)]) {
+        let rt_r = top_r.clamp(0., (a.w * 0.5).min(a.h));
+        let rb_r = bot_r.clamp(0., (a.w * 0.5).min((a.h - rt_r).max(0.)));
+        unsafe {
+            let Ok(factory) = self.rt.GetFactory() else {
+                return;
+            };
+            let Ok(path) = factory.CreatePathGeometry() else {
+                return;
+            };
+            let Ok(sink) = path.Open() else {
+                return;
+            };
+            let (l, t, r, bot) = (a.x, a.y, a.x + a.w, a.y + a.h);
+            sink.BeginFigure(v(l + rt_r, t), D2D1_FIGURE_BEGIN_FILLED);
+            sink.AddLine(v(r - rt_r, t));
+            if rt_r > 0. {
+                sink.AddArc(&D2D1_ARC_SEGMENT {
+                    point: v(r, t + rt_r),
+                    size: D2D_SIZE_F {
+                        width: rt_r,
+                        height: rt_r,
+                    },
+                    rotationAngle: 0.,
+                    sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                    arcSize: D2D1_ARC_SIZE_SMALL,
+                });
+            }
+            sink.AddLine(v(r, bot - rb_r));
+            if rb_r > 0. {
+                sink.AddArc(&D2D1_ARC_SEGMENT {
+                    point: v(r - rb_r, bot),
+                    size: D2D_SIZE_F {
+                        width: rb_r,
+                        height: rb_r,
+                    },
+                    rotationAngle: 0.,
+                    sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                    arcSize: D2D1_ARC_SIZE_SMALL,
+                });
+            }
+            sink.AddLine(v(l + rb_r, bot));
+            if rb_r > 0. {
+                sink.AddArc(&D2D1_ARC_SEGMENT {
+                    point: v(l, bot - rb_r),
+                    size: D2D_SIZE_F {
+                        width: rb_r,
+                        height: rb_r,
+                    },
+                    rotationAngle: 0.,
+                    sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                    arcSize: D2D1_ARC_SIZE_SMALL,
+                });
+            }
+            sink.AddLine(v(l, t + rt_r));
+            if rt_r > 0. {
+                sink.AddArc(&D2D1_ARC_SEGMENT {
+                    point: v(l + rt_r, t),
+                    size: D2D_SIZE_F {
+                        width: rt_r,
+                        height: rt_r,
+                    },
+                    rotationAngle: 0.,
+                    sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                    arcSize: D2D1_ARC_SIZE_SMALL,
+                });
+            }
+            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+            if sink.Close().is_err() {
+                return;
+            }
+            if let Ok(coll) = self.stops(stops) {
+                let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                    startPoint: v(a.x, a.y),
+                    endPoint: v(a.x, a.y + a.h),
+                };
+                if let Ok(br) = self.rt.CreateLinearGradientBrush(&props, None, &coll) {
+                    self.rt.FillGeometry(&path, &br, None);
+                }
+            }
+        }
+    }
     /// A radial color accent clipped to a rounded rectangle.
     pub fn reflection(&self, a: Box2, r: f32, at: (f32, f32), extent: (f32, f32), col: u32) {
         let fade = col & 0x00ff_ffff;
@@ -1120,57 +1505,7 @@ impl Canvas<'_> {
         }
     }
     fn format(&self, size: u8, kind: u8, center: bool) -> Option<IDWriteTextFormat> {
-        let size = size.max(1);
-        let key = (size, kind, center);
-        let mut cache = self.scene.formats.borrow_mut();
-        if let Some(fmt) = cache.get(&key) {
-            return Some(fmt.clone());
-        }
-        unsafe {
-            let family = if kind == 2 {
-                w!("Segoe Fluent Icons")
-            } else {
-                w!("Segoe UI Variable Text")
-            };
-            let weight = if kind == 1 {
-                DWRITE_FONT_WEIGHT_SEMI_BOLD
-            } else {
-                DWRITE_FONT_WEIGHT_NORMAL
-            };
-            let fmt = self
-                .scene
-                .text
-                .CreateTextFormat(
-                    family,
-                    None,
-                    weight,
-                    DWRITE_FONT_STYLE_NORMAL,
-                    DWRITE_FONT_STRETCH_NORMAL,
-                    size as f32,
-                    w!("en-US"),
-                )
-                .ok()?;
-            let _ = fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-            let _ = fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-            if center {
-                let _ = fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-            } else if kind == 3 {
-                let _ = fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
-            }
-            if kind != 2 {
-                if let Ok(mark) = self.scene.text.CreateEllipsisTrimmingSign(&fmt) {
-                    let _ = fmt.SetTrimming(
-                        &DWRITE_TRIMMING {
-                            granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
-                            ..Default::default()
-                        },
-                        &mark,
-                    );
-                }
-            }
-            cache.insert(key, fmt.clone());
-            Some(fmt)
-        }
+        self.scene.text_format(size, kind, center)
     }
     fn with_utf16<R>(text: &str, f: impl FnOnce(&[u16]) -> R) -> R {
         let mut stack = [0u16; 128];
@@ -1208,7 +1543,13 @@ impl Canvas<'_> {
         self.write(t, a, size, col, 0, false)
     }
     pub fn label_width(&self, text: &str, size: u8) -> f32 {
-        let Some(fmt) = self.format(size, 1, false) else {
+        self.measure_width(text, size, 1)
+    }
+    pub fn text_width(&self, text: &str, size: u8) -> f32 {
+        self.measure_width(text, size, 0)
+    }
+    fn measure_width(&self, text: &str, size: u8, kind: u8) -> f32 {
+        let Some(fmt) = self.format(size, kind, false) else {
             return 76.;
         };
         Self::with_utf16(text, |utf| unsafe {
@@ -1287,6 +1628,157 @@ impl Canvas<'_> {
         }
         self.fill(b(end_x - r, end_y - r, r * 2., r * 2.), r, col);
     }
+    /// Smooth Fritsch–Carlson monotone cubic Hermite sparkline with vertical
+    /// glow gradient wash, bloom pass, and glowing live endpoint dot.
+    pub fn curve_sparkline(
+        &self,
+        points: &[(f32, f32)],
+        base: f32,
+        col: u32,
+        width: f32,
+        large: bool,
+    ) {
+        let Some(&(end_x, end_y)) = points.last() else {
+            return;
+        };
+        let rgb = col & 0x00ff_ffff;
+        let n = points.len();
+        if n >= 2 {
+            let mut d_stack = [0f32; 26];
+            let mut m_stack = [0f32; 26];
+            let mut d_heap;
+            let mut m_heap;
+            let (d, m): (&mut [f32], &mut [f32]) = if n <= 26 {
+                (&mut d_stack[..n - 1], &mut m_stack[..n])
+            } else {
+                d_heap = vec![0f32; n - 1];
+                m_heap = vec![0f32; n];
+                (&mut d_heap[..], &mut m_heap[..])
+            };
+            for (slot, pair) in d.iter_mut().zip(points.windows(2)) {
+                let dx = pair[1].0 - pair[0].0;
+                *slot = if dx.abs() > 1e-4 {
+                    (pair[1].1 - pair[0].1) / dx
+                } else {
+                    0.
+                };
+            }
+            m[0] = d[0];
+            m[n - 1] = d[n - 2];
+            for (slot, pair) in m[1..n - 1].iter_mut().zip(d.windows(2)) {
+                *slot = if pair[0] * pair[1] <= 0. {
+                    0.
+                } else {
+                    2. / (1. / pair[0] + 1. / pair[1])
+                };
+            }
+            for (i, &di) in d.iter().enumerate() {
+                if di.abs() < 1e-5 {
+                    m[i] = 0.;
+                    m[i + 1] = 0.;
+                } else {
+                    let a = m[i] / di;
+                    let b_ratio = m[i + 1] / di;
+                    let r2 = a * a + b_ratio * b_ratio;
+                    if r2 > 9. {
+                        let tau = 3. / r2.sqrt();
+                        m[i] = tau * a * di;
+                        m[i + 1] = tau * b_ratio * di;
+                    }
+                }
+            }
+            let min_y = points.iter().map(|p| p.1).fold(base, f32::min);
+            unsafe {
+                let Ok(factory) = self.rt.GetFactory() else {
+                    return;
+                };
+                if let Ok(area) = factory.CreatePathGeometry() {
+                    if let Ok(sink) = area.Open() {
+                        sink.BeginFigure(v(points[0].0, base), D2D1_FIGURE_BEGIN_FILLED);
+                        sink.AddLine(v(points[0].0, points[0].1));
+                        for (seg, ms) in points.windows(2).zip(m.windows(2)) {
+                            let dx = seg[1].0 - seg[0].0;
+                            sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                                point1: v(seg[0].0 + dx / 3., seg[0].1 + ms[0] * dx / 3.),
+                                point2: v(seg[1].0 - dx / 3., seg[1].1 - ms[1] * dx / 3.),
+                                point3: v(seg[1].0, seg[1].1),
+                            });
+                        }
+                        sink.AddLine(v(end_x, base));
+                        sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+                        if sink.Close().is_ok() {
+                            let grad_stops: &[(f32, u32)] = if large {
+                                &[
+                                    (0., rgb | 0x4800_0000),
+                                    (0.62, rgb | 0x1800_0000),
+                                    (1., rgb),
+                                ]
+                            } else {
+                                &[(0., rgb | 0x4c00_0000), (1., rgb)]
+                            };
+                            if let Ok(coll) = self.stops(grad_stops) {
+                                let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                                    startPoint: v(points[0].0, (min_y - 3.).min(base - 1.)),
+                                    endPoint: v(points[0].0, base),
+                                };
+                                if let Ok(br) =
+                                    self.rt.CreateLinearGradientBrush(&props, None, &coll)
+                                {
+                                    self.rt.FillGeometry(&area, &br, None);
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Ok(trace) = factory.CreatePathGeometry() {
+                    if let Ok(lines) = trace.Open() {
+                        lines.BeginFigure(v(points[0].0, points[0].1), D2D1_FIGURE_BEGIN_HOLLOW);
+                        for (seg, ms) in points.windows(2).zip(m.windows(2)) {
+                            let dx = seg[1].0 - seg[0].0;
+                            lines.AddBezier(&D2D1_BEZIER_SEGMENT {
+                                point1: v(seg[0].0 + dx / 3., seg[0].1 + ms[0] * dx / 3.),
+                                point2: v(seg[1].0 - dx / 3., seg[1].1 - ms[1] * dx / 3.),
+                                point3: v(seg[1].0, seg[1].1),
+                            });
+                        }
+                        lines.EndFigure(D2D1_FIGURE_END_OPEN);
+                        if lines.Close().is_ok() {
+                            if large {
+                                self.rt.DrawGeometry(
+                                    &trace,
+                                    self.brush(rgb | 0x2800_0000),
+                                    width * 2.5,
+                                    None,
+                                );
+                            }
+                            self.rt.DrawGeometry(&trace, self.brush(col), width, None);
+                        }
+                    }
+                }
+            }
+        }
+        if large {
+            self.reflection(
+                b(end_x - 10., end_y - 10., 20., 20.),
+                10.,
+                (end_x, end_y),
+                (10., 10.),
+                rgb | 0x7400_0000,
+            );
+            self.fill(b(end_x - 3.6, end_y - 3.6, 7.2, 7.2), 3.6, col);
+            self.fill(b(end_x - 1.7, end_y - 1.7, 3.4, 3.4), 1.7, WHITE);
+        } else {
+            self.reflection(
+                b(end_x - 5.5, end_y - 5.5, 11., 11.),
+                5.5,
+                (end_x, end_y),
+                (5.5, 5.5),
+                rgb | 0x6400_0000,
+            );
+            self.fill(b(end_x - 2.1, end_y - 2.1, 4.2, 4.2), 2.1, col);
+            self.fill(b(end_x - 1., end_y - 1., 2., 2.), 1., WHITE);
+        }
+    }
     pub fn bolt(&self, cx: f32, cy: f32, fill: u32, edge: u32) {
         let pts = [
             (0.25, -3.65),
@@ -1309,6 +1801,69 @@ impl Canvas<'_> {
             if sink.Close().is_ok() {
                 self.rt.DrawGeometry(&path, self.brush(edge), 0.52, None);
                 self.rt.FillGeometry(&path, self.brush(fill), None);
+            }
+        }
+    }
+    pub fn triangle(&self, cx: f32, cy: f32, w: f32, h: f32, up: bool, col: u32) {
+        let (tip_y, base_y) = if up {
+            (cy - h * 0.5, cy + h * 0.5)
+        } else {
+            (cy + h * 0.5, cy - h * 0.5)
+        };
+        let pts = [
+            v(cx, tip_y),
+            v(cx - w * 0.5, base_y),
+            v(cx + w * 0.5, base_y),
+        ];
+        unsafe {
+            let Ok(path) = self.rt.GetFactory().and_then(|f| f.CreatePathGeometry()) else {
+                return;
+            };
+            let Ok(sink) = path.Open() else { return };
+            sink.BeginFigure(pts[0], D2D1_FIGURE_BEGIN_FILLED);
+            sink.AddLines(&pts[1..]);
+            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+            if sink.Close().is_ok() {
+                self.rt.FillGeometry(&path, self.brush(col), None);
+            }
+        }
+    }
+    pub fn facet(&self, pts: &[(f32, f32)], fill: u32, rim: u32) {
+        if pts.len() < 3 {
+            return;
+        }
+        unsafe {
+            let Ok(path) = self.rt.GetFactory().and_then(|f| f.CreatePathGeometry()) else {
+                return;
+            };
+            let Ok(sink) = path.Open() else { return };
+            sink.BeginFigure(v(pts[0].0, pts[0].1), D2D1_FIGURE_BEGIN_FILLED);
+            for &(x, y) in &pts[1..] {
+                sink.AddLine(v(x, y));
+            }
+            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+            if sink.Close().is_ok() {
+                self.rt.FillGeometry(&path, self.brush(fill), None);
+                self.rt.DrawGeometry(&path, self.brush(rim), 0.7, None);
+            }
+        }
+    }
+    pub fn polyline(&self, pts: &[(f32, f32)], col: u32, width: f32) {
+        if pts.len() < 2 {
+            return;
+        }
+        unsafe {
+            let Ok(path) = self.rt.GetFactory().and_then(|f| f.CreatePathGeometry()) else {
+                return;
+            };
+            let Ok(sink) = path.Open() else { return };
+            sink.BeginFigure(v(pts[0].0, pts[0].1), D2D1_FIGURE_BEGIN_HOLLOW);
+            for &(x, y) in &pts[1..] {
+                sink.AddLine(v(x, y));
+            }
+            sink.EndFigure(D2D1_FIGURE_END_OPEN);
+            if sink.Close().is_ok() {
+                self.rt.DrawGeometry(&path, self.brush(col), width, None);
             }
         }
     }

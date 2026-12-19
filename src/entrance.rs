@@ -104,7 +104,7 @@ impl Entrance {
         let comp = &scene.comp;
         let width = view.screen.width();
         let [left, right] = travel(view.layout, width);
-        let size = v(width, view.layout.media.y + view.layout.media.h + 16.);
+        let size = v(width, view.layout.apps.y + view.layout.apps.h + 16.);
         let wings = [
             Wing::new(
                 scene,
@@ -118,9 +118,7 @@ impl Entrance {
                 &view.media,
                 size,
                 right,
-                [&view.apps, &view.cpu, &view.desk]
-                    .into_iter()
-                    .chain(&view.icons),
+                [&view.cpu, &view.desk].into_iter(),
             )?,
         ];
         let entrance = Self {
@@ -171,7 +169,8 @@ mod tests {
                 assert!(a > l.media.x && a < b && b <= l.media.x + l.media.w);
                 assert!(l.date.x + left.start >= a + 11.9);
                 assert!(l.desk.x + l.desk.w + right.start <= b - 11.9);
-                assert!(l.status.x + l.status.w < a && l.apps.x > b);
+                assert!(l.status.x + l.status.w < a && l.cpu.x > b);
+                assert_eq!(l.apps.y, l.media.y + l.media.h);
                 assert!(left.start > 0. && right.start < 0.);
                 if l.apps.h > l.media.h {
                     assert_eq!(b, l.media.x + l.media.w);

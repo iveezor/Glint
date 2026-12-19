@@ -40,6 +40,21 @@ pub fn draw(c: &Canvas, s: &State) {
     let ink = 0xff9ce5d0;
     c.fill(b(7., 6., 30., 30.), 15., 0x2225cfb3);
     c.sym("\u{e823}", b(7., 6., 30., 30.), 16, ink);
+    // Keep the stop and sound controls in place when a call starts mid-session.
+    if s.suite_ui.pill_cam_active {
+        c.fill(b(27., 5., 8., 8.), 4., 0xff3ce589);
+    }
+    if s.suite_ui.pill_mic_active {
+        c.fill(
+            b(27., 29., 8., 8.),
+            4.,
+            if s.suite_ui.pill_mic_muted {
+                0xffff6b7a
+            } else {
+                0xffffba6b
+            },
+        );
+    }
     c.bold("Focus", b(47., 3., 58., 25.), 14, WHITE);
     c.mid(
         &s.remaining().unwrap_or_default(),
@@ -169,6 +184,10 @@ pub const ALL: u8 = 63;
 pub const CENTER: u8 = 2;
 const APPS: u8 = 4;
 fn side_at(l: &Layout, x: f32, y: f32) -> u8 {
+    // The app row's hover margin reaches into the bottom of Today.
+    if l.media.has(x, y) {
+        return 0;
+    }
     for (rect, mask) in [
         (l.apps, APPS),
         (l.status, 16),
@@ -214,6 +233,7 @@ impl View {
             }
         }
         self.visible_pills = mask;
+        self.orbit_skin(100)?;
         if mask & APPS == 0 && self.hover.is_some() {
             self.cancel_preview();
             self.lift(None)?;
@@ -319,12 +339,18 @@ mod tests {
                     (l.status, 16),
                     (l.cpu, 8),
                     (l.desk, 32),
-                    (l.media, 0),
                 ] {
                     assert_eq!(side_at(&l, a.x + 0.5 * a.w, a.y + a.h * 0.5), mask);
                     assert_eq!(side_at(&l, a.x + 0.5 * a.w, 817.), mask);
                     assert_eq!(side_at(&l, a.x + 0.5 * a.w, a.y - 13.), 0);
                 }
+                // Today sits above the app row. Its centerline reaches the
+                // apps at the seam and stays there to the screen edge.
+                let x = l.media.x + 0.5 * l.media.w;
+                assert_eq!(side_at(&l, x, l.media.y + l.media.h * 0.5), 0);
+                assert_eq!(side_at(&l, x, l.apps.y - 1.), 0);
+                assert_eq!(side_at(&l, x, l.apps.y + 1.), APPS);
+                assert_eq!(side_at(&l, x, 817.), APPS);
             }
         }
     }

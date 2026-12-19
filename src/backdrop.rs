@@ -13,26 +13,26 @@ use windows::{
 };
 
 const HEIGHT: f32 = 158.;
-// The lower controls remain legible over text, even if Windows disables
-// transparent backdrops. The upper edge starts with a flat, zero-alpha stop.
+// Weakened by 30% for an airier bottom bar backdrop while preserving legibility
+// over text. The upper edge starts with a flat, zero-alpha stop.
 const MASK: &[(f32, u32)] = &[
     (0., 0x00ffffff),
     (0.08, 0x00ffffff),
-    (0.21, 0x08ffffff),
-    (0.36, 0x2affffff),
-    (0.53, 0x81ffffff),
-    (0.69, 0xdfffffff),
-    (0.83, 0xfbffffff),
-    (1., 0xffffffff),
+    (0.21, 0x06ffffff),
+    (0.36, 0x1dffffff),
+    (0.53, 0x5affffff),
+    (0.69, 0x9cffffff),
+    (0.83, 0xb0ffffff),
+    (1., 0xb3ffffff),
 ];
 const TINT: &[(f32, u32)] = &[
     (0., 0x00080b13),
-    (0.2, 0x02080b13),
-    (0.38, 0x10080b13),
-    (0.56, 0x35080b13),
-    (0.72, 0x66080b13),
-    (0.88, 0x8c080b13),
-    (1., 0x9b080b13),
+    (0.2, 0x01080b13),
+    (0.38, 0x0b080b13),
+    (0.56, 0x25080b13),
+    (0.72, 0x47080b13),
+    (0.88, 0x62080b13),
+    (1., 0x6d080b13),
 ];
 
 #[implement(IGraphicsEffect, IGraphicsEffectSource, IGraphicsEffectD2D1Interop)]
@@ -118,8 +118,9 @@ fn gaussian(
     ink.SetSourceParameter(h!("Desktop"), source)?;
     Ok(ink)
 }
-// A low-opacity sample of the real desktop under the expanded contour. The
-// native gradient also works alone when Windows transparency is unavailable.
+// Live GPU-blurred frosted desktop sample behind every Glint pill, panel,
+// flyout, and stacked notification card ("liquid-glass like, not too much":
+// 7.5 DIP sigma blurs text completely while preserving faint shapes & color).
 pub(super) unsafe fn panel_light(scene: &Scene, dock: HWND) -> Result<CompositionEffectBrush> {
     DwmSetWindowAttribute(
         dock,
@@ -127,15 +128,18 @@ pub(super) unsafe fn panel_light(scene: &Scene, dock: HWND) -> Result<Compositio
         (&1u32 as *const u32).cast(),
         4,
     )?;
+    frost(scene, (7.5 * scene.scale).clamp(5.5, 16.))
+}
+pub(super) fn frost(scene: &Scene, sigma: f32) -> Result<CompositionEffectBrush> {
     let host = scene
         .comp
         .CreateHostBackdropBrush()?
         .cast::<CompositionBrush>()?;
-    gaussian(scene, &host, (20. * scene.scale).clamp(10., 40.), false)
+    gaussian(scene, &host, sigma, false)
 }
 fn blur(scene: &Scene, source: &CompositionBrush) -> Result<CompositionMaskBrush> {
     let comp = &scene.comp;
-    let ink = gaussian(scene, source, (9. * scene.scale).clamp(5., 24.), false)?;
+    let ink = gaussian(scene, source, (6.3 * scene.scale).clamp(3.5, 17.), false)?;
     let blend = comp.CreateMaskBrush()?;
     blend.SetSource(&ink)?;
     blend.SetMask(&gradient(scene, MASK)?)?;

@@ -92,6 +92,7 @@ impl Notice {
                 Height: 64.,
             })
             .and_then(|logo| unsafe { shell::read_art(&logo.cast()?) })
+            .map(|pic| pic.icon_ready(64))
             .unwrap_or_default();
         if logo.w == 0 {
             if let Ok(aumid) = info.AppUserModelId() {

@@ -75,6 +75,33 @@ pub fn app_icon(c: &Canvas, s: &State, i: usize) {
             );
             c.mid(&label, chip, if n > 99 { 7 } else { 8 }, WHITE);
         }
+        // Feature #18: Dock unread badge pill (placed opposite window count chip to prevent overlap).
+        if let Some(badge) = s
+            .suite_ui
+            .overlay_for(&group.item(s).name)
+            .and_then(|o| o.badge_text.as_deref())
+        {
+            let is_dot = badge == "•";
+            let w = if is_dot {
+                8.
+            } else if badge.len() >= 3 {
+                18.
+            } else if badge.len() == 2 {
+                14.
+            } else {
+                11.
+            };
+            let h = if is_dot { 8. } else { 11. };
+            // Place unread badge at bottom-left when a top-right window-count chip is present so
+            // multi-digit counts (e.g. `12` + `99+`) can never collide horizontally.
+            let (bx, by) = if n > 1 { (1., 27. - h) } else { (27. - w, 1.) };
+            let chip = b(bx, by, w, h);
+            c.fill(chip, h * 0.5, s.suite_ui.tokens.palette.accent_danger);
+            c.border(inset(chip, 0.4), (h - 0.8) * 0.5, 0x70ff_ffff, 0.75);
+            if !is_dot {
+                c.mid(badge, chip, if badge.len() >= 3 { 7 } else { 8 }, WHITE);
+            }
+        }
     }
 }
 pub fn running(c: &Canvas, s: &State, layout: Layout) {
@@ -86,6 +113,7 @@ pub fn running_at(c: &Canvas, s: &State, layout: Layout, slot_for: impl Fn(usize
         let pinned = group.catalog().is_some_and(|n| s.dock.contains(&n));
         pinned == (slot_for(i + 1) <= s.dock.len())
     });
+    let active = s.active_group();
     for (i, group) in s.groups.iter().enumerate() {
         let index = slot_for(i + 1);
         let slot = layout.icon(index);
@@ -98,8 +126,58 @@ pub fn running_at(c: &Canvas, s: &State, layout: Layout, slot_for: impl Fn(usize
         {
             c.line(x, y + 8., x, y + 27., 0x48ffffff, 0.7);
         }
-        if !group.wins.is_empty() {
-            c.fill(b(x + 11., y + 32., 10., 2.), 1., 0xcde1e7f2);
+        if let Some((frac, col)) = s
+            .suite_ui
+            .overlay_for(&group.item(s).name)
+            .and_then(|o| o.progress)
+        {
+            // Feature #18: Liquid Glass ITaskbarList3 progress underlay bar.
+            c.fill(b(x + 4., y + 31.6, 24., 2.4), 1.2, 0x2cff_ffff);
+            c.fill(b(x + 4., y + 31.6, (24. * frac).max(3.5), 2.4), 1.2, col);
+        } else if !group.wins.is_empty() {
+            if active == Some(i) {
+                c.reflection(
+                    b(x + 2., y + 26., 28., 9.),
+                    4.5,
+                    (x + 16., y + 32.5),
+                    (14., 4.5),
+                    0x72c8e8ff,
+                );
+                c.fill(b(x + 8., y + 30.6, 16., 3.8), 1.9, 0x32d6ecff);
+                c.fill(b(x + 9., y + 31.2, 14., 2.6), 1.3, WHITE);
+            } else {
+                c.fill(b(x + 14.5, y + 31.5, 3., 3.), 1.5, 0x99d8e4f5);
+            }
+        }
+    }
+    // Project the live companion into the spare rail gutter without covering
+    // a launch target. Use the face as the origin so gaze and tilt survive.
+    if let Some(pet) = &s.suite_ui.prism_pet {
+        let gutter = layout.grid_start() - layout.apps.x;
+        if gutter >= 28. {
+            let mid = (
+                (pet.eye_left.0 + pet.eye_right.0) * 0.5,
+                (pet.eye_left.1 + pet.eye_right.1) * 0.5,
+            );
+            let px = c.w - gutter * 0.5;
+            let py = 16.5;
+            let project = |(x, y): (f32, f32)| (px + (x - mid.0) * 0.69, py + (y - mid.1) * 0.69);
+            let mut path = Vec::with_capacity(6);
+            let glow = ((pet.glow_alpha * 75.) as u32) << 24;
+            c.fill(
+                b(px - 13., py - 13., 26., 26.),
+                13.,
+                glow | (s.suite_ui.tokens.palette.accent_primary & 0xffffff),
+            );
+            for face in &pet.facets {
+                path.clear();
+                path.extend(face.points.iter().copied().map(project));
+                c.facet(&path, face.fill_argb, face.rim_argb);
+            }
+            for eye in [pet.eye_left, pet.eye_right] {
+                let (x, y) = project(eye);
+                c.fill(b(x - 1.1, y - 1.1, 2.2, 2.2), 1.1, 0xff112238);
+            }
         }
     }
 }
@@ -171,6 +249,59 @@ pub fn media(c: &Canvas, s: &State) {
     if crate::focus::active(s) {
         return crate::focus::draw(c, s);
     }
+    // Feature #6: Dynamic Pill Privacy Guard (active Camera / Microphone indicators).
+    if s.suite_ui.pill_cam_active || s.suite_ui.pill_mic_active {
+        let mut x = 14.;
+        if s.suite_ui.pill_cam_active {
+            c.fill(b(x, 16.5, 8., 8.), 4., 0xff3ce589);
+            x += 12.;
+        }
+        if s.suite_ui.pill_mic_active {
+            let col = if s.suite_ui.pill_mic_muted {
+                0xffff6b7a
+            } else {
+                0xffffba6b
+            };
+            c.fill(b(x, 16.5, 8., 8.), 4., col);
+            x += 12.;
+        }
+        let label = if s.suite_ui.pill_title.is_empty() {
+            "Privacy Guard"
+        } else {
+            s.suite_ui.pill_title.as_str()
+        };
+        c.bold(
+            label,
+            b(x + 2., 0., (c.w - x - 72.).max(60.), 41.),
+            13,
+            WHITE,
+        );
+        let chip = b(c.w - 64., 10., 52., 21.);
+        c.fill(
+            chip,
+            10.5,
+            if s.suite_ui.pill_mic_muted {
+                0x36ff6b7a
+            } else {
+                0x24ffffff
+            },
+        );
+        c.mid(
+            if s.suite_ui.pill_mic_muted {
+                "Muted"
+            } else {
+                "Live"
+            },
+            chip,
+            11,
+            if s.suite_ui.pill_mic_muted {
+                0xffff9aa4
+            } else {
+                0xffbfe2ff
+            },
+        );
+        return;
+    }
     if s.welcome {
         c.mid(&greeting(s), b(12., 0., c.w - 24., 41.), 15, WHITE);
         return;
@@ -184,12 +315,70 @@ pub fn media(c: &Canvas, s: &State) {
         c.mid(&format!("{time} remaining"), center, 15, WHITE);
         return;
     }
+    // Feature #6: Dynamic Pill Live Activities (Named Pipe builds, transfers, meetings).
+    if s.suite_ui.pill_layer != crate::suite::overlays::live_activity::PillLayer::Idle
+        && !s.suite_ui.pill_title.is_empty()
+    {
+        let accent = s.suite_ui.pill_accent;
+        c.fill(b(13., 16.5, 8., 8.), 4., accent);
+        if let Some(p) = s.suite_ui.pill_progress {
+            let clamped = p.clamp(0.0, 1.0);
+            let pct = (clamped * 100.0).round() as u32;
+            let headline = crate::suite::ui_surface::format_live_activity_headline(
+                &s.suite_ui.pill_title,
+                &s.suite_ui.pill_subtitle,
+                Some(pct),
+            );
+            c.bold(&headline, b(28., 4., (c.w - 80.).max(80.), 22.), 13, WHITE);
+            let bar = b(28., 28., (c.w - 82.).max(60.), 4.5);
+            c.fill(bar, 2.25, 0x26ffffff);
+            c.fill(
+                b(bar.x, bar.y, (bar.w * clamped).max(4.5), bar.h),
+                2.25,
+                accent,
+            );
+            c.right(&format!("{pct}%"), b(c.w - 50., 0., 38., 41.), 12, DIM);
+        } else {
+            c.bold(
+                &s.suite_ui.pill_title,
+                b(28., 0., (c.w - 80.).max(80.), 41.),
+                13,
+                WHITE,
+            );
+            if !s.suite_ui.pill_subtitle.is_empty() {
+                c.right(
+                    &s.suite_ui.pill_subtitle,
+                    b(c.w - 78., 0., 66., 41.),
+                    11,
+                    DIM,
+                );
+            }
+        }
+        return;
+    }
     if s.song.title.is_empty() {
-        let date = s.date();
-        let width = c.label_width(&date, 14).ceil().min(c.w - 85.);
-        let x = (c.w - 54. - width) * 0.5;
-        c.bold("Today", b(x, 0., 48., 41.), 15, WHITE);
-        c.text(&date, b(x + 54., 0., width + 5., 41.), 14, DIM);
+        let count = s.tasks.len();
+        let detail = match count {
+            0 => "All clear".to_owned(),
+            1 => "1 task".to_owned(),
+            n => format!("{n} tasks"),
+        };
+        let accent = 0xff67e0d6;
+        let x = (c.w - 154.) * 0.5;
+        c.border(b(x, 14., 14., 14.), 7., 0x66bfe7eb, 1.8);
+        c.fill(b(x + 6., 12.9, 3.6, 3.6), 1.8, accent);
+        c.bold("Today", b(x + 23., 0., 50., 41.), 14, WHITE);
+        c.text(&detail, b(x + 77., 0., 62., 41.), 13, DIM);
+        c.sym("\u{e73e}", b(x + 140., 0., 18., 41.), 14, accent);
+        // Subtle status dots for Streamer Shield (#42) and Keep-Awake (#22)
+        let mut dot_x = c.w - 14.;
+        if s.suite_ui.streamer_shield_active {
+            c.fill(b(dot_x, 18.5, 5., 5.), 2.5, 0xffa78bfa);
+            dot_x -= 9.;
+        }
+        if s.suite_ui.keep_awake_active {
+            c.fill(b(dot_x, 18.5, 5., 5.), 2.5, 0xffffba8e);
+        }
         return;
     }
     art(c, s, b(5., 5., 32., 32.));
@@ -198,59 +387,102 @@ pub fn media(c: &Canvas, s: &State) {
         c.sym("\u{e769}", b(c.w - 41., 0., 24., 41.), 13, DIM);
         return;
     }
-    for (i, h) in [6., 12., 18., 9., 14., 6.].into_iter().enumerate() {
-        c.fill(
-            b(c.w - 41. + i as f32 * 4.4, (42. - h) * 0.5, 2.2, h),
-            1.1,
-            WHITE,
-        );
+    if s.suite_ui.visualizer_active {
+        // Feature #48: Live 6-band FFT micro-spectrum.
+        let accent = s.suite_ui.tokens.palette.accent_primary;
+        let indices = [1usize, 3, 5, 8, 11, 14];
+        for (i, idx) in indices.into_iter().enumerate() {
+            let level = s.suite_ui.visualizer_bars[idx].clamp(0.0, 1.0);
+            let h = 4.5 + level * 15.5;
+            c.fill(
+                b(c.w - 41. + i as f32 * 4.4, (42. - h) * 0.5, 2.2, h),
+                1.1,
+                accent,
+            );
+        }
+    } else {
+        for (i, h) in [6., 12., 18., 9., 14., 6.].into_iter().enumerate() {
+            c.fill(
+                b(c.w - 41. + i as f32 * 4.4, (42. - h) * 0.5, 2.2, h),
+                1.1,
+                WHITE,
+            );
+        }
+    }
+}
+pub fn load_color(cpu: u32) -> u32 {
+    if cpu >= 85 {
+        0xffff7a82
+    } else if cpu >= 55 {
+        0xffffbe6b
+    } else {
+        0xff7cc6ff
     }
 }
 pub fn graph(c: &Canvas, s: &State, a: Box2, col: u32, stroke: f32) {
     let large = a.w > 100.;
-    if large {
-        for y in [0., 0.5, 1.] {
-            let y = a.y + y * a.h;
-            c.line(a.x, y, a.x + a.w, y, 0x16ffffff, 0.75);
+    let plot = if large {
+        let p = b(a.x, a.y + 4., (a.w - 28.).max(1.), (a.h - 14.).max(1.));
+        for y in [0., 0.5] {
+            let line_y = p.y + y * p.h;
+            c.line(p.x, line_y, p.x + p.w, line_y, 0x18ffffff, 0.75);
         }
-    }
+        c.right("100%", b(p.x + p.w + 2., p.y - 6., 26., 12.), 10, FAINT);
+        c.right(
+            "50%",
+            b(p.x + p.w + 2., p.y + p.h * 0.5 - 6., 26., 12.),
+            10,
+            FAINT,
+        );
+        p
+    } else {
+        a
+    };
+    let ceiling = if large {
+        100.
+    } else {
+        (s.stats.peak_cpu() as f32 * 1.25).clamp(25., 100.)
+    };
     let first = 26 - s.stats.samples;
     let points: [(f32, f32); 26] = std::array::from_fn(|i: usize| {
         (
             if first >= 25 {
-                a.x + a.w
+                plot.x + plot.w
             } else {
-                a.x + a.w * i.saturating_sub(first) as f32 / (25 - first) as f32
+                plot.x + plot.w * i.saturating_sub(first) as f32 / (25 - first) as f32
             },
-            a.y + a.h * (1. - s.stats.history[i] as f32 / 100.),
+            plot.y + plot.h * (1. - (s.stats.history[i] as f32 / ceiling).clamp(0., 1.)),
         )
     });
-    c.sparkline(&points[first..], a.y + a.h, col, stroke, large);
+    c.curve_sparkline(&points[first..], plot.y + plot.h, col, stroke, large);
 }
 pub fn cpu(c: &Canvas, s: &State) {
-    c.sym("\u{e950}", b(9., 0., 21., 35.), 16, BLUE);
+    let col = load_color(s.stats.cpu);
+    graph(c, s, b(13., 8., 40., 19.), col, 1.7);
     c.mid(
         &format!("{}%", s.stats.cpu),
-        b(30., 0., 39., 35.),
+        b(58., 0., 46., 35.),
         14,
         WHITE,
     );
-    graph(c, s, b(71., 8., 27., 15.), 0xffece6d7, 1.7);
 }
 pub fn desk(c: &Canvas) {
     c.sym("\u{e7c4}", b(3., 0., 33., 35.), 17, WHITE);
     c.line(36., 10., 36., 25., 0x32ffffff, 0.8);
-    c.fill(b(40., 4., 36., 27.), 13.5, 0xff293950);
+    let pane = b(40., 4., 36., 27.);
+    c.gradient(pane, 13.5, &[(0., 0xff354b6a), (1., 0xff243449)]);
+    c.border(inset(pane, 0.4), 13.1, 0x26d4ecff, 0.8);
     c.sym("\u{e770}", b(39., 1., 38., 32.), 16, WHITE);
 }
-pub fn panel(c: &Canvas, s: &State, hit: &mut Hits) {
+pub fn panel(c: &Canvas, s: &State, hover: Option<(Action, f32, f32)>, hit: &mut Hits) {
     hit.clear();
     match s.mode {
         Mode::Bar => {}
         Mode::Home | Mode::All => unreachable!("launcher has retained artwork"),
         Mode::Search => search(c, s, hit),
-        Mode::Day => day(c, s, hit),
-        Mode::Workspace => crate::workspace::draw(c, s, hit),
+        Mode::Day => day(c, s, hover, hit),
+        Mode::Workspace => crate::workspace::draw(c, s, hover, hit),
+        Mode::Suite(tab) => crate::suite::ui_surface::draw(c, s, tab, hover, hit),
     }
     if !s.note.is_empty() {
         c.fill(b(24., c.h - 65., c.w - 48., 45.), 13., 0xff4d3520);
@@ -264,7 +496,12 @@ fn search_box(c: &Canvas, s: &State, hit: &mut Hits, home: bool) {
     c.sym("\u{e721}", b(20., 11., 33., 43.), 17, DIM);
     let a = b(60., 8., c.w - 138., 50.);
     if home || s.query.is_empty() {
-        c.text("Search apps, recent files and settings", a, 17, DIM);
+        c.text(
+            "Search apps, files, math, units & 50 Glint features",
+            a,
+            16,
+            DIM,
+        );
     } else {
         c.bold(&format!("{}│", s.query), a, 18, WHITE);
     }
@@ -438,10 +675,11 @@ fn result_icon(c: &Canvas, s: &State, t: Target, a: Box2) {
     c.fill(
         a,
         a.w * 0.32,
-        if matches!(t, Target::Setting(_)) {
-            0xff344e6e
-        } else {
-            0x20ffffff
+        match t {
+            Target::Setting(_) => 0xff344e6e,
+            Target::SuiteAnswer => 0xff224a72,
+            Target::SuiteFeature(_) => 0xff283e5c,
+            _ => 0x20ffffff,
         },
     );
     c.sym(
@@ -449,46 +687,101 @@ fn result_icon(c: &Canvas, s: &State, t: Target, a: Box2) {
             Target::Web => "\u{e721}",
             Target::Window(_) => "\u{e737}",
             Target::Setting(_) => "\u{e713}",
+            Target::SuiteAnswer => "\u{e945}",
+            Target::SuiteFeature(_) => "\u{e80f}",
             _ => "\u{e8a5}",
         },
         a,
         ((a.h * 0.48) as u8).max(1),
-        WHITE,
+        if matches!(t, Target::SuiteAnswer) {
+            0xffbfe4ff
+        } else {
+            WHITE
+        },
     );
 }
 fn search(c: &Canvas, s: &State, hit: &mut Hits) {
     search_box(c, s, hit, false);
-    for (i, &target) in s.results.iter().enumerate() {
-        let y = 62. + i as f32 * 45.;
-        let a = b(10., y, 427., 44.);
-        if s.selected == i {
+    let footer_y = c.h - 42.;
+    let list_x = 12.;
+    let list_w = (c.w * 0.586).round().clamp(300., 384.);
+    let preview_x = list_x + list_w + 10.;
+    let preview_w = (c.w - preview_x - 12.).max(180.);
+    let row_pitch = 48.;
+    let max_rows = (((footer_y - 68.) / row_pitch).floor() as usize).max(1);
+    for (i, &target) in s.results.iter().take(max_rows).enumerate() {
+        let y = 64. + i as f32 * row_pitch;
+        let a = b(list_x, y, list_w, 44.);
+        if matches!(target, Target::SuiteAnswer) {
+            c.fill(
+                a,
+                11.,
+                if s.selected == i {
+                    0x347cc6ff
+                } else {
+                    0x1e7cc6ff
+                },
+            );
+            c.border(inset(a, 0.4), 10.6, 0x48a8dcff, 0.85);
+        } else if s.selected == i {
             c.fill(a, 11., 0x20ffffff);
         }
         button(c, s, hit, a, Run(target), 11.);
-        result_icon(c, s, target, b(19., y + 6., 32., 32.));
+        result_icon(c, s, target, b(list_x + 9., y + 6., 32., 32.));
         let (title, sub) = s.label(target);
-        c.bold(title, b(62., y + 2., 289., 21.), 14, WHITE);
-        c.text(sub, b(62., y + 22., 290., 18.), 12, DIM);
+        let text_w = if i == s.selected {
+            list_w - 120.
+        } else {
+            list_w - 60.
+        };
+        c.bold(
+            title,
+            b(list_x + 50., y + 3., text_w.max(80.), 21.),
+            14,
+            WHITE,
+        );
+        c.text(sub, b(list_x + 50., y + 23., text_w.max(80.), 18.), 12, DIM);
         if i == s.selected {
-            c.fill(b(369., y + 10., 56., 24.), 7., TILE);
-            c.mid("Open ↵", b(369., y + 10., 56., 24.), 11, WHITE);
+            let chip_label = match target {
+                Target::SuiteAnswer => "Copy ↵",
+                Target::SuiteFeature(_) => "Run ↵",
+                _ => "Open ↵",
+            };
+            let chip = b(list_x + list_w - 64., y + 10., 56., 24.);
+            c.fill(chip, 7., TILE);
+            c.mid(chip_label, chip, 11, WHITE);
         }
     }
     c.text(
-        "↑ ↓  move      Enter  open      Esc  back",
-        b(24., 382., 402., 28.),
+        "↑ ↓  move      Enter  run / copy      Esc  back",
+        b(22., footer_y, c.w - 44., 28.),
         12,
         DIM,
     );
     if let Some(&target) = s.results.get(s.selected) {
-        let preview = c.w - 456.;
-        c.fill(b(445., 62., preview, 330.), 19., 0x10ffffff);
-        result_icon(c, s, target, b(414. + preview * 0.5, 85., 62., 62.));
+        let preview_h = (footer_y - 72.).max(260.);
+        c.fill(b(preview_x, 64., preview_w, preview_h), 19., 0x10ffffff);
+        result_icon(
+            c,
+            s,
+            target,
+            b(preview_x + (preview_w - 62.) * 0.5, 92., 62., 62.),
+        );
         let (title, sub) = s.label(target);
-        c.mid(title, b(459., 157., preview - 28., 27.), 17, WHITE);
-        c.mid(sub, b(459., 182., preview - 28., 22.), 13, DIM);
+        c.mid(
+            title,
+            b(preview_x + 12., 166., preview_w - 24., 27.),
+            16,
+            WHITE,
+        );
+        c.mid(sub, b(preview_x + 12., 192., preview_w - 24., 22.), 13, DIM);
         let pin_label;
-        let mut choices = vec![("\u{e8a7}", "Open", Run(target))];
+        let primary_label = match target {
+            Target::SuiteAnswer => "Copy answer",
+            Target::SuiteFeature(_) => "Run / Open",
+            _ => "Open",
+        };
+        let mut choices = vec![("\u{e8a7}", primary_label, Run(target))];
         if let Target::App(i) = target {
             pin_label = s.pin_label(i);
             choices.push((
@@ -503,25 +796,35 @@ fn search(c: &Canvas, s: &State, hit: &mut Hits) {
             if let Some(j) = s.wins.iter().position(|w| s.apps[i].matches(w)) {
                 choices.push(("\u{e737}", "Switch to window", Run(Target::Window(j))));
             }
+            choices.push(("\u{e713}", "Manage apps", Open("ms-settings:appsfeatures")));
+        } else if matches!(target, Target::SuiteFeature(_)) {
             choices.push((
-                "\u{e713}",
-                "Manage installed apps",
-                Open("ms-settings:appsfeatures"),
+                "\u{e80f}",
+                "Open Glint Suite",
+                Suite(crate::suite::ui_surface::SuiteUiCmd::OpenTab(
+                    crate::suite::ui_surface::SuitePanelTab::Overview,
+                )),
             ));
         }
         for (i, (g, text, act)) in choices.into_iter().enumerate() {
-            let a = b(454., 216. + i as f32 * 41., preview - 18., 40.);
+            let a = b(preview_x + 10., 234. + i as f32 * 42., preview_w - 20., 40.);
             button(c, s, hit, a, act, 9.);
-            c.sym(g, b(a.x + 7., a.y, 32., 40.), 15, DIM);
-            c.bold(text, b(a.x + 47., a.y, a.w - 56., 40.), 14, WHITE);
+            c.sym(g, b(a.x + 7., a.y, 30., 40.), 15, DIM);
+            c.bold(text, b(a.x + 43., a.y, a.w - 50., 40.), 13, WHITE);
         }
     }
 }
 
+fn pull(hover: Option<(Action, f32, f32)>, act: Action) -> (f32, f32, bool) {
+    hover
+        .and_then(|(a, nx, ny)| (a == act).then_some((nx, ny, true)))
+        .unwrap_or((0., 0., false))
+}
 #[allow(clippy::too_many_arguments)]
 fn tile(
     c: &Canvas,
     s: &State,
+    hover: Option<(Action, f32, f32)>,
     hit: &mut Hits,
     a: Box2,
     glyph: &str,
@@ -531,10 +834,26 @@ fn tile(
 ) {
     tile_surface(c, a, 16.);
     button(c, s, hit, a, act, 16.);
+    let (nx, ny, hot) = pull(hover, act);
     let y = a.y + (a.h - 65.) * 0.5;
-    c.sym(glyph, b(a.x + 10., y + 6., 22., 24.), 15, 0xffb7dfff);
-    c.bold(label, b(a.x + 36., y + 5., a.w - 44., 25.), 13, DIM);
-    c.bold(value, b(a.x + 14., y + 29., a.w - 26., 30.), 15, WHITE);
+    c.sym(
+        glyph,
+        b(a.x + 10. + nx * 3., y + 6. + ny * 2.2, 22., 24.),
+        15,
+        if hot { 0xffd6f0ff } else { 0xffb7dfff },
+    );
+    c.bold(
+        label,
+        b(a.x + 36. + nx * 1.5, y + 5. + ny, a.w - 44., 25.),
+        13,
+        if hot { 0xffdce8fa } else { DIM },
+    );
+    c.bold(
+        value,
+        b(a.x + 14. + nx * 1.5, y + 29. + ny, a.w - 26., 30.),
+        15,
+        WHITE,
+    );
 }
 pub(crate) fn greeting(s: &State) -> String {
     let hour = s.now.wHour;
@@ -551,45 +870,6 @@ pub(crate) fn greeting(s: &State) -> String {
         format!("Good {part}, {}", s.name)
     }
 }
-fn day_progress(c: &Canvas, s: &State, card: Box2) {
-    let minutes = s.now.wHour * 60 + s.now.wMinute;
-    let left = 1440 - minutes;
-    let compact = s.toast.is_some();
-    let y = if compact { card.y + 9. } else { card.y + 8. };
-    let label = if s.finished {
-        "Time’s up".to_owned()
-    } else if left < 60 {
-        format!("{left}m left today")
-    } else {
-        format!("{}h {:02}m left today", left / 60, left % 60)
-    };
-    c.bold(&label, b(34., y, 244., 25.), 17, WHITE);
-    c.right(
-        &format!("{}% elapsed", u32::from(minutes) * 100 / 1440),
-        b(274., y, 108., 25.),
-        14,
-        DIM,
-    );
-    let top = if compact { card.y + 43. } else { card.y + 41. };
-    let height = if compact { 12. } else { 18. };
-    for hour in 0..24 {
-        let x = 34. + hour as f32 * 14.6;
-        let col = if hour < s.now.wHour {
-            BLUE
-        } else if hour == s.now.wHour {
-            GOLD
-        } else {
-            0x23ffffff
-        };
-        c.fill(b(x, top, 11.5, height), 4., col);
-    }
-    if !compact {
-        c.text("Midnight", b(34., top + 9. + height, 81., 24.), 12, DIM);
-        c.mid("Noon", b(156., top + 9. + height, 104., 24.), 12, DIM);
-        c.right("Midnight", b(299., top + 9. + height, 83., 24.), 12, DIM);
-    }
-}
-
 fn track_time(secs: i64) -> String {
     let secs = secs.max(0);
     if secs >= 3600 {
@@ -631,7 +911,7 @@ pub fn player_backdrop(c: &Canvas, s: &State, r: Box2) {
     );
     c.border(inset(r, 0.45), 16.55, 0x23e5f3ff, 0.9);
 }
-fn player(c: &Canvas, s: &State, card: Box2, hit: &mut Hits) {
+fn player(c: &Canvas, s: &State, card: Box2, hover: Option<(Action, f32, f32)>, hit: &mut Hits) {
     let compact = s.toast.is_some();
     let song = &s.song;
     let title = player_title(compact);
@@ -658,9 +938,16 @@ fn player(c: &Canvas, s: &State, card: Box2, hit: &mut Hits) {
     .iter()
     .enumerate()
     {
+        let act = Media(i as i8 - 1);
         let a = b(241. + i as f32 * 51., controls_y, 44., 44.);
-        c.sym(glyph, a, if i == 1 { 21 } else { 18 }, WHITE);
-        button(c, s, hit, a, Media(i as i8 - 1), 16.);
+        let (nx, ny, _) = pull(hover, act);
+        c.sym(
+            glyph,
+            b(a.x + nx * 2.6, a.y + ny * 2., a.w, a.h),
+            if i == 1 { 21 } else { 18 },
+            WHITE,
+        );
+        button(c, s, hit, a, act, 16.);
     }
     let x = title.x;
     let width = card.w - 34.;
@@ -701,7 +988,7 @@ fn player(c: &Canvas, s: &State, card: Box2, hit: &mut Hits) {
     }
 }
 
-fn day(c: &Canvas, s: &State, hit: &mut Hits) {
+fn day(c: &Canvas, s: &State, hover: Option<(Action, f32, f32)>, hit: &mut Hits) {
     let t = s.now;
     c.bold(&greeting(s), b(21., 12., 270., 30.), 19, WHITE);
     c.text(&s.date(), b(21., 40., 249., 20.), 14, DIM);
@@ -709,28 +996,32 @@ fn day(c: &Canvas, s: &State, hit: &mut Hits) {
     if let Some(n) = &s.toast {
         let info = b(17., 73., 382., 49.);
         tile_surface(c, info, 15.);
-        crate::banner::detail(c, n, info, hit);
+        crate::banner::detail(c, n, s.pending_notices, info, hit);
     }
-    let compact = s.toast.is_some();
-    let card = player_card(compact);
-    if s.song.title.is_empty() {
-        tile_surface(c, card, 17.);
-        day_progress(c, s, card);
-    } else {
-        player(c, s, card, hit);
+    let has_toast = s.toast.is_some();
+    let has_media = !s.song.title.is_empty();
+    if has_media {
+        let card = player_card(has_toast);
+        player(c, s, card, hover, hit);
     }
-    let row = |x: f32, index: f32| {
-        if compact {
-            b(x, 210. + 74. * index, 187., 65.)
-        } else {
-            b(x, 183. + 83. * index, 187., 73.)
-        }
+    let row = |x: f32, index: f32| match (has_media, has_toast) {
+        (true, true) => b(x, 210. + 74. * index, 187., 65.),
+        (true, false) => b(x, 183. + 83. * index, 187., 73.),
+        (false, true) => b(x, 132. + 84. * index, 187., 74.),
+        (false, false) => b(x, 74. + 88. * index, 187., 78.),
     };
+    let cal_y = match (has_media, has_toast) {
+        (true, _) => 430.,
+        (false, true) => 388.,
+        (false, false) => 342.,
+    };
+    let cal_h = 682. - cal_y;
     let remaining = s.remaining().unwrap_or_default();
     let active = |time| s.timer.is_some_and(|(_, d)| d == time);
     tile(
         c,
         s,
+        hover,
         hit,
         row(17., 0.),
         "\u{e916}",
@@ -745,6 +1036,7 @@ fn day(c: &Canvas, s: &State, hit: &mut Hits) {
     tile(
         c,
         s,
+        hover,
         hit,
         row(212., 0.),
         "\u{ea8f}",
@@ -763,6 +1055,7 @@ fn day(c: &Canvas, s: &State, hit: &mut Hits) {
     tile(
         c,
         s,
+        hover,
         hit,
         row(17., 1.),
         "\u{e8b7}",
@@ -777,6 +1070,7 @@ fn day(c: &Canvas, s: &State, hit: &mut Hits) {
     tile(
         c,
         s,
+        hover,
         hit,
         row(212., 1.),
         "\u{e737}",
@@ -787,6 +1081,7 @@ fn day(c: &Canvas, s: &State, hit: &mut Hits) {
     tile(
         c,
         s,
+        hover,
         hit,
         row(17., 2.),
         "\u{e73e}",
@@ -797,6 +1092,7 @@ fn day(c: &Canvas, s: &State, hit: &mut Hits) {
     tile(
         c,
         s,
+        hover,
         hit,
         row(212., 2.),
         "\u{e713}",
@@ -804,27 +1100,27 @@ fn day(c: &Canvas, s: &State, hit: &mut Hits) {
         "Taskbar settings",
         Open("ms-settings:taskbar"),
     );
-    tile_surface(c, b(17., 430., 382., 252.), 17.);
+    tile_surface(c, b(17., cal_y, 382., cal_h), 17.);
     if s.tasks.len() > 3 {
         c.mid(
             &format!("{} / {}", s.task_page() + 1, s.tasks.len().div_ceil(3)),
-            b(289., 437., 66., 26.),
+            b(289., cal_y + 7., 66., 26.),
             12,
             DIM,
         );
         for (x, code, delta) in [(258., "\u{e76b}", -1), (356., "\u{e76c}", 1)] {
-            let a = b(x, 435., 32., 30.);
+            let a = b(x, cal_y + 5., 32., 30.);
             c.sym(code, a, 12, WHITE);
             button(c, s, hit, a, Page(delta), 9.);
         }
     }
-    c.sym("\u{e787}", b(28., 440., 19., 22.), 13, BLUE);
-    c.bold("Today", b(54., 437., 240., 26.), 14, WHITE);
+    c.sym("\u{e787}", b(28., cal_y + 10., 19., 22.), 13, BLUE);
+    c.bold("Today", b(54., cal_y + 7., 240., 26.), 14, WHITE);
     button(
         c,
         s,
         hit,
-        b(29., 465., 358., 54.),
+        b(29., cal_y + 35., 358., 54.),
         Desktop(crate::desktop::Tool::Month),
         12.,
     );
@@ -833,98 +1129,265 @@ fn day(c: &Canvas, s: &State, hit: &mut Hits) {
         let x = 30. + i as f32 * 51.;
         let current = i == t.wDayOfWeek as usize;
         if current {
-            c.fill(b(x + 3., 466., 43., 52.), 13., 0x22ffffff);
-            c.fill(b(x + 11., 486., 27., 27.), 13.5, GOLD);
+            c.fill(b(x + 3., cal_y + 36., 43., 52.), 13., 0x22ffffff);
+            c.fill(b(x + 11., cal_y + 56., 27., 27.), 13.5, GOLD);
         }
-        c.mid(DAYS[i], b(x, 467., 49., 19.), 12, DIM);
+        c.mid(DAYS[i], b(x, cal_y + 37., 49., 19.), 12, DIM);
         c.mid(
             &days[i].to_string(),
-            b(x, 485., 49., 27.),
+            b(x, cal_y + 55., 49., 27.),
             15,
             if current { 0xff392719 } else { WHITE },
         );
     }
+    let task_area_top = cal_y + 95.;
+    let task_area_bottom = 626.;
     if s.tasks.is_empty() {
-        c.mid("Nothing planned yet", b(38., 548., 340., 28.), 16, WHITE);
+        let mid_y = ((task_area_top + task_area_bottom) * 0.5 - 24.).max(task_area_top + 12.);
+        c.mid("Nothing planned yet", b(38., mid_y, 340., 28.), 16, WHITE);
         c.mid(
             "Add a task below. Click it when done.",
-            b(38., 575., 340., 23.),
+            b(38., mid_y + 27., 340., 23.),
             13,
             DIM,
         );
     }
     let start = s.task_page() * 3;
     for (i, task) in s.tasks.iter().skip(start).take(3).enumerate() {
-        let a = b(30., 525. + i as f32 * 34., 356., 30.);
+        let a = b(30., task_area_top + i as f32 * 34., 356., 30.);
+        let act = Done(start + i);
+        let (nx, ny, hot) = pull(hover, act);
         c.fill(a, 9., 0x10ffffff);
-        button(c, s, hit, a, Done(start + i), 9.);
-        c.border(b(a.x + 12., a.y + 9., 12., 12.), 6., DIM, 1.);
-        c.bold(task, b(a.x + 35., a.y, 308., 30.), 14, WHITE);
+        button(c, s, hit, a, act, 9.);
+        c.border(
+            b(a.x + 12. + nx * 2.5, a.y + 9. + ny * 1.8, 12., 12.),
+            6.,
+            if hot { WHITE } else { DIM },
+            1.,
+        );
+        c.bold(
+            task,
+            b(a.x + 35. + nx * 1.5, a.y + ny, 308., 30.),
+            14,
+            WHITE,
+        );
     }
     hit.push((field_rect(), Entry));
 }
 pub fn stat_cards() -> [Box2; 2] {
-    [b(16., 62., 364., 94.), b(16., 164., 364., 74.)]
+    [b(16., 62., 364., 104.), b(16., 174., 364., 74.)]
 }
-pub fn system(c: &Canvas, s: &State, hit: &mut Hits) {
+pub fn system(c: &Canvas, s: &State, hover: Option<(Action, f32, f32)>, hit: &mut Hits) {
     hit.clear();
-    c.bold("System activity", b(22., 12., 255., 40.), 21, WHITE);
-    let x = b(340., 16., 34., 34.);
-    hit.push((x, Dismiss));
-    c.sym("\u{e711}", x, 14, DIM);
-    let stat = &s.stats;
-    tile_surface(c, stat_cards()[0], 15.);
-    c.bold("CPU", b(31., 70., 93., 21.), 14, DIM);
-    tile_surface(c, stat_cards()[1], 15.);
-    c.bold("Memory", b(31., 171., 106., 28.), 14, DIM);
+    c.bold("System activity", b(22., 12., 212., 40.), 21, WHITE);
+    let top_toggle = b(240., 20., 92., 26.);
+    let toggle_act = Suite(crate::suite::ui_surface::SuiteUiCmd::ActivityToggleConsumers);
+    hit.push((top_toggle, toggle_act));
+    let (_, _, thot) = pull(hover, toggle_act);
+    c.fill(
+        top_toggle,
+        13.,
+        if s.suite_ui.show_consumers {
+            0x327cc6ff
+        } else if thot {
+            HOVER
+        } else {
+            TILE
+        },
+    );
+    if s.suite_ui.show_consumers {
+        c.border(inset(top_toggle, 0.5), 12.5, 0x70a8dcff, 0.9);
+    }
     c.mid(
-        &format!(
-            "{:.1} / {:.1} GiB    ·    {}%",
-            stat.used, stat.total, stat.mem
-        ),
-        b(150., 171., 215., 28.),
+        if s.suite_ui.show_consumers {
+            "Controls ▴"
+        } else {
+            "Top apps ▾"
+        },
+        top_toggle,
+        11,
+        WHITE,
+    );
+    let close = b(340., 16., 34., 34.);
+    hit.push((close, Dismiss));
+    let (cnx, cny, chot) = pull(hover, Dismiss);
+    c.sym(
+        "\u{e711}",
+        b(close.x + cnx * 2.4, close.y + cny * 1.8, close.w, close.h),
+        14,
+        if chot { WHITE } else { DIM },
+    );
+    let stat = &s.stats;
+    let cards = stat_cards();
+    tile_surface(c, cards[0], 15.);
+    c.bold("CPU", b(31., 69., 90., 20.), 13, DIM);
+    c.text(
+        &format!("Peak {}%", stat.peak_cpu()),
+        b(31., 136., 96., 20.),
+        12,
+        DIM,
+    );
+    tile_surface(c, cards[1], 15.);
+    c.bold("Memory", b(31., 181., 106., 28.), 14, 0xffe6ecf5);
+    c.right(
+        &format!("{:.1} / {:.1} GiB  ·  {}%", stat.used, stat.total, stat.mem),
+        b(144., 181., 221., 28.),
         14,
         WHITE,
     );
-    c.fill(b(31., 211., 332., 6.), 3., HOVER);
+    c.fill(b(31., 219., 334., 8.), 4., 0x24dce8ff);
     let mem_pct = stat.mem.min(100);
     if mem_pct > 0 {
-        c.fill(b(31., 211., (3.32 * mem_pct as f32).max(6.), 6.), 3., GOLD);
+        c.gradient(
+            b(31., 219., (3.34 * mem_pct as f32).max(8.), 8.),
+            4.,
+            &[(0., 0xff86ceff), (1., 0xff5ea8ff)],
+        );
     }
-    c.bold(
-        &format!("Glint    ·    {:.1} MiB working set", stat.own),
-        b(23., 244., 350., 28.),
-        14,
-        WHITE,
-    );
+    // Feature #28: Activity Monitor Pro grouped top consumers view (polled strictly while open).
+    if s.suite_ui.show_consumers {
+        let card = b(16., 256., 364., 156.);
+        tile_surface(c, card, 15.);
+        c.bold(
+            "Top Consumers (Grouped)",
+            b(28., 263., 210., 22.),
+            13,
+            WHITE,
+        );
+        let tm = b(266., 262., 102., 22.);
+        hit.push((tm, Open("taskmgr.exe")));
+        let (_, _, tmhot) = pull(hover, Open("taskmgr.exe"));
+        c.fill(tm, 8., if tmhot { HOVER } else { TILE });
+        c.mid("Task Manager", tm, 11, WHITE);
+        if s.suite_ui.top_consumers.is_empty() {
+            c.mid(
+                "Sampling live grouped consumers...",
+                b(24., 312., 348., 32.),
+                13,
+                DIM,
+            );
+        } else {
+            for (idx, row) in s.suite_ui.top_consumers.iter().take(4).enumerate() {
+                let ry = 290. + idx as f32 * 29.;
+                let rbox = b(24., ry, 348., 25.);
+                c.fill(rbox, 8., 0x10ffffff);
+                c.bold(&row.name, b(rbox.x + 8., ry + 2., 100., 21.), 12, WHITE);
+                c.text(
+                    &format!("PID {}", row.pid),
+                    b(rbox.x + 108., ry + 2., 72., 21.),
+                    10,
+                    DIM,
+                );
+                c.right(
+                    &format!("{:.1}% · {} MiB", row.cpu_pct, row.mem_mb),
+                    b(rbox.x + 180., ry + 2., 102., 21.),
+                    11,
+                    DIM,
+                );
+                let eco_btn = b(rbox.x + 288., ry + 2., 54., 21.);
+                if row.protected {
+                    c.mid("Sys", eco_btn, 10, FAINT);
+                } else {
+                    let eact = Suite(crate::suite::ui_surface::SuiteUiCmd::ActivityEcoProcess(
+                        row.pid,
+                    ));
+                    hit.push((eco_btn, eact));
+                    let (_, _, ehot) = pull(hover, eact);
+                    c.fill(
+                        eco_btn,
+                        7.,
+                        if row.eco_mode {
+                            0x385ce6a0
+                        } else if ehot {
+                            HOVER
+                        } else {
+                            TILE
+                        },
+                    );
+                    c.mid(
+                        if row.eco_mode { "Eco ✓" } else { "Eco" },
+                        eco_btn,
+                        10,
+                        if row.eco_mode { 0xff8ef5be } else { WHITE },
+                    );
+                }
+            }
+        }
+        return;
+    }
+    let glint = b(16., 256., 364., 46.);
+    tile_surface(c, glint, 15.);
+    c.bold("Glint", b(31., 256., 50., 46.), 13, WHITE);
+    let glint_w = c.label_width("Glint", 13);
     c.text(
-        if crate::winkey::ENABLED.load(std::sync::atomic::Ordering::Relaxed) {
-            "Windows key   ·   Open Glint"
-        } else if s.shortcut {
-            "Ctrl + Alt + Space   •   Open launcher"
-        } else {
-            "Select the Windows icon to open the launcher"
-        },
-        b(23., 273., 357., 22.),
-        13,
+        &format!("· {:.1} MiB working set", stat.own),
+        b(31. + glint_w + 5., 256., 175., 46.),
+        12,
         DIM,
     );
-    let lift = b(16., 306., 364., 41.);
-    tile_surface(c, lift, 12.);
+    if s.key_available {
+        let win_on = crate::winkey::ENABLED.load(std::sync::atomic::Ordering::Relaxed);
+        let badge = b(232., 265., 138., 28.);
+        hit.push((badge, WinKey));
+        let (wnx, wny, whot) = pull(hover, WinKey);
+        let keycap = b(236. + wnx * 2.4, 269. + wny * 1.8, 36., 20.);
+        c.fill(keycap, 6., if win_on { 0x2a7cc6ff } else { 0x16ffffff });
+        c.border(
+            inset(keycap, 0.5),
+            5.5,
+            if win_on {
+                if whot {
+                    0xb4d0f4ff
+                } else {
+                    0x70a6dcff
+                }
+            } else {
+                0x30ffffff
+            },
+            1.,
+        );
+        c.mid("Win", keycap, 11, if win_on { 0xffeaf6ff } else { DIM });
+        c.bold(
+            "+ Open Glint",
+            b(278. + wnx * 1.3, 265. + wny * 0.9, 90., 28.),
+            12,
+            if win_on { WHITE } else { DIM },
+        );
+    } else {
+        c.right(
+            if s.shortcut {
+                "Ctrl + Alt + Space"
+            } else {
+                "Click Start icon"
+            },
+            b(238., 256., 130., 46.),
+            11,
+            DIM,
+        );
+    }
+    let lift = b(16., 312., 364., 44.);
+    tile_surface(c, lift, 12.5);
     hit.push((lift, Lift));
-    c.sym(
-        if s.lifted { "\u{e70d}" } else { "\u{e70e}" },
-        b(25., 306., 32., 41.),
-        14,
-        DIM,
+    let (lnx, lny, lhot) = pull(hover, Lift);
+    let lift_label = if s.lifted {
+        "Return dock to bottom"
+    } else {
+        "Lift dock above other controls"
+    };
+    let text_w = c.label_width(lift_label, 14).min(300.);
+    let total_w = 18. + text_w;
+    let start_x = lift.x + (lift.w - total_w) * 0.5;
+    c.triangle(
+        start_x + 4.5 + lnx * 3.,
+        lift.y + lift.h * 0.5 + lny * 2.2,
+        9.,
+        5.5,
+        !s.lifted,
+        if lhot { 0xffd6f0ff } else { 0xffe8f0fc },
     );
     c.bold(
-        if s.lifted {
-            "Return dock to bottom"
-        } else {
-            "Lift dock above other controls"
-        },
-        b(62., 306., 300., 41.),
+        lift_label,
+        b(start_x + 18. + lnx * 1.5, lift.y + lny, text_w + 8., lift.h),
         14,
         WHITE,
     );
@@ -936,18 +1399,62 @@ pub fn system(c: &Canvas, s: &State, hit: &mut Hits) {
                 "Enable motion"
             },
             Motion,
-            135.,
+            136.,
         ),
-        ("Task Manager", Open("taskmgr.exe"), 124.),
-        ("Quit", Exit, 86.),
+        ("Task Manager", Open("taskmgr.exe"), 132.),
+        ("Quit", Exit, 80.),
     ];
     let mut x = 16.;
     for (txt, act, w) in row {
-        let a = b(x, 356., w, 44.);
-        tile_surface(c, a, 13.);
+        let a = b(x, 366., w, 46.);
+        let (rnx, rny, rhot) = pull(hover, act);
+        let tw = c.label_width(txt, 13);
+        let (icon_w, gap) = if act == Exit { (14., 5.) } else { (15., 6.) };
+        let total = icon_w + gap + tw;
+        let sx = (a.x + (a.w - total) * 0.5).max(a.x + 8.);
+        let ix = sx + rnx * 2.6;
+        let iy = a.y + (a.h - 14.) * 0.5 + rny * 1.8;
+        let lx = sx + icon_w + gap + rnx * 1.3;
+        let lw = (a.x + a.w - 6. - lx).max(tw + 4.);
+        if act == Exit {
+            c.fill(a, 14., 0x24e05868);
+            c.border(inset(a, 0.5), 13.5, 0x38ff8c96, 1.);
+            let col = if rhot { 0xffffd4da } else { 0xffffa6b0 };
+            c.sym("\u{e7e8}", b(ix, a.y + rny * 1.8, icon_w, a.h), 13, col);
+            c.bold(txt, b(lx, a.y + rny * 0.9, lw, a.h), 13, col);
+        } else {
+            tile_surface(c, a, 12.5);
+            let icol = if rhot { 0xffd6f0ff } else { 0xffd0dcf0 };
+            if act == Motion {
+                let rgb = icol & 0x00ff_ffff;
+                c.border(b(ix + 0.5, iy + 4.5, 9., 9.), 4.5, rgb | 0x4200_0000, 1.05);
+                c.border(
+                    b(ix + 2.5, iy + 2.5, 9.5, 9.5),
+                    4.75,
+                    rgb | 0x8000_0000,
+                    1.1,
+                );
+                c.border(b(ix + 4.5, iy + 0.5, 10., 10.), 5., icol, 1.25);
+            } else {
+                c.border(b(ix, iy + 1., 14., 12.), 2.5, icol, 1.25);
+                let my = iy + 7.2;
+                c.polyline(
+                    &[
+                        (ix + 2.2, my),
+                        (ix + 4.8, my),
+                        (ix + 6.3, my - 3.2),
+                        (ix + 8.1, my + 2.8),
+                        (ix + 9.6, my - 1.2),
+                        (ix + 11.8, my),
+                    ],
+                    icol,
+                    1.2,
+                );
+            }
+            c.bold(txt, b(lx, a.y + rny * 0.9, lw, a.h), 13, WHITE);
+        }
         hit.push((a, act));
-        c.mid(txt, a, 13, WHITE);
-        x += w + 9.;
+        x += w + 8.;
     }
 }
 // Match the DWM thumbnail positions to the painted hit areas, including a

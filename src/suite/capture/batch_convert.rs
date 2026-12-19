@@ -1012,6 +1012,37 @@ fn run_parallel_image_jobs(
     results
 }
 
+/// Reserve a new output atomically. Two conversion workers may choose the same
+/// stem, and an existing file can itself be one of the inputs in this batch.
+pub(crate) fn save_new(path: &Path, bytes: &[u8]) -> std::io::Result<PathBuf> {
+    use std::io::{Error, ErrorKind, Write};
+    let mut candidate = path.to_owned();
+    for index in 1..=1000 {
+        if index != 1 {
+            let mut name = path.file_stem().unwrap_or_default().to_owned();
+            name.push(format!(" ({index})"));
+            if let Some(ext) = path.extension() {
+                name.push(".");
+                name.push(ext);
+            }
+            candidate.set_file_name(name);
+        }
+        match fs::File::create_new(&candidate) {
+            Ok(mut file) => {
+                if let Err(error) = file.write_all(bytes).and_then(|_| file.flush()) {
+                    drop(file);
+                    let _ = fs::remove_file(&candidate);
+                    return Err(error);
+                }
+                return Ok(candidate);
+            }
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(Error::new(ErrorKind::AlreadyExists, "No free output name"))
+}
+
 fn derive_output_path(
     source: &Path,
     output_dir: Option<&Path>,
@@ -1164,10 +1195,10 @@ fn process_single_image_file(
                     let _ = fs::create_dir_all(parent);
                 }
             }
-            match fs::write(&out_path, &out_bytes) {
-                Ok(()) => BatchItemResult {
+            match save_new(&out_path, &out_bytes) {
+                Ok(saved) => BatchItemResult {
                     source: source.to_path_buf(),
-                    output: out_path,
+                    output: saved,
                     bytes_before,
                     bytes_after: out_bytes.len() as u64,
                     metadata_chunks_stripped: stripped,
@@ -1270,12 +1301,11 @@ fn run_images_to_pdf_job(
                     let _ = fs::create_dir_all(parent);
                 }
             }
-            let write_err = fs::write(output_path, &pdf_bytes)
-                .err()
-                .map(|e| e.to_string());
+            let saved = save_new(output_path, &pdf_bytes);
+            let write_err = saved.as_ref().err().map(|e| e.to_string());
             BatchItemResult {
                 source: inputs[0].clone(),
-                output: output_path.to_path_buf(),
+                output: saved.unwrap_or_else(|_| output_path.to_path_buf()),
                 bytes_before,
                 bytes_after: if write_err.is_none() {
                     pdf_bytes.len() as u64
@@ -1336,10 +1366,11 @@ fn run_merge_pdfs_job(inputs: &[PathBuf], output_path: &Path) -> BatchItemResult
                     let _ = fs::create_dir_all(parent);
                 }
             }
-            let write_err = fs::write(output_path, &merged).err().map(|e| e.to_string());
+            let saved = save_new(output_path, &merged);
+            let write_err = saved.as_ref().err().map(|e| e.to_string());
             BatchItemResult {
                 source: inputs[0].clone(),
-                output: output_path.to_path_buf(),
+                output: saved.unwrap_or_else(|_| output_path.to_path_buf()),
                 bytes_before,
                 bytes_after: if write_err.is_none() {
                     merged.len() as u64
@@ -1488,6 +1519,36 @@ mod tests {
             .filter(|o| is_pdf_page(&String::from_utf8_lossy(&o.header_bytes)))
             .count();
         assert_eq!(page_count, 3);
+    }
+
+    #[test]
+    fn conversions_leave_existing_outputs_and_originals_intact() {
+        let mut nonce = [0u8; 8];
+        getrandom::fill(&mut nonce).unwrap();
+        let dir =
+            std::env::temp_dir().join(format!("glint-convert-{:016x}", u64::from_le_bytes(nonce)));
+        fs::create_dir(&dir).unwrap();
+        let good = dir.join("photo.png");
+        let bad = dir.join("invalid.png");
+        let sentinel = dir.join("photo_converted.png");
+        let image = encode_png_wic(&make_noisy_image(32, 32)).unwrap();
+        fs::write(&good, &image).unwrap();
+        fs::write(&bad, b"not an image").unwrap();
+        fs::write(&sentinel, b"user data").unwrap();
+        let report = BatchConverterController::new()
+            .run_batch(
+                &[good.clone(), bad.clone(), good.clone()],
+                None,
+                &BatchPreset::from_slug("png", None).unwrap(),
+            )
+            .unwrap();
+        assert_eq!((report.succeeded_count, report.failed_count), (2, 1));
+        assert!(report.items[1].error.is_some());
+        assert_ne!(report.items[0].output, report.items[2].output);
+        assert_eq!(fs::read(&good).unwrap(), image);
+        assert_eq!(fs::read(&bad).unwrap(), b"not an image");
+        assert_eq!(fs::read(&sentinel).unwrap(), b"user data");
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

@@ -976,6 +976,8 @@ pub fn capture_rect_bitblt(x: i32, y: i32, width: u32, height: u32) -> Result<Fr
             ..Default::default()
         };
 
+        // GetDIBits requires a bitmap that is not selected into a device context.
+        let _ = SelectObject(hdc_mem, prev);
         let lines = if blt_res.is_ok() {
             GetDIBits(
                 hdc_mem,
@@ -990,12 +992,11 @@ pub fn capture_rect_bitblt(x: i32, y: i32, width: u32, height: u32) -> Result<Fr
             0
         };
 
-        let _ = SelectObject(hdc_mem, prev);
         let _ = DeleteObject(hbmp.into());
         let _ = DeleteDC(hdc_mem);
         let _ = ReleaseDC(None, hdc_screen);
 
-        if blt_res.is_err() || lines == 0 {
+        if blt_res.is_err() || lines != height as i32 {
             return Err("GDI BitBlt/GetDIBits capture failed".into());
         }
         let image = RgbaImage::from_bgra(width, height, &bgra, true)?;
@@ -2275,35 +2276,95 @@ impl PinToScreenManager {
     }
 }
 
-/// Copies PNG bytes onto the Windows clipboard under the registered `"PNG"` clipboard format.
+/// Copies a registered PNG and a top-down CF_DIB for native paste targets.
 pub fn copy_png_to_clipboard(png_bytes: &[u8]) -> Result<(), String> {
+    use windows::{
+        core::w,
+        Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, HWND_MESSAGE, WINDOW_EX_STYLE, WINDOW_STYLE,
+        },
+    };
     if png_bytes.is_empty() {
         return Err("cannot copy empty PNG to clipboard".into());
     }
+    struct Block(HGLOBAL);
+    impl Block {
+        fn new(bytes: &[u8]) -> Result<Self, String> {
+            unsafe {
+                let block =
+                    Self(GlobalAlloc(GMEM_MOVEABLE, bytes.len()).map_err(|e| e.to_string())?);
+                let ptr = GlobalLock(block.0);
+                if ptr.is_null() {
+                    return Err("Could not allocate clipboard storage".into());
+                }
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr.cast::<u8>(), bytes.len());
+                let _ = GlobalUnlock(block.0);
+                Ok(block)
+            }
+        }
+        fn publish(self, format: u32) -> Result<(), String> {
+            unsafe {
+                SetClipboardData(format, Some(windows::Win32::Foundation::HANDLE(self.0 .0)))
+            }
+            .map_err(|e| e.to_string())?;
+            // SetClipboardData transfers ownership to Windows on success.
+            std::mem::forget(self);
+            Ok(())
+        }
+    }
+    impl Drop for Block {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = GlobalFree(Some(self.0));
+            }
+        }
+    }
+    let png = Block::new(png_bytes)?;
+    // Some clipboard consumers only understand device-independent bitmaps.
+    let dib = decode_image_wic(png_bytes, None).ok().and_then(|image| {
+        let mut data = vec![0u8; 40];
+        data[0..4].copy_from_slice(&40u32.to_le_bytes());
+        data[4..8].copy_from_slice(&image.width.to_le_bytes());
+        data[8..12].copy_from_slice(&(-(image.height as i32)).to_le_bytes());
+        data[12..14].copy_from_slice(&1u16.to_le_bytes());
+        data[14..16].copy_from_slice(&32u16.to_le_bytes());
+        data.extend(image.to_bgra(false));
+        Block::new(&data).ok()
+    });
     unsafe {
         let fmt = RegisterClipboardFormatW(&HSTRING::from("PNG"));
         if fmt == 0 {
             return Err("RegisterClipboardFormatW(PNG) failed".into());
         }
-        OpenClipboard(None).map_err(|e| format!("OpenClipboard failed: {e}"))?;
+        let owner = CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            w!("STATIC"),
+            w!("Glint Image"),
+            WINDOW_STYLE(0),
+            0,
+            0,
+            0,
+            0,
+            Some(HWND_MESSAGE),
+            None,
+            None,
+            None,
+        )
+        .map_err(|e| e.to_string())?;
+        if let Err(e) = OpenClipboard(Some(owner)) {
+            let _ = DestroyWindow(owner);
+            return Err(format!("OpenClipboard failed: {e}"));
+        }
         let res = (|| -> Result<(), String> {
             EmptyClipboard().map_err(|e| format!("EmptyClipboard failed: {e}"))?;
-            let hmem = GlobalAlloc(GMEM_MOVEABLE, png_bytes.len())
-                .map_err(|e| format!("GlobalAlloc failed: {e}"))?;
-            let ptr = GlobalLock(hmem);
-            if ptr.is_null() {
-                let _ = GlobalFree(Some(hmem));
-                return Err("GlobalLock failed".into());
-            }
-            std::ptr::copy_nonoverlapping(png_bytes.as_ptr(), ptr.cast::<u8>(), png_bytes.len());
-            let _ = GlobalUnlock(hmem);
-            if SetClipboardData(fmt, Some(windows::Win32::Foundation::HANDLE(hmem.0))).is_err() {
-                let _ = GlobalFree(Some(hmem));
-                return Err("SetClipboardData(PNG) failed".into());
-            }
+            png.publish(fmt)?;
+            if let Some(block) = dib {
+                let _ = block.publish(8);
+            } // CF_DIB
             Ok(())
         })();
         let _ = CloseClipboard();
+        let _ = DestroyWindow(owner);
         res
     }
 }
@@ -2492,17 +2553,29 @@ impl MfH264Session {
 
     /// Writes a single RGBA frame into the H.264 stream (resizing to aligned dimensions if needed).
     pub fn write_rgba_frame(&mut self, frame: &RgbaImage) -> Result<(), String> {
+        let tick = 10_000_000i64 / i64::from(self.fps);
+        self.write_frame_at(frame, self.frames_written as i64 * tick)
+    }
+
+    /// Real-time capture can drop frames on a busy GPU. Preserve elapsed time
+    /// rather than speeding up playback when that happens.
+    pub(crate) fn write_frame_at(
+        &mut self,
+        frame: &RgbaImage,
+        timestamp_100ns: i64,
+    ) -> Result<(), String> {
         let Some(writer) = self.writer.as_ref() else {
             return Err("Media Foundation sink writer already closed".into());
         };
+        let resized;
         let fitted = if frame.width != self.width || frame.height != self.height {
-            frame.resize_bilinear(self.width, self.height)?
+            resized = frame.resize_bilinear(self.width, self.height)?;
+            &resized
         } else {
-            frame.clone()
+            frame
         };
         let byte_len = (self.width as usize) * (self.height as usize) * 4;
         let duration_100ns = 10_000_000i64 / i64::from(self.fps);
-        let timestamp_100ns = (self.frames_written as i64) * duration_100ns;
 
         unsafe {
             let buffer = MFCreateMemoryBuffer(byte_len as u32)
@@ -3300,8 +3373,8 @@ impl CaptureStudioController {
         if !self.enabled {
             return Err("Capture Studio is disabled".into());
         }
-        self.active_mode = Some(mode);
-        self.annotations.clear();
+        // A failed freeze must invalidate any previous selection and OCR text.
+        self.cancel();
         if execute_win32 {
             let region = match mode {
                 CaptureKind::Window => CaptureRegion::ActiveWindow,
@@ -3311,12 +3384,12 @@ impl CaptureStudioController {
                 | CaptureKind::RecordClip
                 | CaptureKind::PinToScreen => CaptureRegion::VirtualDesktop,
             };
-            if let Ok(frame) = capture_screen_freeze(region) {
-                let dims = format!("{}x{}", frame.image.width, frame.image.height);
-                self.begin_with_frame(mode, frame);
-                return Ok(format!("Capture Studio active ({mode:?}, {dims})"));
-            }
+            let frame = capture_screen_freeze(region)?;
+            let dims = format!("{}x{}", frame.image.width, frame.image.height);
+            self.begin_with_frame(mode, frame);
+            return Ok(format!("Capture Studio active ({mode:?}, {dims})"));
         }
+        self.active_mode = Some(mode);
         Ok(format!("Capture Studio armed ({mode:?})"))
     }
 
@@ -3369,6 +3442,7 @@ impl CaptureStudioController {
     pub fn cancel(&mut self) {
         self.active_mode = None;
         self.freeze_frame = None;
+        self.last_ocr = None;
         self.selection_dip = None;
         self.annotations.clear();
     }

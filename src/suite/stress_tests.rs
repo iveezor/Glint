@@ -107,6 +107,7 @@ fn all_50_features_registered_healthy_and_dispatchable_with_cross_domain_cascade
 
     // Enable strictly opt-in features before exercising their actions so every single one handles cleanly.
     for opt_in in [
+        FeatureId::F02ClipboardVault,
         FeatureId::F36AiQuickAsk,
         FeatureId::F45GlintAcoustics,
         FeatureId::F46SmartHomeControls,

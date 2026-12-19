@@ -13,7 +13,7 @@
 
 use crate::{
     paint::{b, Box2},
-    suite::palette::ai_ask::{parse_http_url, SecretStore, WinCredSecretStore},
+    suite::palette::ai_ask::{parse_http_url, SecretStore},
     theme_studio::ResponsiveMetrics,
 };
 use serde::{Deserialize, Serialize};
@@ -1453,7 +1453,8 @@ pub fn parse_translation_response(
         .ok_or_else(|| "translation response missing translated text field".into())
 }
 
-/// Executes a translation request over WinHTTP (falling back to offline phrasebook if offline).
+/// Only the confirmed provider actions in Studio call this path. Palette queries
+/// and generic suite dispatch never transmit text or look up credentials.
 pub fn translate_with_provider(
     provider: &TranslationProvider,
     text: &str,
@@ -1462,24 +1463,24 @@ pub fn translate_with_provider(
 ) -> Result<TranslationResult, String> {
     let api_key = provider
         .credential_target()
-        .and_then(|t| secret_store.read_secret(t).ok().flatten());
-    if let Ok((endpoint, headers, body)) =
-        build_translation_request(provider, text, target, api_key.as_deref())
-    {
-        if let Ok(resp_bytes) = post_json_winhttp(&endpoint, &headers, &body) {
-            if let Ok(translated) = parse_translation_response(provider, &resp_bytes) {
-                return Ok(TranslationResult {
-                    source_text: text.to_owned(),
-                    translated_text: translated,
-                    target_lang: target.iso.to_owned(),
-                    target_lang_name: target.name.to_owned(),
-                    target_bcp47: target.bcp47.to_owned(),
-                    source_provider: format!("{provider:?}"),
-                });
-            }
-        }
-    }
+        .map(|t| secret_store.read_secret(t))
+        .transpose()?
+        .flatten();
+    let (endpoint, headers, body) =
+        build_translation_request(provider, text, target, api_key.as_deref())?;
+    let bytes = post_json_winhttp(&endpoint, &headers, &body)?;
+    let translated = parse_translation_response(provider, &bytes)?;
+    Ok(TranslationResult {
+        source_text: text.to_owned(),
+        translated_text: translated,
+        target_lang: target.iso.to_owned(),
+        target_lang_name: target.name.to_owned(),
+        target_bcp47: target.bcp47.to_owned(),
+        source_provider: format!("{provider:?}"),
+    })
+}
 
+fn offline_translation(text: &str, target: &LanguageInfo) -> Result<TranslationResult, String> {
     if let Some(phrase) = offline_phrasebook_lookup(text, target.iso) {
         return Ok(TranslationResult {
             source_text: text.to_owned(),
@@ -1491,9 +1492,7 @@ pub fn translate_with_provider(
         });
     }
 
-    Err(format!(
-        "translation provider unreachable and `{text}` not in offline phrasebook"
-    ))
+    Err("No offline match. Choose a provider in Translator to send this text.".into())
 }
 
 struct HttpHandle(*mut c_void);
@@ -1521,7 +1520,11 @@ fn post_json_winhttp(
     unsafe {
         let session = HttpHandle::open(WinHttpOpen(
             w!("GlintTranslator/1.0"),
-            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+            if parsed.host == "localhost" {
+                WINHTTP_ACCESS_TYPE_NO_PROXY
+            } else {
+                WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY
+            },
             PCWSTR::null(),
             PCWSTR::null(),
             0,
@@ -1557,6 +1560,14 @@ fn post_json_winhttp(
             flags,
         ))
         .ok_or("WinHttpOpenRequest failed")?;
+        let disable =
+            WINHTTP_DISABLE_REDIRECTS | WINHTTP_DISABLE_COOKIES | WINHTTP_DISABLE_AUTHENTICATION;
+        WinHttpSetOption(
+            Some(req.0),
+            WINHTTP_OPTION_DISABLE_FEATURE,
+            Some(&disable.to_ne_bytes()),
+        )
+        .map_err(|e| e.to_string())?;
 
         let mut hdr_block = String::new();
         for (k, v) in headers {
@@ -1913,8 +1924,7 @@ impl TranslatorController {
         if let Some(lang_raw) = target_lang.map(str::trim).filter(|s| !s.is_empty()) {
             let lang = resolve_language(lang_raw)
                 .ok_or_else(|| format!("unsupported target language `{lang_raw}`"))?;
-            let res =
-                translate_with_provider(&self.provider, text.trim(), lang, &WinCredSecretStore)?;
+            let res = offline_translation(text.trim(), lang)?;
             let summary = format!(
                 "{} → {}: {}",
                 res.source_text, res.target_lang_name, res.translated_text
@@ -1952,6 +1962,19 @@ fn strip_prefix_ci<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn generic_dispatch_is_offline_and_reports_unknown_phrases() {
+        let mut translator = TranslatorController::new();
+        assert!(translator
+            .lookup_or_translate("Good morning", Some("es"))
+            .unwrap()
+            .contains("Buenos"));
+        assert!(translator
+            .lookup_or_translate("totally unknown", Some("es"))
+            .unwrap_err()
+            .contains("offline"));
+    }
 
     #[test]
     fn offline_dictionary_is_sorted_rich_and_answers_under_5ms() {

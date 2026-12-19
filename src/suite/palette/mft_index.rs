@@ -31,20 +31,22 @@ use std::{
 use windows::{
     core::HSTRING,
     Win32::{
-        Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE},
+        Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE, WAIT_TIMEOUT},
         Storage::FileSystem::{
-            CreateFileW, ReadDirectoryChangesW, FILE_ACTION_ADDED, FILE_ACTION_MODIFIED,
-            FILE_ACTION_REMOVED, FILE_ACTION_RENAMED_NEW_NAME, FILE_ACTION_RENAMED_OLD_NAME,
-            FILE_ATTRIBUTE_DIRECTORY, FILE_FLAG_BACKUP_SEMANTICS, FILE_LIST_DIRECTORY,
-            FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME,
-            FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE, FILE_NOTIFY_INFORMATION,
-            FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+            CreateFileW, FindCloseChangeNotification, FindFirstChangeNotificationW,
+            ReadDirectoryChangesW, FILE_ACTION_ADDED, FILE_ACTION_MODIFIED, FILE_ACTION_REMOVED,
+            FILE_ACTION_RENAMED_NEW_NAME, FILE_ACTION_RENAMED_OLD_NAME, FILE_ATTRIBUTE_DIRECTORY,
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_LIST_DIRECTORY, FILE_NOTIFY_CHANGE_DIR_NAME,
+            FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE,
+            FILE_NOTIFY_INFORMATION, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+            OPEN_EXISTING,
         },
         System::{
             Ioctl::{
                 FSCTL_ENUM_USN_DATA, FSCTL_QUERY_USN_JOURNAL, FSCTL_READ_USN_JOURNAL,
                 MFT_ENUM_DATA_V0, READ_USN_JOURNAL_DATA_V0, USN_JOURNAL_DATA_V0, USN_RECORD_V2,
             },
+            Threading::WaitForSingleObject,
             IO::{CancelIoEx, DeviceIoControl},
         },
         UI::Shell::{FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads},
@@ -193,6 +195,7 @@ struct ArenaEntry {
 /// Compact trigram + prefix arena achieving `<0.4ms` fuzzy search across 100K+ entries.
 #[derive(Default)]
 pub struct FileIndex {
+    live: Option<LiveScan>,
     backend: IndexBackend,
     names_buf: Vec<u8>,
     lower_names_buf: Vec<u8>,
@@ -222,6 +225,7 @@ impl FileIndex {
             prefix1.push(Vec::new());
         }
         Self {
+            live: None,
             backend: IndexBackend::InMemory,
             names_buf: Vec::with_capacity(entry_capacity.saturating_mul(24)),
             lower_names_buf: Vec::with_capacity(entry_capacity.saturating_mul(24)),
@@ -239,6 +243,45 @@ impl FileIndex {
 
     pub fn backend(&self) -> IndexBackend {
         self.backend
+    }
+
+    /// Check notification objects without blocking the UI. Rebuild the same bounded
+    /// snapshot on a worker so directory renames, overflows and exclusions stay
+    /// consistent with startup. Replacing this index also drops its pending work.
+    pub(crate) fn poll_refresh(&mut self, bus: &SuiteBus) -> bool {
+        let Some(live) = &mut self.live else {
+            return false;
+        };
+        if let Some(worker) = &live.worker {
+            if worker.is_finished() {
+                if let Ok((index, _)) = live.worker.take().unwrap().join() {
+                    *self = index;
+                    return true;
+                }
+            }
+            return false;
+        }
+        // Coalesce bursts from builds and applications saving temporary files.
+        if live.started.elapsed().as_millis() < 1500 || !live.changed() {
+            return false;
+        }
+        let roots = live.roots.clone();
+        let depth = live.depth;
+        let cap = live.cap;
+        let stop = live.stop.clone();
+        let bus = bus.clone();
+        live.started = Instant::now();
+        live.worker = thread::Builder::new()
+            .name("glint-index-refresh".into())
+            .spawn(move || {
+                let result = scan_roots(&roots, depth, cap, &stop);
+                if !stop.load(Ordering::Relaxed) {
+                    bus.mark_dirty(DirtyFlags::COMMAND_PALETTE);
+                }
+                result
+            })
+            .ok();
+        false
     }
 
     pub fn set_backend(&mut self, backend: IndexBackend) {
@@ -1319,13 +1362,88 @@ struct ScannedRecord {
     modified_epoch_secs: u64,
 }
 
+// These handles must be closed with FindCloseChangeNotification. They are never
+// exposed to another owner and, unlike ReadDirectoryChangesW, have no pending
+// buffer or blocked reader that the UI thread would need to drain on disable.
+struct Notification(isize);
+
+impl Drop for Notification {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = FindCloseChangeNotification(HANDLE(self.0 as _));
+        }
+    }
+}
+
+struct LiveScan {
+    roots: Vec<PathBuf>,
+    depth: usize,
+    cap: usize,
+    changes: Vec<Notification>,
+    started: Instant,
+    stop: Arc<AtomicBool>,
+    worker: Option<JoinHandle<(FileIndex, IndexStats)>>,
+}
+
+impl LiveScan {
+    fn new(roots: &[PathBuf], depth: usize, cap: usize) -> Self {
+        let changes = roots
+            .iter()
+            .filter_map(|root| unsafe {
+                FindFirstChangeNotificationW(
+                    &HSTRING::from(root.as_os_str()),
+                    true,
+                    FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME,
+                )
+                .ok()
+                .map(|h| Notification(h.0 as isize))
+            })
+            .collect();
+        Self {
+            roots: roots.to_vec(),
+            depth,
+            cap,
+            changes,
+            started: Instant::now(),
+            stop: Arc::default(),
+            worker: None,
+        }
+    }
+
+    fn changed(&self) -> bool {
+        // Some redirected folders do not support change notifications.
+        (self.changes.len() < self.roots.len() && self.started.elapsed().as_secs() >= 60)
+            || self
+                .changes
+                .iter()
+                .any(|n| unsafe { WaitForSingleObject(HANDLE(n.0 as _), 0) != WAIT_TIMEOUT })
+    }
+}
+
+impl Drop for LiveScan {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
 /// Parallel multi-threaded directory walker for fast non-elevated indexing.
 pub fn scan_directories_parallel(
     roots: &[PathBuf],
     max_depth: usize,
     max_entries: usize,
 ) -> (FileIndex, IndexStats) {
+    scan_roots(roots, max_depth, max_entries, &AtomicBool::new(false))
+}
+
+fn scan_roots(
+    roots: &[PathBuf],
+    max_depth: usize,
+    max_entries: usize,
+    stop: &AtomicBool,
+) -> (FileIndex, IndexStats) {
     let start = Instant::now();
+    // Arm before enumerating so a change during the initial scan isn't lost.
+    let live = LiveScan::new(roots, max_depth, max_entries);
     let per_root_cap = if roots.is_empty() {
         0
     } else {
@@ -1339,7 +1457,7 @@ pub fn scan_directories_parallel(
             .map(|root| {
                 scope.spawn(move || {
                     let mut out = Vec::with_capacity(512);
-                    walk_dir_iterative(root, max_depth, per_root_cap, &mut out);
+                    walk_dir_iterative(root, max_depth, per_root_cap, &mut out, stop);
                     out
                 })
             })
@@ -1352,10 +1470,11 @@ pub fn scan_directories_parallel(
 
     let total: usize = batches.iter().map(Vec::len).sum();
     let mut index = FileIndex::with_capacity(total.min(max_entries));
+    index.live = Some(live);
     index.set_backend(IndexBackend::DirectoryScanFallback);
     'outer: for batch in batches {
         for rec in batch {
-            if index.len() >= max_entries {
+            if index.len() >= max_entries || stop.load(Ordering::Relaxed) {
                 break 'outer;
             }
             index.upsert_path(
@@ -1374,17 +1493,23 @@ pub fn scan_directories_parallel(
     (index, stats)
 }
 
-fn walk_dir_iterative(root: &Path, max_depth: usize, cap: usize, out: &mut Vec<ScannedRecord>) {
+fn walk_dir_iterative(
+    root: &Path,
+    max_depth: usize,
+    cap: usize,
+    out: &mut Vec<ScannedRecord>,
+    stop: &AtomicBool,
+) {
     let mut stack: Vec<(PathBuf, usize)> = vec![(root.to_path_buf(), 0)];
     while let Some((dir, depth)) = stack.pop() {
-        if out.len() >= cap {
+        if out.len() >= cap || stop.load(Ordering::Relaxed) {
             break;
         }
         let Ok(entries) = fs::read_dir(&dir) else {
             continue;
         };
         for entry in entries.flatten() {
-            if out.len() >= cap {
+            if out.len() >= cap || stop.load(Ordering::Relaxed) {
                 break;
             }
             let path = entry.path();
@@ -1789,15 +1914,31 @@ mod tests {
         fs::write(root.join("alpha_notes.txt"), b"hello").unwrap();
         fs::write(root.join("sub").join("budget_2026.csv"), b"1,2,3").unwrap();
 
-        let (idx, stats) = scan_directories_parallel(std::slice::from_ref(&root), 4, 1000);
+        let (mut idx, stats) = scan_directories_parallel(std::slice::from_ref(&root), 4, 1000);
         assert_eq!(stats.backend, IndexBackend::DirectoryScanFallback);
         assert!(idx.len() >= 3);
         let hits = idx.search("budget_2026", 5);
         assert_eq!(hits[0].name, "budget_2026.csv");
 
+        // Exercise the same non-blocking, bounded refresh used by the native
+        // panel, including a directory rename that changes all descendant paths.
+        let bus = SuiteBus::new();
+        fs::rename(root.join("sub"), root.join("renamed")).unwrap();
+        fs::rename(root.join("alpha_notes.txt"), root.join("launch.txt")).unwrap();
+        idx.live.as_mut().unwrap().started -= std::time::Duration::from_secs(2);
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        while !idx.poll_refresh(&bus) {
+            assert!(Instant::now() < deadline, "file index refresh timed out");
+            thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(idx.search("launch", 5)[0].name, "launch.txt");
+        assert!(idx.search("alpha_notes", 5).is_empty());
+        assert!(idx.search("budget_2026", 5)[0]
+            .parent_dir
+            .ends_with("renamed"));
+
         // Verify ReadDirectoryChangesW watcher starts and detects a real file creation cleanly.
         let shared = Arc::new(RwLock::new(idx));
-        let bus = SuiteBus::new();
         let watcher = DirectoryWatcherHandle::start(
             vec![root.clone()],
             Arc::clone(&shared),
@@ -1819,6 +1960,7 @@ mod tests {
             thread::sleep(std::time::Duration::from_millis(20));
         }
         watcher.stop();
+        drop(shared);
         let _ = fs::remove_dir_all(&root);
         assert!(
             found,

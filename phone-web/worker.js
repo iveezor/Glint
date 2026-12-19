@@ -11,6 +11,7 @@ let key, client, device, ws, aad, tx, rx, approved=false, online=false, ended=fa
 let retryAt=0, attempts=0, generation=0, watchdog, retryTimer=null, lastRx=0;
 let chunk=262144, credit=3145728;
 let job=null;
+let textEnabled=false;
 const jobs=[];
 const completedDownloads=new Map();
 
@@ -49,6 +50,7 @@ function lost(s) {
   generation++;
   ws=null;
   online=false;
+  textEnabled=false;
   aad=null;
   if(!retryAt)retryAt=Date.now();
   if(Date.now()-retryAt > (approved?82000:14000)){
@@ -103,6 +105,7 @@ function control(p) {
       notify('pair',{code:p.code});return;
     case 'ready':
       started();
+      textEnabled=false;
       approved=true;
       chunk=Math.min(262144,p.chunk);
       credit=Math.min(4194304,p.window);
@@ -118,6 +121,11 @@ function control(p) {
       if(job)request(job);else next();
       return;
     case 'list': notify('list',{files:p.files});return;
+    case 'bridge':
+      textEnabled=approved&&p.enabled===true;
+      notify('bridge',{enabled:textEnabled});return;
+    case 'clip':if(textEnabled)notify('clip',{text:p.text});return;
+    case 'clipstatus':if(textEnabled)notify('clipstatus',{message:p.message});return;
     case 'end':end(p.message);return;
     case 'pong':return;
   }
@@ -248,6 +256,10 @@ onmessage=({data:p})=>{
     }else if(p.op==='resume'){
       if(!ws&&!ended&&key){clearTimeout(retryTimer);retryTimer=null;connect();}
       else if(online&&approved&&ws?.readyState===1)send('ping');
+    }else if(p.op==='clip'&&approved&&online&&textEnabled){
+      if(!send('clip',{text:p.text}))notify('clipstatus',{message:'Connection interrupted.'});
+    }else if(p.op==='revoke'&&approved&&online){
+      textEnabled=false;send('revoke');
     }else if(p.op==='upload'&&approved){
       for(const file of p.files){
         const id=(new DataView(rand(4).buffer).getUint32(0)|0x80000000)>>>0;

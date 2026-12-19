@@ -389,6 +389,7 @@ pub fn probe_hardware_privacy() -> HardwarePrivacySnapshot {
 /// `SuiteEvent::PrivacyStateChanged` onto `SuiteBus` and updates `SuiteHub`.
 pub struct PrivacyRegistryWatcher {
     stop_flag: Arc<AtomicBool>,
+    monitoring_both: Arc<AtomicBool>,
     // Owned by the watcher struct and dropped ONLY after `join` completes, guaranteeing
     // the event handle remains valid for both the watcher thread and `SetEvent`.
     stop_event: OwnedHandle,
@@ -411,19 +412,34 @@ impl PrivacyRegistryWatcher {
 
         let thread_stop = Arc::clone(&stop_flag);
         let thread_latest = Arc::clone(&latest);
+        let monitoring_both = Arc::new(AtomicBool::new(false));
+        let armed = Arc::clone(&monitoring_both);
         let join = thread::Builder::new()
             .name("glint-privacy-guard".into())
             .spawn(move || {
                 let stop_handle = HANDLE(stop_event_raw as *mut core::ffi::c_void);
-                watch_privacy_registry_loop(stop_handle, &thread_stop, &thread_latest, &bus, &hub);
+                watch_privacy_registry_loop(
+                    stop_handle,
+                    &thread_stop,
+                    &thread_latest,
+                    &bus,
+                    &hub,
+                    &armed,
+                );
+                armed.store(false, Ordering::Release);
             })?;
 
         Ok(Self {
             stop_flag,
+            monitoring_both,
             stop_event,
             latest,
             join: Some(join),
         })
+    }
+
+    pub fn is_monitoring_both(&self) -> bool {
+        self.monitoring_both.load(Ordering::Acquire)
     }
 
     pub fn latest_snapshot(&self) -> HardwarePrivacySnapshot {
@@ -467,6 +483,7 @@ fn watch_privacy_registry_loop(
     latest: &Mutex<HardwarePrivacySnapshot>,
     bus: &SuiteBus,
     hub: &SuiteHub,
+    armed: &AtomicBool,
 ) {
     let mic_key = OwnedHKey::open(HKEY_CURRENT_USER, CONSENT_MIC_SUBKEY, KEY_READ | KEY_NOTIFY);
     let cam_key = OwnedHKey::open(HKEY_CURRENT_USER, CONSENT_CAM_SUBKEY, KEY_READ | KEY_NOTIFY);
@@ -497,24 +514,15 @@ fn watch_privacy_registry_loop(
         }
     });
 
+    if handles.len() != 3 {
+        // Missing consent keys or denied registration. The runtime can still
+        // refresh both sensors at its ordinary background poll cadence.
+        return;
+    }
+    armed.store(true, Ordering::Release);
     while !stop.load(Ordering::Acquire) {
-        let wait = unsafe { WaitForMultipleObjects(&handles, false, INFINITE) };
-        if stop.load(Ordering::Acquire) || wait == WAIT_OBJECT_0 {
-            break;
-        }
-        let fired = wait.0.wrapping_sub(WAIT_OBJECT_0.0) as usize;
-        if Some(fired) == mic_idx {
-            if let Some(k) = &mic_key {
-                let _ = arm_registry_watch(k.raw(), mic_event.raw());
-            }
-        } else if Some(fired) == cam_idx {
-            if let Some(k) = &cam_key {
-                let _ = arm_registry_watch(k.raw(), cam_event.raw());
-            }
-        } else {
-            break;
-        }
-
+        // Scan after arming, including on startup, so transitions between the
+        // initial snapshot and RegNotifyChangeKeyValue are not lost.
         let snap = probe_hardware_privacy();
         let changed = match latest.lock() {
             Ok(mut guard) if *guard != snap => {
@@ -531,6 +539,25 @@ fn watch_privacy_registry_loop(
                 cam_active: snap.cam_active,
                 app_name,
             });
+        }
+        let wait = unsafe { WaitForMultipleObjects(&handles, false, INFINITE) };
+        if stop.load(Ordering::Acquire) || wait == WAIT_OBJECT_0 {
+            break;
+        }
+        let fired = wait.0.wrapping_sub(WAIT_OBJECT_0.0) as usize;
+        let rearmed = if Some(fired) == mic_idx {
+            mic_key
+                .as_ref()
+                .is_some_and(|k| arm_registry_watch(k.raw(), mic_event.raw()))
+        } else if Some(fired) == cam_idx {
+            cam_key
+                .as_ref()
+                .is_some_and(|k| arm_registry_watch(k.raw(), cam_event.raw()))
+        } else {
+            false
+        };
+        if !rearmed {
+            break;
         }
     }
 }
@@ -862,6 +889,13 @@ impl LiveActivityEngine {
         self.enabled = enabled;
         if !enabled {
             self.expanded = false;
+            self.activities.clear();
+            self.privacy = HardwarePrivacySnapshot::default();
+            self.recording = None;
+            self.meeting = None;
+            self.media = None;
+            self.last_joined_meeting_url = None;
+            self.set_peripheral_flags(false, false);
         }
     }
 
@@ -894,6 +928,14 @@ impl LiveActivityEngine {
 
     pub fn is_mic_muted(&self) -> bool {
         self.mic_muted
+    }
+
+    /// Observe external mute changes without writing to the audio endpoint.
+    pub fn refresh_mute(&mut self) -> Result<bool, String> {
+        let muted = self.mic_backend.is_muted()?;
+        let changed = self.mic_muted != muted;
+        self.mic_muted = muted;
+        Ok(changed)
     }
 
     /// Executes 1-click Hardware Mic Mute toggle through the wired `MicMuteBackend`.
@@ -953,6 +995,9 @@ impl LiveActivityEngine {
         frame: LiveActivityFrame,
         now_ms: u64,
     ) -> Option<LiveActivityFrame> {
+        if !self.enabled {
+            return None;
+        }
         let clean = frame.sanitized();
         if clean.id.is_empty() || clean.title.is_empty() {
             return None;
@@ -1011,6 +1056,10 @@ impl LiveActivityEngine {
         self.activities.remove(id).is_some()
     }
 
+    pub(crate) fn clear_external(&mut self) {
+        self.activities.retain(|id, _| !id.starts_with("ipc:"));
+    }
+
     pub fn activity_count(&self) -> usize {
         self.activities.len()
     }
@@ -1034,16 +1083,23 @@ impl LiveActivityEngine {
 
     /// Ingests queued `SuiteEvent` messages drained from `SuiteBus` (including `NamedPipeServer` frames).
     pub fn ingest_events(&mut self, events: &[SuiteEvent], now_ms: u64) -> usize {
+        if !self.enabled {
+            return 0;
+        }
         let mut applied = 0usize;
         for ev in events {
             match ev {
                 SuiteEvent::LiveActivity(frame) => {
-                    if self.push_activity(frame.clone(), now_ms).is_some() {
+                    // The pipe owns a separate namespace. A client cannot
+                    // replace or dismiss an internal power/eye-care reminder.
+                    let mut external = frame.clone();
+                    external.id = format!("ipc:{}", frame.id);
+                    if self.push_activity(external, now_ms).is_some() {
                         applied += 1;
                     }
                 }
                 SuiteEvent::LiveActivityCleared(id) => {
-                    if self.clear_activity(id) {
+                    if self.clear_activity(&format!("ipc:{id}")) {
                         applied += 1;
                     }
                 }
@@ -1118,7 +1174,7 @@ impl LiveActivityEngine {
                 accent_argb: ACCENT_GLACIER_BLUE,
                 primary_action: None,
                 secondary_action: None,
-                dots,
+                dots: PillPeripheralDots::default(),
                 queued_activity_count: 0,
                 expanded: false,
                 throughput_sparkline: Vec::new(),
@@ -1515,6 +1571,41 @@ mod tests {
         let pruned = engine.prune_expired(125_000);
         assert_eq!(pruned, vec!["ci-42".to_owned()]);
         assert_eq!(engine.current_view().layer, PillLayer::Media);
+    }
+
+    #[test]
+    fn external_clear_cannot_dismiss_local_reminders_and_disable_clears_state() {
+        let mut engine = LiveActivityEngine::default();
+        engine.push_activity(
+            LiveActivityFrame {
+                id: "power-schedule".into(),
+                title: "Sleep timer".into(),
+                subtitle: None,
+                progress: None,
+                priority: 65,
+                accent_argb: None,
+                expires_in_secs: Some(60),
+            },
+            100,
+        );
+        engine.ingest_events(
+            &[SuiteEvent::LiveActivityCleared("power-schedule".into())],
+            200,
+        );
+        assert_eq!(engine.current_view().title, "Sleep timer");
+        engine.ingest_events(
+            &[SuiteEvent::PrivacyStateChanged {
+                mic_active: true,
+                cam_active: false,
+                app_name: None,
+            }],
+            300,
+        );
+        assert_eq!(engine.current_view().layer, PillLayer::PrivacyGuard);
+        engine.set_enabled(false);
+        assert_eq!(engine.current_view().dots, PillPeripheralDots::default());
+        engine.set_enabled(true);
+        assert_eq!(engine.current_view().layer, PillLayer::Idle);
     }
 
     #[test]

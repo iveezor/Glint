@@ -46,6 +46,13 @@ small {display:block;color:var(--muted);font-size:13px;line-height:1.45;margin-t
 #send strong {font-size:18px}
 #send small {color:#284461;margin-top:3px;font-size:14px}
 .plus {margin-left:auto;width:22px}
+#photo {width:100%;gap:8px;margin-top:12px}
+.clip {padding:16px;font-size:14px}
+.clip textarea {display:block;resize:vertical;border-radius:12px;border:1px solid #ffffff26;background:#080f1b;color:inherit;width:100%;margin:10px 0;font:inherit;font-size:16px;padding:10px}
+.clip .quiet {display:inline-flex;color:var(--blue)}
+#received-text {margin-top:16px;border-top:1px solid #ffffff1a;padding-top:16px}
+#dismiss-text {margin-left:12px}
+#clipstatus:not(:empty) {margin-top:12px}
 #empty,.stack {background:var(--tile);border-radius:21px;border:1px solid var(--edge);overflow:hidden}
 #empty {padding:23px 20px;gap:17px;align-items:flex-start}
 #empty p {font-size:14px;margin-top:6px;max-width:285px}

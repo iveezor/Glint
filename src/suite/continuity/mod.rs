@@ -166,17 +166,35 @@ impl ContinuityDomain {
     /// (Phone OTP / Universal Clipboard, File Transfer progress, Startup Watchdog alert).
     pub fn active_live_activities(&self) -> Vec<LiveActivityFrame> {
         let mut frames = Vec::new();
-        if let Some(otp) = self.phone_bridge.active_otp_pill() {
-            frames.push(otp.to_live_activity());
+        if self.is_feature_enabled(FeatureId::F12PhoneBridge) {
+            if let Some(otp) = self.phone_bridge.active_otp_pill() {
+                let mut frame = otp.to_live_activity();
+                frame.title = "Verification code available".into();
+                frame.subtitle = None;
+                frames.push(frame);
+            }
+            if let Some(clip) = self.phone_bridge.active_clipboard_pill() {
+                let mut frame = clip.clone();
+                frame.subtitle = None;
+                frames.push(frame);
+            }
         }
-        if let Some(clip) = self.phone_bridge.active_clipboard_pill() {
-            frames.push(clip.clone());
+        if self.is_feature_enabled(FeatureId::F33TransferInterceptor) {
+            if let Some(xfer) = self.copy_monitor.public_activity(now_epoch_ms()) {
+                frames.push(xfer);
+            }
         }
-        if let Some(xfer) = self.copy_monitor.project_live_activity() {
-            frames.push(xfer);
-        }
-        if let Some(alert) = self.startup_audit.latest_pending_alert_pill() {
-            frames.push(alert);
+        if self.is_feature_enabled(FeatureId::F34SmartStartAuditor) {
+            if let Some(alert) = self.startup_audit.alerts().iter().rev().find(|a| {
+                a.decision == startup_audit::WatchdogDecision::Pending
+                    && now_epoch_ms().saturating_sub(a.detected_at_ms) < 20_000
+            }) {
+                let mut frame = alert.to_live_activity();
+                frame.id = "glint-startup-alert".into();
+                frame.title = "New startup entry detected".into();
+                frame.subtitle = Some("Review in Startup Auditor".into());
+                frames.push(frame);
+            }
         }
         frames.sort_by(|a, b| b.priority.cmp(&a.priority).then_with(|| a.id.cmp(&b.id)));
         frames
@@ -228,6 +246,9 @@ impl ContinuityDomain {
                     Ok(_) => ActionOutcome::handled(feature, "copied paths", DirtyFlags::POCKET),
                     Err(e) => ActionOutcome::rejected(feature, e),
                 },
+                "send_to_phone" if self.execute_win32 => ActionOutcome::rejected(
+                    feature, "Review the selected files and confirm sharing in Glint Pocket."
+                ),
                 "send_to_phone" => match self.pocket.execute_action(
                     pocket::PocketActionKind::SendToPhone,
                     None,
@@ -401,13 +422,16 @@ impl ContinuityDomain {
             },
             FeatureId::F12PhoneBridge => match cmd.as_str() {
                 "copy_otp" => match self.phone_bridge.copy_active_otp(self.execute_win32) {
-                    Ok(code) => ActionOutcome::handled(
+                    Ok(_) => ActionOutcome::handled(
                         feature,
-                        format!("copied 2FA code {code}"),
+                        "Copied verification code",
                         DirtyFlags::CLIPBOARD | DirtyFlags::CENTER_PILL,
                     ),
                     Err(e) => ActionOutcome::rejected(feature, e),
                 },
+                "push_clipboard" if self.execute_win32 => ActionOutcome::rejected(
+                    feature, "Approve text sharing in Phone Bridge first."
+                ),
                 "push_clipboard" => {
                     let Some(text) = payload.filter(|s| !s.is_empty()) else {
                         return ActionOutcome::rejected(feature, "missing clipboard text payload");
@@ -534,6 +558,9 @@ impl ContinuityDomain {
                         DirtyFlags::SUITE_CONFIG | DirtyFlags::CENTER_PILL,
                     )
                 }
+                "set_state" | "block_alert" if self.execute_win32 => ActionOutcome::rejected(
+                    feature, "Review and confirm this change in Startup Auditor."
+                ),
                 "set_state" => {
                     let Some(raw) = payload else {
                         return ActionOutcome::rejected(
@@ -595,6 +622,9 @@ impl ContinuityDomain {
                         DirtyFlags::SUITE_CONFIG,
                     )
                 }
+                "recycle_leftovers" if self.execute_win32 => ActionOutcome::rejected(
+                    feature, "Review possible data folders in App Uninstaller. Automatic removal is unavailable."
+                ),
                 "recycle_leftovers" => match self
                     .app_cleaner
                     .recycle_selected_leftovers(self.execute_win32)
@@ -740,6 +770,10 @@ impl FeatureRuntime for ContinuityDomain {
                     Err(e) => ActionOutcome::rejected(FeatureId::F10QuickLook, e.to_string()),
                 }
             }
+            SuiteAction::PhoneSyncClipboard if self.execute_win32 => ActionOutcome::rejected(
+                FeatureId::F12PhoneBridge,
+                "Use Phone Bridge to approve a one-time clipboard transfer.",
+            ),
             SuiteAction::PhoneSyncClipboard => ActionOutcome::handled(
                 FeatureId::F12PhoneBridge,
                 format!(
@@ -748,6 +782,12 @@ impl FeatureRuntime for ContinuityDomain {
                 ),
                 DirtyFlags::CENTER_PILL | DirtyFlags::CLIPBOARD,
             ),
+            SuiteAction::PhoneStartContinuityCamera if self.execute_win32 => {
+                ActionOutcome::rejected(
+                    FeatureId::F12PhoneBridge,
+                    "Choose Take a photo on the approved phone.",
+                )
+            }
             SuiteAction::PhoneStartContinuityCamera => {
                 let (_, pill) = self.phone_bridge.start_continuity_camera(
                     phone_bridge_v2::ContinuityCameraMode::DocumentScan,
@@ -1473,6 +1513,58 @@ mod tests {
     // ------------------------------------------------------------------------
     // #33 Copy & Download Progress Monitor: Velocity, ETA, Completion & UIA Parser
     // ------------------------------------------------------------------------
+
+    #[test]
+    fn transfer_history_requires_completion_evidence_and_hides_private_paths() {
+        use copy_monitor::{parse_explorer_status_texts, CopyMonitor, TransferState};
+        let mut monitor = CopyMonitor::with_downloads_dir(PathBuf::new());
+        let sample = |percent: f64, title: &str| {
+            parse_explorer_status_texts(
+                15,
+                title,
+                &["Copying secret.pdf from Private to Archive".into()],
+                Some(percent),
+                1_000,
+            )
+            .unwrap()
+        };
+        monitor.merge_explorer_snapshot(vec![sample(97., "97% complete")], 1_000);
+        let pill = monitor.public_activity(1_100).unwrap();
+        assert_eq!(pill.title, "Copying files");
+        assert!(pill.subtitle.is_none());
+        monitor.merge_explorer_snapshot(Vec::new(), 2_000);
+        assert!(monitor.completed_transfers().is_empty());
+        assert_eq!(monitor.ended_transfers()[0].state, TransferState::Ended);
+        assert!(monitor.public_activity(2_000).is_none());
+        monitor.merge_explorer_snapshot(vec![sample(99., "Cancelling")], 3_000);
+        monitor.merge_explorer_snapshot(Vec::new(), 4_000);
+        assert_eq!(monitor.ended_transfers()[0].state, TransferState::Cancelled);
+        monitor.merge_explorer_snapshot(vec![sample(100., "100% complete")], 5_000);
+        monitor.merge_explorer_snapshot(Vec::new(), 6_000);
+        assert_eq!(monitor.completed_transfers().len(), 1);
+        assert!(monitor.latest_completed().unwrap().target_path.is_none());
+        assert!(monitor.public_activity(6_100).is_some());
+        assert!(monitor.public_activity(14_000).is_none());
+    }
+
+    #[test]
+    fn removed_partial_does_not_claim_an_existing_target() {
+        let dir = unique_temp_dir("transfer-existing");
+        let mut monitor = copy_monitor::CopyMonitor::with_downloads_dir(dir.clone());
+        let partial = dir.join("duplicate.txt.part");
+        let original = dir.join("duplicate.txt");
+        fs::write(&original, b"original").unwrap();
+        fs::write(&partial, b"new").unwrap();
+        fs::write(dir.join(".glint-test.part"), b"internal").unwrap();
+        monitor.poll_downloads_dir(1_000);
+        assert_eq!(monitor.active_transfers().len(), 1);
+        fs::remove_file(partial).unwrap();
+        assert!(monitor.poll_downloads_dir(2_000).is_empty());
+        assert!(monitor.active_transfers().is_empty());
+        assert_eq!(monitor.ended_transfers().len(), 1);
+        assert_eq!(fs::read(original).unwrap(), b"original");
+        let _ = fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn copy_monitor_velocity_eta_completion_and_explorer_status_parsing() {

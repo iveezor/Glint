@@ -76,6 +76,7 @@ pub enum TransferState {
     Paused,
     Completed,
     Cancelled,
+    Ended,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -313,6 +314,12 @@ pub fn parse_explorer_status_texts(
     let title_lower = title.to_ascii_lowercase();
     let combined = format!("{title} {}", texts.join(" "));
     let combined_lower = combined.to_ascii_lowercase();
+    if ["deleting", "recycling", "renaming"]
+        .iter()
+        .any(|s| combined_lower.contains(s))
+    {
+        return None;
+    }
 
     let source = if combined_lower.contains("moving") || title_lower.contains("move") {
         TransferSource::ExplorerMove
@@ -326,7 +333,7 @@ pub fn parse_explorer_status_texts(
     };
 
     let progress = progress_pct_0_100
-        .filter(|v| v.is_finite())
+        .filter(|v| (0.0..=100.0).contains(v))
         .map(|v| (v / 100.0).clamp(0.0, 1.0) as f32)
         .or_else(|| parse_percent_from_text(&combined));
 
@@ -369,7 +376,11 @@ pub fn parse_explorer_status_texts(
     Some(TransferItem {
         id: format!("explorer-{window_id:x}"),
         source,
-        state: if progress.is_some_and(|p| p >= 0.999) {
+        state: if combined_lower.contains("canceling") || combined_lower.contains("cancelling") {
+            TransferState::Cancelled
+        } else if combined_lower.contains("paused") {
+            TransferState::Paused
+        } else if progress == Some(1.0) {
             TransferState::Completed
         } else {
             TransferState::InProgress
@@ -377,7 +388,9 @@ pub fn parse_explorer_status_texts(
         title: title.trim().to_owned(),
         file_name,
         partial_path: None,
-        target_path: destination_label.as_ref().map(PathBuf::from),
+        // UI Automation labels may be truncated or localized. Never turn
+        // arbitrary window text into a file or shell action.
+        target_path: None,
         source_label,
         destination_label,
         bytes_transferred: 0,
@@ -509,7 +522,11 @@ pub fn poll_explorer_transfers_win32(now_ms: u64) -> Vec<TransferItem> {
                 if let Ok(pat_unk) = unsafe { bar.GetCurrentPattern(UIA_RangeValuePatternId) } {
                     if let Ok(range) = pat_unk.cast::<IUIAutomationRangeValuePattern>() {
                         if let Ok(val) = unsafe { range.CurrentValue() } {
-                            progress_pct = Some(val);
+                            let min = unsafe { range.CurrentMinimum() }.unwrap_or(0.);
+                            let max = unsafe { range.CurrentMaximum() }.unwrap_or(100.);
+                            if max > min {
+                                progress_pct = Some(100. * (val - min) / (max - min));
+                            }
                         }
                     }
                 }
@@ -626,6 +643,9 @@ pub struct CopyMonitor {
     active_downloads: BTreeMap<String, TransferItem>,
     active_explorer: BTreeMap<String, TransferItem>,
     completed: VecDeque<TransferItem>,
+    ended: VecDeque<TransferItem>,
+    existing_targets: HashSet<String>,
+    pub(crate) downloads_unavailable: bool,
 }
 
 impl Default for CopyMonitor {
@@ -642,6 +662,9 @@ impl CopyMonitor {
             active_downloads: BTreeMap::new(),
             active_explorer: BTreeMap::new(),
             completed: VecDeque::with_capacity(MAX_COMPLETED_HISTORY),
+            ended: VecDeque::new(),
+            existing_targets: HashSet::new(),
+            downloads_unavailable: false,
         }
     }
 
@@ -666,6 +689,20 @@ impl CopyMonitor {
 
     pub fn latest_completed(&self) -> Option<&TransferItem> {
         self.completed.front()
+    }
+
+    pub(crate) fn ended_transfers(&self) -> &VecDeque<TransferItem> {
+        &self.ended
+    }
+
+    // A vanished window or partial is not proof of successful delivery.
+    fn ended(&mut self, mut item: TransferItem, now_ms: u64) {
+        if item.state != TransferState::Cancelled {
+            item.state = TransferState::Ended;
+        }
+        item.last_updated_ms = now_ms;
+        self.ended.push_front(item);
+        self.ended.truncate(MAX_COMPLETED_HISTORY);
     }
 
     /// Manually feeds or updates a browser download sample (also called automatically by
@@ -751,25 +788,58 @@ impl CopyMonitor {
     /// to `TransferState::Completed`. Returns newly completed transfers from this poll.
     pub fn poll_downloads_dir(&mut self, now_ms: u64) -> Vec<TransferItem> {
         let Ok(entries) = fs::read_dir(&self.downloads_dir) else {
+            self.downloads_unavailable = true;
             return Vec::new();
         };
+        self.downloads_unavailable = false;
         let mut seen_keys = HashSet::new();
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if !is_partial_download_path(&path) {
-                continue;
-            }
-            let Ok(meta) = entry.metadata() else {
+        for entry in entries {
+            let Ok(entry) = entry else {
+                self.downloads_unavailable = true;
                 continue;
             };
-            if !meta.is_file() {
+            let path = entry.path();
+            if !is_partial_download_path(&path)
+                || entry.file_name().to_string_lossy().starts_with(".glint-")
+            {
                 continue;
             }
             let key = path.to_string_lossy().to_ascii_lowercase();
+            let Ok(meta) = entry.metadata() else {
+                seen_keys.insert(key);
+                continue;
+            };
+            if !meta.is_file() || meta.is_symlink() {
+                continue;
+            }
+            // Ignore old leftovers until their next write. Keep manual
+            // samples deterministic when fed an artificial clock.
+            let modified = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_millis() as u64);
+            if modified.is_some_and(|m| now_ms.saturating_sub(m) > 120_000)
+                && self
+                    .active_downloads
+                    .get(&key)
+                    .is_none_or(|prev| prev.bytes_transferred == meta.len())
+            {
+                continue;
+            }
+            if !self.active_downloads.contains_key(&key)
+                && resolve_final_download_path(&path)
+                    .is_some_and(|p| p.try_exists().unwrap_or(true))
+            {
+                self.existing_targets.insert(key.clone());
+            }
             seen_keys.insert(key);
             self.record_download_sample(&path, meta.len(), None, now_ms);
         }
 
+        if self.downloads_unavailable {
+            return Vec::new();
+        }
         // Detect finished downloads (partial disappeared & final sibling file now exists).
         let vanished: Vec<String> = self
             .active_downloads
@@ -780,9 +850,10 @@ impl CopyMonitor {
         let mut newly_completed = Vec::new();
         for key in vanished {
             if let Some(mut item) = self.active_downloads.remove(&key) {
+                let existing = self.existing_targets.remove(&key);
                 if let Some(final_path) = item.target_path.as_ref() {
-                    if let Ok(meta) = fs::metadata(final_path) {
-                        if meta.is_file() {
+                    if let Ok(meta) = fs::symlink_metadata(final_path) {
+                        if !existing && meta.is_file() && meta.len() >= item.bytes_transferred {
                             item.state = TransferState::Completed;
                             item.bytes_transferred = meta.len();
                             item.total_bytes = Some(meta.len());
@@ -795,9 +866,11 @@ impl CopyMonitor {
                             }
                             self.completed.push_front(item.clone());
                             newly_completed.push(item);
+                            continue;
                         }
                     }
                 }
+                self.ended(item, now_ms);
             }
         }
         newly_completed
@@ -836,14 +909,15 @@ impl CopyMonitor {
             .collect();
         for id in gone {
             if let Some(mut item) = self.active_explorer.remove(&id) {
-                if item.progress.is_some_and(|p| p >= 0.90) {
-                    item.state = TransferState::Completed;
+                if item.state == TransferState::Completed {
                     item.progress = Some(1.0);
                     item.completed_at_ms = Some(now_ms);
                     if self.completed.len() >= MAX_COMPLETED_HISTORY {
                         self.completed.pop_back();
                     }
                     self.completed.push_front(item);
+                } else {
+                    self.ended(item, now_ms);
                 }
             }
         }
@@ -862,6 +936,42 @@ impl CopyMonitor {
         self.completed.front().map(TransferItem::to_live_activity)
     }
 
+    /// Use one stable, anonymous pill slot. Keep filenames and paths in
+    /// the opt-in detail view and never re-publish old completions.
+    pub(crate) fn public_activity(&self, now_ms: u64) -> Option<LiveActivityFrame> {
+        let item = self
+            .active_explorer
+            .values()
+            .next()
+            .or_else(|| self.active_downloads.values().next())
+            .or_else(|| {
+                self.latest_completed().filter(|t| {
+                    t.completed_at_ms
+                        .is_some_and(|time| now_ms.saturating_sub(time) < 8_000)
+                })
+            })?;
+        let title = match item.state {
+            TransferState::Completed => "Transfer complete",
+            TransferState::Paused => "Transfer paused",
+            TransferState::Cancelled => "Cancelling transfer",
+            _ => match item.source {
+                TransferSource::ExplorerMove => "Moving files",
+                TransferSource::ExplorerCopy => "Copying files",
+                TransferSource::BrowserDownload => "Downloading",
+            },
+        };
+        let mut frame = item.to_live_activity();
+        frame.id = "glint-transfer".into();
+        frame.title = title.into();
+        frame.subtitle = if item.bytes_per_sec > 0. && item.state == TransferState::InProgress {
+            Some(format_rate(item.bytes_per_sec))
+        } else {
+            None
+        };
+        frame.expires_in_secs = Some(5);
+        Some(frame)
+    }
+
     pub fn layout(&self, metrics: &ResponsiveMetrics) -> TransferHudLayout {
         TransferHudLayout::compute(metrics)
     }
@@ -870,10 +980,12 @@ impl CopyMonitor {
         let active_n = self.active_explorer.len() + self.active_downloads.len();
         if active_n > 0 {
             format!("{active_n} active transfer(s)")
-        } else if let Some(done) = self.completed.front() {
-            format!("Last completed: {}", done.file_name)
+        } else if self.downloads_unavailable {
+            "Downloads unavailable".into()
+        } else if !self.completed.is_empty() {
+            format!("{} recent completion(s)", self.completed.len())
         } else {
-            format!("Watching {}", self.downloads_dir.display())
+            "Explorer and Downloads".into()
         }
     }
 }

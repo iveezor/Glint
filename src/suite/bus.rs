@@ -9,13 +9,15 @@
 use crate::suite::{FeatureId, SuiteAction};
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::BTreeMap,
     io,
+    os::windows::io::AsRawHandle,
     sync::{
         atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering},
         mpsc, Arc, Mutex, RwLock,
     },
     thread::{self, JoinHandle},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use windows::{
     core::HSTRING,
@@ -24,14 +26,25 @@ use windows::{
             CloseHandle, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, HANDLE, HWND, INVALID_HANDLE_VALUE,
             LPARAM, WPARAM,
         },
-        Storage::FileSystem::{
-            CreateFileW, FlushFileBuffers, ReadFile, WriteFile, FILE_ATTRIBUTE_NORMAL,
-            FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_NONE, OPEN_EXISTING,
-            PIPE_ACCESS_DUPLEX,
+        Security::{
+            AddAccessAllowedAce, GetTokenInformation, InitializeAcl, InitializeSecurityDescriptor,
+            SetSecurityDescriptorDacl, TokenUser, ACL_REVISION, PSECURITY_DESCRIPTOR,
+            SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR, TOKEN_QUERY, TOKEN_USER,
         },
-        System::Pipes::{
-            ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, WaitNamedPipeW,
-            PIPE_READMODE_BYTE, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
+        Storage::FileSystem::{
+            CreateFileW, ReadFile, WriteFile, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_FIRST_PIPE_INSTANCE,
+            FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_NONE, OPEN_EXISTING,
+            PIPE_ACCESS_DUPLEX, SECURITY_ANONYMOUS, SECURITY_SQOS_PRESENT,
+        },
+        System::{
+            Pipes::{
+                ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PeekNamedPipe,
+                WaitNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE,
+                PIPE_WAIT,
+            },
+            SystemServices::SECURITY_DESCRIPTOR_REVISION,
+            Threading::{GetCurrentProcess, OpenProcessToken},
+            IO::CancelSynchronousIo,
         },
         UI::WindowsAndMessaging::{PostMessageW, WM_APP},
     },
@@ -46,6 +59,8 @@ pub const DEFAULT_SUITE_HUB_PIPE: &str = r"\\.\pipe\GlintSuiteHub";
 
 const MAX_PIPE_FRAME_BYTES: usize = 16 * 1024;
 const MAX_DRAIN_BATCH: usize = 256;
+const MAX_EXTERNAL_ACTIVITIES: usize = 8;
+const PIPE_CLIENT_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Lock-free bitmask of UI surfaces that require repainting/refreshing.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -197,10 +212,18 @@ impl SuiteEvent {
 struct BusInner {
     dirty: AtomicU64,
     wake_pending: AtomicBool,
+    queued_activities: AtomicU64,
     target_hwnd: AtomicIsize,
     wake_msg: AtomicU64,
-    tx: mpsc::Sender<SuiteEvent>,
-    rx: Mutex<mpsc::Receiver<SuiteEvent>>,
+    tx: mpsc::Sender<QueuedEvent>,
+    rx: Mutex<mpsc::Receiver<QueuedEvent>>,
+}
+
+struct QueuedEvent {
+    event: SuiteEvent,
+    // Only external frames have a hub lifetime. Native worker messages
+    // remain valid without an IPC listener or an entry in its snapshot.
+    pipe_hub: Option<SuiteHub>,
 }
 
 /// Clonable, thread-safe coalesced event bus bridging all background workers to the UI thread.
@@ -222,6 +245,7 @@ impl SuiteBus {
             inner: Arc::new(BusInner {
                 dirty: AtomicU64::new(0),
                 wake_pending: AtomicBool::new(false),
+                queued_activities: AtomicU64::new(0),
                 target_hwnd: AtomicIsize::new(0),
                 wake_msg: AtomicU64::new(u64::from(SUITE_WAKE_MSG)),
                 tx,
@@ -268,15 +292,22 @@ impl SuiteBus {
 
     /// Publishes a typed event, marks implied surfaces dirty, and posts a coalesced wake.
     pub fn publish(&self, event: SuiteEvent) {
+        self.enqueue(event, None);
+    }
+
+    fn enqueue(&self, event: SuiteEvent, pipe_hub: Option<SuiteHub>) {
+        if pipe_hub.is_some() {
+            self.inner.queued_activities.fetch_add(1, Ordering::Relaxed);
+        }
         let implied = event.implied_dirty();
-        let _ = self.inner.tx.send(event);
+        let _ = self.inner.tx.send(QueuedEvent { event, pipe_hub });
         if !implied.is_empty() {
             self.inner.dirty.fetch_or(implied.bits(), Ordering::SeqCst);
         }
         self.wake_ui();
     }
 
-    /// Convenience helper for any UI surface or IPC client to dispatch a unified `SuiteAction`.
+    /// Trusted, in-process actions only. The pipe protocol never publishes these.
     pub fn dispatch(&self, action: SuiteAction) {
         self.publish(SuiteEvent::Action(action));
     }
@@ -288,9 +319,18 @@ impl SuiteBus {
             return Vec::new();
         };
         let mut out = Vec::new();
-        while out.len() < MAX_DRAIN_BATCH {
+        for _ in 0..MAX_DRAIN_BATCH {
             match rx.try_recv() {
-                Ok(ev) => out.push(ev),
+                Ok(QueuedEvent { event, pipe_hub }) => {
+                    if let Some(hub) = pipe_hub {
+                        self.inner.queued_activities.fetch_sub(1, Ordering::Relaxed);
+                        if matches!(&event, SuiteEvent::LiveActivity(frame) if !hub.is_current(frame))
+                        {
+                            continue;
+                        }
+                    }
+                    out.push(event);
+                }
                 Err(_) => break,
             }
         }
@@ -314,6 +354,7 @@ impl SuiteBus {
 
 /// Read-mostly shared state snapshot exposed across Glint surfaces and IPC clients.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct HubSnapshot {
     pub activities: Vec<LiveActivityFrame>,
     pub mic_active: bool,
@@ -331,7 +372,23 @@ pub struct HubSnapshot {
 /// Thread-safe shared state hub paired with `SuiteBus`.
 #[derive(Clone, Default)]
 pub struct SuiteHub {
-    state: Arc<RwLock<HubSnapshot>>,
+    state: Arc<RwLock<HubState>>,
+}
+
+#[derive(Default)]
+struct HubState {
+    snapshot: HubSnapshot,
+    deadlines: BTreeMap<String, Instant>,
+}
+
+impl HubState {
+    fn prune(&mut self) {
+        let now = Instant::now();
+        self.deadlines.retain(|_, deadline| *deadline > now);
+        self.snapshot
+            .activities
+            .retain(|frame| self.deadlines.contains_key(&frame.id));
+    }
 }
 
 impl SuiteHub {
@@ -340,7 +397,30 @@ impl SuiteHub {
     }
 
     pub fn snapshot(&self) -> HubSnapshot {
-        self.state.read().map(|g| g.clone()).unwrap_or_default()
+        self.state
+            .write()
+            .map(|mut g| {
+                g.prune();
+                g.snapshot.clone()
+            })
+            .unwrap_or_default()
+    }
+
+    pub fn clear_activities(&self) {
+        if let Ok(mut state) = self.state.write() {
+            state.snapshot.activities.clear();
+            state.deadlines.clear();
+        }
+    }
+
+    fn is_current(&self, frame: &LiveActivityFrame) -> bool {
+        self.state.read().is_ok_and(|state| {
+            state
+                .deadlines
+                .get(&frame.id)
+                .is_some_and(|end| *end > Instant::now())
+                && state.snapshot.activities.contains(frame)
+        })
     }
 
     pub fn upsert_activity(&self, frame: LiveActivityFrame) -> Option<LiveActivityFrame> {
@@ -348,7 +428,20 @@ impl SuiteHub {
         if clean.id.is_empty() || clean.title.is_empty() {
             return None;
         }
-        if let Ok(mut guard) = self.state.write() {
+        {
+            let mut state = self.state.write().ok()?;
+            state.prune();
+            if state.deadlines.len() >= MAX_EXTERNAL_ACTIVITIES
+                && !state.deadlines.contains_key(&clean.id)
+            {
+                return None;
+            }
+            state.deadlines.insert(
+                clean.id.clone(),
+                Instant::now()
+                    + Duration::from_secs(u64::from(clean.expires_in_secs.unwrap_or(300))),
+            );
+            let guard = &mut state.snapshot;
             if let Some(existing) = guard.activities.iter_mut().find(|a| a.id == clean.id) {
                 *existing = clean.clone();
             } else {
@@ -363,7 +456,9 @@ impl SuiteHub {
     }
 
     pub fn remove_activity(&self, id: &str) -> bool {
-        if let Ok(mut guard) = self.state.write() {
+        if let Ok(mut state) = self.state.write() {
+            state.deadlines.remove(id);
+            let guard = &mut state.snapshot;
             let before = guard.activities.len();
             guard.activities.retain(|a| a.id != id);
             let removed = guard.activities.len() != before;
@@ -376,7 +471,8 @@ impl SuiteHub {
     }
 
     pub fn set_privacy_state(&self, mic_active: bool, cam_active: bool, app_name: Option<String>) {
-        if let Ok(mut guard) = self.state.write() {
+        if let Ok(mut state) = self.state.write() {
+            let guard = &mut state.snapshot;
             guard.mic_active = mic_active;
             guard.cam_active = cam_active;
             guard.privacy_app = app_name;
@@ -390,7 +486,8 @@ impl SuiteHub {
         suspend_polls: bool,
         held_notifications: u32,
     ) {
-        if let Ok(mut guard) = self.state.write() {
+        if let Ok(mut state) = self.state.write() {
+            let guard = &mut state.snapshot;
             guard.yielding_gpu = yielding_gpu;
             guard.suspend_polls = suspend_polls;
             guard.held_notifications = held_notifications;
@@ -399,7 +496,8 @@ impl SuiteHub {
     }
 
     pub fn set_active_theme_and_profile(&self, theme_id: String, profile: String) {
-        if let Ok(mut guard) = self.state.write() {
+        if let Ok(mut state) = self.state.write() {
+            let guard = &mut state.snapshot;
             guard.active_theme_id = theme_id;
             guard.active_profile = profile;
             guard.updated_epoch_ms = now_epoch_ms();
@@ -409,11 +507,20 @@ impl SuiteHub {
 
 /// JSON-line IPC messages accepted by `NamedPipeServer`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "op", rename_all = "snake_case")]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum PipeMessage {
-    SetActivity { frame: LiveActivityFrame },
-    ClearActivity { id: String },
-    TriggerAction { action: SuiteAction },
+    SetActivity {
+        frame: LiveActivityFrame,
+    },
+    ClearActivity {
+        id: String,
+    },
+    // Older clients may still serialize this variant. Never decode an action
+    // (including custom commands or settings changes) from an external peer.
+    #[serde(skip_deserializing)]
+    TriggerAction {
+        action: SuiteAction,
+    },
     QuerySnapshot,
 }
 
@@ -444,22 +551,20 @@ impl PipeHandle {
         if self.stop_flag.swap(true, Ordering::SeqCst) {
             return;
         }
-        // Wake a blocked ConnectNamedPipe call with a brief self-connect.
-        let wide = HSTRING::from(self.pipe_name.as_str());
-        if let Ok(h) = unsafe {
-            CreateFileW(
-                &wide,
-                FILE_GENERIC_READ.0 | FILE_GENERIC_WRITE.0,
-                FILE_SHARE_NONE,
-                None,
-                OPEN_EXISTING,
-                FILE_ATTRIBUTE_NORMAL,
-                None,
-            )
-        } {
-            let _ = unsafe { CloseHandle(h) };
-        }
         if let Some(handle) = self.join.take() {
+            // Cover both a blocked accept and shutdown racing the next accept.
+            // Connected clients also have a bounded read/ack deadline.
+            let start = Instant::now();
+            while !handle.is_finished() {
+                let _ = unsafe { CancelSynchronousIo(HANDLE(handle.as_raw_handle())) };
+                if start.elapsed() >= PIPE_CLIENT_TIMEOUT {
+                    // Never hang the shell on an uncancellable OS request. The
+                    // stopped worker owns its pipe and will close it on return.
+                    return;
+                }
+                handle.thread().unpark();
+                thread::sleep(Duration::from_millis(1));
+            }
             let _ = handle.join();
         }
     }
@@ -471,11 +576,12 @@ impl Drop for PipeHandle {
     }
 }
 
-/// Native Win32 named-pipe server feeding Live Activities & CLI actions into `SuiteBus` + `SuiteHub`.
+/// Local, current-user-only Win32 activity feed.
 pub struct NamedPipeServer;
 
 impl NamedPipeServer {
     pub fn start(pipe_name: &str, bus: SuiteBus, hub: SuiteHub) -> io::Result<PipeHandle> {
+        validate_pipe_name(pipe_name)?;
         let name = pipe_name.to_owned();
         let stop_flag = Arc::new(AtomicBool::new(false));
         let thread_stop = Arc::clone(&stop_flag);
@@ -503,9 +609,16 @@ impl NamedPipeServer {
 
     /// Client helper that sends one `PipeMessage` JSON frame and returns the response line.
     pub fn send_request(pipe_name: &str, msg: &PipeMessage) -> io::Result<String> {
+        validate_pipe_name(pipe_name)?;
         let mut payload = serde_json::to_string(msg)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
         payload.push('\n');
+        if payload.len() > MAX_PIPE_FRAME_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "activity message is too large",
+            ));
+        }
         let wide = HSTRING::from(pipe_name);
         let mut last_err = None;
         let mut handle_opt = None;
@@ -517,7 +630,7 @@ impl NamedPipeServer {
                     FILE_SHARE_NONE,
                     None,
                     OPEN_EXISTING,
-                    FILE_ATTRIBUTE_NORMAL,
+                    FILE_ATTRIBUTE_NORMAL | SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS,
                     None,
                 )
             } {
@@ -548,19 +661,132 @@ impl NamedPipeServer {
             unsafe {
                 WriteFile(handle, Some(payload.as_bytes()), Some(&mut written), None)
                     .map_err(|e| io::Error::other(e.to_string()))?;
-                let _ = FlushFileBuffers(handle);
             }
-            let mut buf = vec![0u8; MAX_PIPE_FRAME_BYTES];
-            let mut read = 0u32;
-            let _ = unsafe { ReadFile(handle, Some(&mut buf), Some(&mut read), None) };
-            Ok(String::from_utf8_lossy(&buf[..read as usize])
-                .trim()
-                .to_owned())
+            if written as usize != payload.len() {
+                return Err(io::Error::new(io::ErrorKind::WriteZero, "short pipe write"));
+            }
+            read_line(handle, &AtomicBool::new(false))
         })();
 
         let _ = unsafe { CloseHandle(handle) };
         result
     }
+}
+
+fn validate_pipe_name(name: &str) -> io::Result<()> {
+    if name
+        .strip_prefix(r"\\.\pipe\")
+        .is_none_or(|s| s.is_empty() || s.contains(['\\', '/', '\0']))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "expected a local pipe name",
+        ));
+    }
+    Ok(())
+}
+
+// The default named pipe ACL can grant other users read access. Use the process
+// token's user SID as the sole grantee and refuse pre-existing server instances.
+fn create_activity_pipe(name: &HSTRING) -> io::Result<HANDLE> {
+    unsafe {
+        let mut token = HANDLE::default();
+        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).map_err(io::Error::other)?;
+        // TOKEN_USER plus a maximum Win32 SID, aligned for TOKEN_USER.
+        let mut info = [0usize; 32];
+        let mut used = 0;
+        let result = GetTokenInformation(
+            token,
+            TokenUser,
+            Some(info.as_mut_ptr().cast()),
+            size_of_val(&info) as u32,
+            &mut used,
+        );
+        let _ = CloseHandle(token);
+        result.map_err(io::Error::other)?;
+        let user = &*info.as_ptr().cast::<TOKEN_USER>();
+        let mut storage = [0u32; 32];
+        let acl = storage.as_mut_ptr().cast();
+        InitializeAcl(acl, size_of_val(&storage) as u32, ACL_REVISION).map_err(io::Error::other)?;
+        AddAccessAllowedAce(
+            acl,
+            ACL_REVISION,
+            FILE_GENERIC_READ.0 | FILE_GENERIC_WRITE.0,
+            user.User.Sid,
+        )
+        .map_err(io::Error::other)?;
+        let mut descriptor = SECURITY_DESCRIPTOR::default();
+        let sd = PSECURITY_DESCRIPTOR((&raw mut descriptor).cast());
+        InitializeSecurityDescriptor(sd, SECURITY_DESCRIPTOR_REVISION).map_err(io::Error::other)?;
+        SetSecurityDescriptorDacl(sd, true, Some(acl), false).map_err(io::Error::other)?;
+        let attributes = SECURITY_ATTRIBUTES {
+            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: sd.0,
+            ..Default::default()
+        };
+        let pipe = CreateNamedPipeW(
+            name,
+            PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
+            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+            1,
+            MAX_PIPE_FRAME_BYTES as u32,
+            MAX_PIPE_FRAME_BYTES as u32,
+            0,
+            Some(&attributes),
+        );
+        if pipe == INVALID_HANDLE_VALUE || pipe.is_invalid() {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(pipe)
+    }
+}
+
+fn available(pipe: HANDLE) -> io::Result<usize> {
+    let mut count = 0;
+    unsafe { PeekNamedPipe(pipe, None, 0, None, Some(&mut count), None) }
+        .map_err(io::Error::other)?;
+    Ok(count as usize)
+}
+
+// Never block on a client that connects and then stops sending bytes. A single
+// request may arrive fragmented, and must end in a newline within the byte cap.
+fn read_line(pipe: HANDLE, stop: &AtomicBool) -> io::Result<String> {
+    let start = Instant::now();
+    let mut bytes = [0u8; MAX_PIPE_FRAME_BYTES];
+    let mut len = 0;
+    while !stop.load(Ordering::Acquire) && start.elapsed() < PIPE_CLIENT_TIMEOUT {
+        let count = available(pipe)?;
+        if count == 0 {
+            thread::park_timeout(Duration::from_millis(2));
+            continue;
+        }
+        if count > bytes.len() - len {
+            break;
+        }
+        let mut read = 0;
+        unsafe {
+            ReadFile(
+                pipe,
+                Some(&mut bytes[len..len + count]),
+                Some(&mut read),
+                None,
+            )
+        }
+        .map_err(io::Error::other)?;
+        len += read as usize;
+        if bytes[..len].ends_with(b"\n") {
+            return std::str::from_utf8(&bytes[..len])
+                .map(|s| s.trim().to_owned())
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e));
+        }
+        if len == bytes.len() || read == 0 {
+            break;
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidData,
+        "incomplete or oversized pipe frame",
+    ))
 }
 
 fn serve_pipe_loop(
@@ -571,22 +797,13 @@ fn serve_pipe_loop(
     ready_tx: mpsc::SyncSender<io::Result<()>>,
 ) {
     let wide = HSTRING::from(pipe_name);
-    let pipe: HANDLE = unsafe {
-        CreateNamedPipeW(
-            &wide,
-            PIPE_ACCESS_DUPLEX,
-            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
-            PIPE_UNLIMITED_INSTANCES,
-            MAX_PIPE_FRAME_BYTES as u32,
-            MAX_PIPE_FRAME_BYTES as u32,
-            0,
-            None,
-        )
+    let pipe = match create_activity_pipe(&wide) {
+        Ok(pipe) => pipe,
+        Err(error) => {
+            let _ = ready_tx.send(Err(error));
+            return;
+        }
     };
-    if pipe == INVALID_HANDLE_VALUE || pipe.is_invalid() {
-        let _ = ready_tx.send(Err(io::Error::last_os_error()));
-        return;
-    }
     let _ = ready_tx.send(Ok(()));
 
     // Reuse the same kernel pipe instance across sequential requests so the pipe name
@@ -602,51 +819,85 @@ fn serve_pipe_loop(
             break;
         }
         if connected {
-            handle_pipe_client(pipe, bus, hub);
+            handle_pipe_client(pipe, bus, hub, stop);
         }
         let _ = unsafe { DisconnectNamedPipe(pipe) };
     }
     let _ = unsafe { CloseHandle(pipe) };
 }
 
-fn handle_pipe_client(pipe: HANDLE, bus: &SuiteBus, hub: &SuiteHub) {
-    let mut buf = vec![0u8; MAX_PIPE_FRAME_BYTES];
-    let mut read = 0u32;
-    if unsafe { ReadFile(pipe, Some(&mut buf), Some(&mut read), None) }.is_err() || read == 0 {
-        return;
+fn process_activity_request(line: &str, bus: &SuiteBus, hub: &SuiteHub) -> String {
+    let invalid = || r#"{"ok":false,"error":"invalid activity request"}"#.to_owned();
+    let valid_id = |id: &str| {
+        !id.is_empty()
+            && id.len() <= 48
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+    };
+    if bus.inner.queued_activities.load(Ordering::Relaxed) >= MAX_DRAIN_BATCH as u64 {
+        return r#"{"ok":false,"error":"busy"}"#.into();
     }
-    let text = String::from_utf8_lossy(&buf[..read as usize]);
-    let line = text.lines().next().unwrap_or("");
-    let response = match parse_pipe_message(line) {
-        Ok(PipeMessage::SetActivity { frame }) => {
+    match parse_pipe_message(line) {
+        Ok(PipeMessage::SetActivity { mut frame }) if valid_id(&frame.id) => {
+            // External frames rank below reminders and cannot persist forever.
+            frame.priority = frame.priority.min(60);
+            frame.expires_in_secs = Some(frame.expires_in_secs.unwrap_or(300).clamp(1, 3600));
+            let unsafe_text = |s: &str| {
+                s.chars().any(|c| {
+                    c.is_control() || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+                })
+            };
+            if unsafe_text(&frame.title) || frame.subtitle.as_deref().is_some_and(unsafe_text) {
+                return invalid();
+            }
             if let Some(clean) = hub.upsert_activity(frame) {
-                bus.publish(SuiteEvent::LiveActivity(clean));
+                bus.enqueue(SuiteEvent::LiveActivity(clean), Some(hub.clone()));
                 r#"{"ok":true}"#.to_owned()
             } else {
-                r#"{"ok":false,"error":"empty activity id or title"}"#.to_owned()
+                invalid()
             }
         }
-        Ok(PipeMessage::ClearActivity { id }) => {
+        Ok(PipeMessage::ClearActivity { id }) if valid_id(&id) => {
             let removed = hub.remove_activity(&id);
             if removed {
-                bus.publish(SuiteEvent::LiveActivityCleared(id));
+                bus.enqueue(SuiteEvent::LiveActivityCleared(id), Some(hub.clone()));
             }
             format!(r#"{{"ok":true,"removed":{removed}}}"#)
         }
-        Ok(PipeMessage::TriggerAction { action }) => {
-            bus.dispatch(action);
-            r#"{"ok":true}"#.to_owned()
-        }
         Ok(PipeMessage::QuerySnapshot) => {
-            serde_json::to_string(&hub.snapshot()).unwrap_or_else(|_| "{}".into())
+            // Never return local privacy, foreground app, profile or yield data.
+            serde_json::json!({"activities":hub.snapshot().activities}).to_string()
         }
-        Err(err) => serde_json::json!({ "ok": false, "error": err }).to_string(),
+        _ => invalid(),
+    }
+}
+
+fn handle_pipe_client(pipe: HANDLE, bus: &SuiteBus, hub: &SuiteHub, stop: &AtomicBool) {
+    let Ok(line) = read_line(pipe, stop) else {
+        return;
     };
-    let mut out = response.into_bytes();
-    out.push(b'\n');
+    if stop.load(Ordering::Acquire) {
+        return;
+    }
+    let mut response = process_activity_request(&line, bus, hub);
+    response.push('\n');
+    if response.len() > MAX_PIPE_FRAME_BYTES {
+        return;
+    }
     let mut written = 0u32;
-    let _ = unsafe { WriteFile(pipe, Some(&out), Some(&mut written), None) };
-    let _ = unsafe { FlushFileBuffers(pipe) };
+    if unsafe { WriteFile(pipe, Some(response.as_bytes()), Some(&mut written), None) }.is_err() {
+        return;
+    }
+    // DisconnectNamedPipe discards unread bytes. Give the peer time to consume
+    // its reply and close, without an unbounded FlushFileBuffers on the server.
+    let start = Instant::now();
+    while !stop.load(Ordering::Acquire)
+        && start.elapsed() < PIPE_CLIENT_TIMEOUT
+        && available(pipe).is_ok()
+    {
+        thread::park_timeout(Duration::from_millis(2));
+    }
 }
 
 fn now_epoch_ms() -> u64 {
@@ -687,6 +938,60 @@ mod tests {
         let dirty = bus.take_dirty();
         assert!(dirty.contains(DirtyFlags::PRIVACY_GUARD));
         assert!(dirty.contains(DirtyFlags::CENTER_PILL));
+    }
+
+    #[test]
+    fn pipe_rejects_all_actions_and_hides_private_state() {
+        let bus = SuiteBus::new();
+        let hub = SuiteHub::new();
+        hub.set_privacy_state(true, true, Some("private-call".into()));
+        for action in [
+            SuiteAction::ToggleMicMute,
+            SuiteAction::TriggerPowerAction {
+                action: crate::suite::PowerAction::Shutdown,
+            },
+            SuiteAction::SetFeatureEnabled {
+                feature: FeatureId::F02ClipboardVault,
+                enabled: true,
+            },
+        ] {
+            let line = serde_json::to_string(&PipeMessage::TriggerAction { action }).unwrap();
+            assert!(parse_pipe_message(&line).is_err());
+            assert!(process_activity_request(&line, &bus, &hub).contains("\"ok\":false"));
+        }
+        assert!(bus.drain_events().is_empty());
+        assert_eq!(
+            process_activity_request(r#"{"op":"query_snapshot"}"#, &bus, &hub),
+            r#"{"activities":[]}"#
+        );
+        assert!(validate_pipe_name(r"\\server\pipe\Glint").is_err());
+    }
+
+    #[test]
+    fn external_frames_have_bounded_priority_lifetime_and_capacity() {
+        let bus = SuiteBus::new();
+        let hub = SuiteHub::new();
+        for i in 0..=MAX_EXTERNAL_ACTIVITIES {
+            let line = serde_json::json!({"op":"set_activity","frame":{
+                "id":format!("build-{i}"), "title":"Building", "priority":255, "expires_in_secs":99999
+            }}).to_string();
+            let ok = process_activity_request(&line, &bus, &hub).contains("\"ok\":true");
+            assert_eq!(ok, i < MAX_EXTERNAL_ACTIVITIES);
+        }
+        let snapshot = hub.snapshot();
+        assert_eq!(snapshot.activities.len(), MAX_EXTERNAL_ACTIVITIES);
+        assert!(snapshot
+            .activities
+            .iter()
+            .all(|f| f.priority == 60 && f.expires_in_secs == Some(3600)));
+        let bad = r#"{"op":"set_activity","frame":{"id":"ipc:local","title":"Invalid"}}"#;
+        assert!(process_activity_request(bad, &bus, &hub).contains("\"ok\":false"));
+        // Stale pipe entries disappear on stop. A native worker can still
+        // publish the same payload after the pipe has stopped.
+        let local = SuiteEvent::LiveActivity(snapshot.activities[0].clone());
+        bus.publish(local.clone());
+        hub.clear_activities();
+        assert_eq!(bus.drain_events(), vec![local]);
     }
 
     #[test]

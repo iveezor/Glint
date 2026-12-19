@@ -261,7 +261,7 @@ impl FeatureId {
                 TierS,
                 OsRebuild,
                 Freemium,
-                true,
+                false,
                 Some("Win+V"),
             ),
             Self::F03AudioStudio => meta(
@@ -849,10 +849,13 @@ pub struct SuiteConfig {
     pub perf_override: Option<perf::PerfTier>,
     #[serde(default)]
     pub reduce_motion: bool,
-    #[serde(default)]
+    // A running presentation is scoped to this instance's execution-state request.
+    #[serde(skip)]
     pub presentation_mode: bool,
     #[serde(default)]
     pub streamer_shield_enabled: bool,
+    #[serde(skip)]
+    load_failed: bool,
 }
 
 fn default_schema_version() -> u32 {
@@ -880,6 +883,7 @@ impl Default for SuiteConfig {
             reduce_motion: false,
             presentation_mode: false,
             streamer_shield_enabled: false,
+            load_failed: false,
         }
     }
 }
@@ -893,10 +897,19 @@ impl SuiteConfig {
         self.feature_overrides
             .get(&feature)
             .copied()
-            .unwrap_or_else(|| feature.meta().enabled_default)
+            .unwrap_or_else(|| {
+                if feature == FeatureId::F20GamingAutoYield {
+                    self.gaming_yield.enabled
+                } else {
+                    feature.meta().enabled_default
+                }
+            })
     }
 
     pub fn set_enabled(&mut self, feature: FeatureId, enabled: bool) {
+        if feature == FeatureId::F20GamingAutoYield {
+            self.gaming_yield.enabled = enabled;
+        }
         if enabled == feature.meta().enabled_default {
             self.feature_overrides.remove(&feature);
         } else {
@@ -912,7 +925,18 @@ impl SuiteConfig {
     }
 
     pub fn load() -> Self {
-        Self::load_from(&Self::config_path()).unwrap_or_default()
+        Self::load_or_defaults_from(&Self::config_path())
+    }
+
+    fn load_or_defaults_from(path: &Path) -> Self {
+        match Self::load_from(path) {
+            Ok(config) => config,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Self::default(),
+            Err(_) => Self {
+                load_failed: true,
+                ..Self::default()
+            },
+        }
     }
 
     pub fn save(&self) -> io::Result<()> {
@@ -921,10 +945,23 @@ impl SuiteConfig {
 
     pub fn load_from(path: &Path) -> io::Result<Self> {
         let raw = fs::read_to_string(path)?;
-        serde_json::from_str(&raw).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+        let config: Self = serde_json::from_str(&raw)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        if config.schema_version > SUITE_CONFIG_SCHEMA_VERSION {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unsupported suite config version",
+            ));
+        }
+        Ok(config)
     }
 
     pub fn save_to(&self, path: &Path) -> io::Result<()> {
+        if self.load_failed {
+            return Err(io::Error::other(
+                "Existing settings could not be read. Original file preserved.",
+            ));
+        }
         let json = serde_json::to_string_pretty(self)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         let Some(parent) = path.parent() else {
@@ -939,12 +976,9 @@ impl SuiteConfig {
             u64::from_le_bytes(nonce)
         ));
         fs::write(&tmp, json.as_bytes())?;
-        if fs::rename(&tmp, path).is_ok() {
-            return Ok(());
-        }
-        let res = fs::write(path, json.as_bytes());
-        let _ = fs::remove_file(&tmp);
-        res
+        fs::rename(&tmp, path).inspect_err(|_| {
+            let _ = fs::remove_file(&tmp);
+        })
     }
 }
 
@@ -974,7 +1008,7 @@ pub enum PowerAction {
 }
 
 /// Unified command/action enum so Command Palette, Hotkeys, Dock, Quick Settings,
-/// Widgets, and Named-Pipe IPC can trigger any Glint 1.0 feature cleanly.
+/// and Widgets can invoke features locally. IPC accepts activity data only.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum SuiteAction {
@@ -1312,6 +1346,7 @@ mod tests {
 
         // Strictly opt-in features default to false per Product Bible.
         for opt_in in [
+            FeatureId::F02ClipboardVault,
             FeatureId::F36AiQuickAsk,
             FeatureId::F45GlintAcoustics,
             FeatureId::F46SmartHomeControls,
@@ -1336,6 +1371,7 @@ mod tests {
 
         let mut cfg = SuiteConfig::default();
         assert!(cfg.is_enabled(FeatureId::F01CommandPalette));
+        assert!(!cfg.is_enabled(FeatureId::F02ClipboardVault));
         assert!(!cfg.is_enabled(FeatureId::F50PrismCompanion));
         cfg.set_enabled(FeatureId::F50PrismCompanion, true);
         cfg.set_enabled(FeatureId::F01CommandPalette, false);
@@ -1364,6 +1400,11 @@ mod tests {
         let decoded: SuiteAction = serde_json::from_str(&encoded).unwrap();
         assert_eq!(decoded, action);
 
+        fs::write(&path, b"invalid settings").unwrap();
+        let failed = SuiteConfig::load_or_defaults_from(&path);
+        assert!(!failed.is_enabled(FeatureId::F02ClipboardVault));
+        assert!(failed.save_to(&path).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"invalid settings");
         let _ = fs::remove_file(&path);
     }
 

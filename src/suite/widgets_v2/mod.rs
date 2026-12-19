@@ -31,7 +31,7 @@ use engine_v2::{
     probe_foreground_rect_dip, LayoutRect, PlacedWidgetSlot, WidgetEngine2, WidgetLicenseTier,
     WidgetProfile,
 };
-use pro_widgets::{FocusStreakWidget, ProWidgetStore};
+use pro_widgets::ProWidgetStore;
 use sdk_marketplace::MarketplaceController;
 use std::{
     collections::BTreeMap,
@@ -446,13 +446,11 @@ impl FeatureRuntime for WidgetsV2Domain {
                 }
             }
             SuiteAction::StartFocusSession { minutes, .. } => {
-                let today = FocusStreakWidget::today_epoch_day();
-                self.pro_widgets
-                    .focus_streak
-                    .record_session(today, *minutes);
+                // A scheduled duration is not earned time. The live focus timer
+                // records the actual session once, at completion.
                 ActionOutcome::handled(
                     FeatureId::F07WidgetEngine,
-                    format!("Synced {minutes}m focus session into Focus Streak widget"),
+                    format!("Started {minutes}m focus countdown"),
                     DirtyFlags::WIDGETS,
                 )
             }

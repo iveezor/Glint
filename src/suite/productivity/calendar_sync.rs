@@ -893,6 +893,8 @@ fn parse_ics_duration_secs(raw: &str) -> Option<i64> {
 
 #[derive(Default)]
 struct VEventBuilder {
+    exceptions: Vec<i64>,
+    replacement: Option<i64>,
     uid: Option<String>,
     summary: Option<String>,
     dtstart: Option<(i64, bool)>,
@@ -912,6 +914,15 @@ pub fn parse_ics(
     ics_text: &str,
     calendar_id: &str,
     color_argb: u32,
+) -> Result<Vec<CalendarEvent>, CalendarError> {
+    parse_instances(ics_text, calendar_id, color_argb, None)
+}
+
+fn parse_instances(
+    ics_text: &str,
+    calendar_id: &str,
+    color_argb: u32,
+    now: Option<i64>,
 ) -> Result<Vec<CalendarEvent>, CalendarError> {
     if ics_text.len() > MAX_ICS_BYTES {
         return Err(CalendarError::InvalidIcs(
@@ -998,6 +1009,7 @@ pub fn parse_ics(
 
     // Pass 2: parse all VEVENT blocks while cleanly ignoring nested VALARM sub-blocks.
     let mut events = Vec::new();
+    let mut exceptions: HashMap<String, std::collections::HashSet<i64>> = HashMap::new();
     let mut in_event = false;
     let mut alarm_depth = 0u32;
     let mut cur = VEventBuilder::default();
@@ -1013,6 +1025,13 @@ pub fn parse_ics(
         }
         if upper == "END:VEVENT" {
             if in_event {
+                if let Some(uid) = &cur.uid {
+                    if !cur.exceptions.is_empty() || cur.replacement.is_some() {
+                        let omit = exceptions.entry(uid.clone()).or_default();
+                        omit.extend(cur.exceptions.drain(..));
+                        omit.extend(cur.replacement);
+                    }
+                }
                 seq += 1;
                 if let Some((start_s, all_day)) = cur.dtstart {
                     let end_s = cur
@@ -1032,11 +1051,14 @@ pub fn parse_ics(
                         .take()
                         .filter(|s| !s.trim().is_empty())
                         .unwrap_or_else(|| "Untitled Event".into());
-                    let uid = cur
+                    let mut uid = cur
                         .uid
                         .take()
                         .filter(|s| !s.trim().is_empty())
                         .unwrap_or_else(|| format!("{calendar_id}-{start_s}-{seq}"));
+                    if let Some(original) = cur.replacement {
+                        uid.push_str(&format!("@{original}"));
+                    }
                     let join_link = extract_meeting_link(
                         cur.url.as_deref(),
                         cur.conference.as_deref(),
@@ -1088,6 +1110,22 @@ pub fn parse_ics(
             "SUMMARY" => cur.summary = Some(unescape_ics_text(prop.value.trim())),
             "DTSTART" => cur.dtstart = parse_ics_datetime(&prop, &vtimezones),
             "DTEND" => cur.dtend = parse_ics_datetime(&prop, &vtimezones),
+            "EXDATE" => {
+                let mut date = IcsProperty {
+                    name: "EXDATE".into(),
+                    params: prop.params,
+                    value: String::new(),
+                };
+                for v in prop.value.split(',') {
+                    date.value = v.to_owned();
+                    if let Some((epoch, _)) = parse_ics_datetime(&date, &vtimezones) {
+                        cur.exceptions.push(epoch)
+                    }
+                }
+            }
+            "RECURRENCE-ID" => {
+                cur.replacement = parse_ics_datetime(&prop, &vtimezones).map(|v| v.0)
+            }
             "DURATION" => cur.duration_secs = parse_ics_duration_secs(&prop.value),
             "LOCATION" => {
                 let s = unescape_ics_text(prop.value.trim());
@@ -1143,12 +1181,149 @@ pub fn parse_ics(
         }
     }
 
+    if let Some(now) = now {
+        let mut budget = MAX_ICS_BYTES;
+        let mut extra = Vec::new();
+        for master in events
+            .iter()
+            .filter(|e| e.rrule.is_some() && e.status != EventStatus::Cancelled)
+        {
+            let omitted = exceptions.get(&master.uid);
+            let bytes = serde_json::to_vec(master)
+                .map_err(|e| CalendarError::InvalidIcs(e.to_string()))?
+                .len();
+            for start in recurring_starts(master, now) {
+                if omitted.is_some_and(|d| d.contains(&start)) {
+                    continue;
+                }
+                budget = budget.checked_sub(bytes).ok_or_else(|| {
+                    CalendarError::InvalidIcs("too many recurring instances".into())
+                })?;
+                let mut copy = master.clone();
+                copy.uid.push_str(&format!("@{start}"));
+                copy.rrule = None;
+                copy.end_epoch_s = copy.end_epoch_s.saturating_add(start - copy.start_epoch_s);
+                copy.start_epoch_s = start;
+                extra.push(copy);
+            }
+        }
+        events.retain(|e| {
+            !exceptions
+                .get(&e.uid)
+                .is_some_and(|d| d.contains(&e.start_epoch_s))
+        });
+        events.extend(extra);
+    }
     events.sort_by(|a, b| {
         a.start_epoch_s
             .cmp(&b.start_epoch_s)
             .then_with(|| a.uid.cmp(&b.uid))
     });
     Ok(events)
+}
+
+/// Expand simple daily and weekly series around the visible agenda. Avoid
+/// guessing at unsupported rules. Refreshing the feed advances this window.
+fn recurring_starts(master: &CalendarEvent, now: i64) -> Vec<i64> {
+    let Some(rule) = &master.rrule else {
+        return Vec::new();
+    };
+    let mut frequency = "";
+    let mut step = 1;
+    let mut count = i64::MAX;
+    let mut until = now.saturating_add(120 * 86400);
+    let mut weekdays = Vec::new();
+    let rule = rule.to_ascii_uppercase();
+    for item in rule.split(';') {
+        let Some((key, value)) = item.split_once('=') else {
+            return Vec::new();
+        };
+        match key {
+            "FREQ" => frequency = value,
+            "INTERVAL" => step = value.parse::<i64>().unwrap_or(0),
+            "COUNT" => count = value.parse::<i64>().unwrap_or(0),
+            "UNTIL" => {
+                let Some(date) = parse_ics_property(&format!("UNTIL:{value}")) else {
+                    return Vec::new();
+                };
+                let Some((epoch, all_day)) = parse_ics_datetime(&date, &HashMap::new()) else {
+                    return Vec::new();
+                };
+                until = until.min(if all_day { epoch + 86399 } else { epoch });
+            }
+            "BYDAY" => {
+                for day in value.split(',') {
+                    let Some(num) = ["MO", "TU", "WE", "TH", "FR", "SA", "SU"]
+                        .iter()
+                        .position(|v| *v == day)
+                    else {
+                        return Vec::new();
+                    };
+                    weekdays.push(num as i64);
+                }
+            }
+            "WKST" if value == "MO" => {}
+            _ => return Vec::new(),
+        }
+    }
+    if !(1..=366).contains(&step) || count < 2 {
+        return Vec::new();
+    }
+    let start = master.start_epoch_s;
+    let first = now.saturating_sub(86400);
+    let mut out = Vec::new();
+    match frequency {
+        "DAILY" if weekdays.is_empty() => {
+            let stride = step * 86400;
+            let mut i = (first.saturating_sub(start) / stride).max(1);
+            while i < count {
+                let next = start.saturating_add(i.saturating_mul(stride));
+                if next > until {
+                    break;
+                }
+                if next >= first {
+                    out.push(next)
+                }
+                i += 1;
+            }
+        }
+        "WEEKLY" => {
+            let dow = (start.div_euclid(86400) + 3).rem_euclid(7);
+            if weekdays.is_empty() {
+                weekdays.push(dow)
+            }
+            weekdays.sort_unstable();
+            weekdays.dedup();
+            let week = start - dow * 86400;
+            let stride = step * 7 * 86400;
+            let mut w = (first.saturating_sub(week) / stride).max(0);
+            let mut used = if w == 0 {
+                1
+            } else {
+                1 + weekdays.iter().filter(|d| **d > dow).count() as i64
+                    + (w - 1) * weekdays.len() as i64
+            };
+            while used < count {
+                let monday = week.saturating_add(w.saturating_mul(stride));
+                if monday > until {
+                    break;
+                }
+                for d in &weekdays {
+                    let next = monday.saturating_add(d * 86400);
+                    if next <= start {
+                        continue;
+                    }
+                    used += 1;
+                    if used <= count && next >= first && next <= until {
+                        out.push(next)
+                    }
+                }
+                w += 1;
+            }
+        }
+        _ => {}
+    }
+    out
 }
 
 // ============================================================================
@@ -1936,7 +2111,7 @@ impl CalendarSyncManager {
             .iter()
             .find(|s| s.id == calendar_id)
             .map_or(COLOR_WORK_ICE_BLUE, |s| s.color_argb);
-        let parsed = parse_ics(ics_text, calendar_id, color)?;
+        let parsed = parse_instances(ics_text, calendar_id, color, Some(now_epoch_s))?;
         let count = parsed.len();
         self.events.retain(|e| e.calendar_id != calendar_id);
         self.events.extend(parsed);
@@ -2304,6 +2479,22 @@ pub(crate) fn rects_disjoint(a: Box2, b: Box2) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn weekly_occurrences_replace_and_exclude_without_duplicate_reminders() {
+        let body = concat!(
+            "BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:weekly\nDTSTART:20260406T120000Z\n",
+            "RRULE:FREQ=WEEKLY;BYDAY=MO,WE;COUNT=5\nEXDATE:20260408T120000Z\nEND:VEVENT\n",
+            "BEGIN:VEVENT\nUID:weekly\nRECURRENCE-ID:20260413T120000Z\n",
+            "DTSTART:20260413T140000Z\nSUMMARY:Moved\nEND:VEVENT\nEND:VCALENDAR"
+        );
+        let now = super::CivilDateTime::new(2026, 4, 6, 0, 0, 0)
+            .to_epoch_seconds()
+            .unwrap();
+        let events = super::parse_instances(body, "work", 0, Some(now)).unwrap();
+        assert_eq!(events.len(), 4);
+        assert_eq!(events[1].summary, "Moved");
+        assert_eq!(events[3].start_epoch_s, now + 14 * 86400 + 12 * 3600);
+    }
     use super::*;
 
     const SAMPLE_ICS: &str = concat!(

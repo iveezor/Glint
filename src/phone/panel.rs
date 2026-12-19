@@ -51,7 +51,7 @@ impl PageArt<'_, '_> {
         self.c.sym(icon, r, 14, DIM);
         self.hits.push((r, tap(act)));
     }
-    fn idle(&mut self, s: &Snapshot) {
+    fn idle(&mut self, s: &Snapshot, disabled: bool) {
         let c = self.c;
         let r = b(16., 63., 390., 177.);
         tile_surface(c, r, 23.);
@@ -111,7 +111,14 @@ impl PageArt<'_, '_> {
             Action::Open(Page::Phone.windows()),
             false,
         );
-        if s.stage == Stage::Starting {
+        if disabled {
+            c.mid(
+                "Enable Phone Bridge in Studio",
+                b(149., 410., 257., 49.),
+                14,
+                GOLD,
+            );
+        } else if s.stage == Stage::Starting {
             c.mid("Connecting…", b(149., 410., 257., 49.), 15, CYAN);
         } else {
             self.button(
@@ -309,8 +316,10 @@ impl PageArt<'_, '_> {
                 WHITE,
             );
             c.text(
-                if s.message.is_empty() {
-                    "Ready to send and receive files."
+                if s.text_offer.is_some() {
+                    "Review incoming text in Studio › Phone Bridge."
+                } else if s.message.is_empty() {
+                    "For text, open Studio › Phone Bridge."
                 } else {
                     &s.message
                 },
@@ -376,7 +385,7 @@ pub fn draw(c: &Canvas, state: &State, hits: &mut Hits) {
     let s = &phone.view;
     let mut art = PageArt { c, hits };
     match s.stage {
-        Stage::Idle | Stage::Starting => art.idle(s),
+        Stage::Idle | Stage::Starting => art.idle(s, phone.disabled),
         Stage::Scan => art.scan(s),
         Stage::Confirm => art.confirm(s),
         Stage::Paired => art.connected(phone),

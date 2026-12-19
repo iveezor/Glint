@@ -107,7 +107,8 @@ impl Slide {
         } else if resize > 0. {
             (110. + resize * 0.038).min(146.)
         } else {
-            (86. + distance * 0.16).min(115.)
+            // Even a full 44-DIP Orbit step settles within 3 DIP by 50 ms.
+            (76. + distance * 0.16).min(115.)
         };
         Self { from, to, duration }
     }

@@ -128,11 +128,14 @@ pub(super) unsafe fn panel_light(scene: &Scene, dock: HWND) -> Result<Compositio
         (&1u32 as *const u32).cast(),
         4,
     )?;
+    frost(scene, (7.5 * scene.scale).clamp(5.5, 16.))
+}
+pub(super) fn frost(scene: &Scene, sigma: f32) -> Result<CompositionEffectBrush> {
     let host = scene
         .comp
         .CreateHostBackdropBrush()?
         .cast::<CompositionBrush>()?;
-    gaussian(scene, &host, (7.5 * scene.scale).clamp(5.5, 16.), false)
+    gaussian(scene, &host, sigma, false)
 }
 fn blur(scene: &Scene, source: &CompositionBrush) -> Result<CompositionMaskBrush> {
     let comp = &scene.comp;

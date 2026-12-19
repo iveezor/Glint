@@ -164,7 +164,7 @@ unsafe fn edge_at(h: HWND) -> Edge {
 // The dispatcher and the out-of-context event hook use the UI thread.
 // Never hold a Rust borrow across a Win32 call that can dispatch messages.
 thread_local! {
-    static CARDS:Cell<[HWND;24]>=const {Cell::new([NULL;24])};
+    static CARDS:Cell<[HWND;crate::widgets::TOTAL_IDS]>=const {Cell::new([NULL;crate::widgets::TOTAL_IDS])};
     static DOCK:Cell<HWND>=const {Cell::new(NULL)};
     static ROOT:Cell<HWND>=const {Cell::new(NULL)};
     static SHELL:Cell<HWND>=const {Cell::new(NULL)};
@@ -555,7 +555,7 @@ unsafe extern "system" fn foreground(
 pub(super) struct Stack(HWINEVENTHOOK);
 impl Stack {
     pub fn install(&mut self, dock: HWND, cards: &BTreeMap<usize, Card>, root: isize) {
-        let mut handles = [NULL; 24];
+        let mut handles = [NULL; crate::widgets::TOTAL_IDS];
         for (&id, c) in cards {
             handles[id] = c.hwnd;
         }
@@ -588,7 +588,7 @@ impl Stack {
                 let _ = UnhookWinEvent(std::mem::take(&mut self.0));
             }
         }
-        CARDS.set([NULL; 24]);
+        CARDS.set([NULL; crate::widgets::TOTAL_IDS]);
         DOCK.set(NULL);
         ROOT.set(NULL);
         MOVED.set(None);

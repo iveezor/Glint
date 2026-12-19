@@ -146,6 +146,15 @@ impl Endpoint {
             }
             let mut changed = false;
             let mut failed = false;
+            if let Some(offer) = t.state.text_offer.as_ref().filter(|o| o.expired()) {
+                let id = offer.id;
+                if let Some(p) = &mut peer {
+                    failed |= t
+                        .text_command(p, super::clipboard::Command::Dismiss(id))
+                        .is_err();
+                    changed = true;
+                }
+            }
             while let Ok(mut phone) = new.try_recv() {
                 if client.is_some_and(|id| id != phone.client) {
                     let _ = phone
@@ -178,6 +187,16 @@ impl Endpoint {
             while let Ok(command) = rx.try_recv() {
                 changed = true;
                 match command {
+                    Request::Text(connection, command)
+                        if t.state.stage == Stage::Paired
+                            && t.state.connection == connection
+                            && !failed
+                            && !stop.load(Ordering::Acquire) =>
+                    {
+                        if let Some(p) = &mut peer {
+                            failed |= t.text_command(p, command).is_err();
+                        }
+                    }
                     Request::Tap(Tap::Allow(code))
                         if t.state.stage == Stage::Confirm
                             && code == t.state.code
@@ -285,6 +304,7 @@ impl Endpoint {
                 break OFFLINE;
             }
         };
+        t.revoke_text();
         if let Some(mut p) = peer {
             let _=p.json(json!({"op":"end","message":if reason==EXPIRED{"Pairing code expired."}else{"Disconnected from Glint."}}));
         }

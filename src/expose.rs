@@ -19,6 +19,7 @@ use crate::{
     paint::*,
     preview,
     shell::{self, Item, Thumb, Window},
+    suite::window_mgr::expose_v2::{self, DesktopMoveResult, DesktopRenameSession},
     ui, winkey,
 };
 use std::{
@@ -42,8 +43,8 @@ use windows::{
         UI::{
             Input::KeyboardAndMouse::{
                 GetKeyState, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_BACK, VK_CONTROL,
-                VK_D, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_MENU, VK_NEXT,
-                VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_TAB, VK_UP, VK_V, VK_W,
+                VK_D, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F2, VK_HOME, VK_LEFT, VK_MENU,
+                VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_TAB, VK_UP, VK_V, VK_W,
             },
             WindowsAndMessaging::*,
         },
@@ -1282,6 +1283,8 @@ pub struct Expose {
     app_names: Vec<String>,
     filtered: Vec<usize>,
     desktops: Vec<DesktopInfo>,
+    rename: Option<(DesktopRenameSession, String)>,
+    feedback: Option<String>,
     plan: GridPlan,
     cards: Vec<CardVisual>,
     query: String,
@@ -1431,6 +1434,8 @@ impl Expose {
                 app_names,
                 filtered,
                 desktops,
+                rename: None,
+                feedback: None,
                 plan,
                 cards: Vec::new(),
                 query: String::new(),
@@ -1803,7 +1808,21 @@ impl Expose {
             } else {
                 c.w - badge_w - 14.
             };
-            if has_q {
+            if let Some((edit, _)) = &self.rename {
+                c.bold(
+                    &format!("Rename   {}│", edit.draft),
+                    b(44., 0., (text_right - 44.).max(32.), c.h),
+                    14,
+                    WHITE,
+                );
+            } else if let Some(message) = &self.feedback {
+                c.text(
+                    message,
+                    b(44., 0., (text_right - 44.).max(32.), c.h),
+                    13,
+                    ACTIVE_CHIP_INK,
+                );
+            } else if has_q {
                 c.bold(
                     &self.query,
                     b(44., 0., (text_right - 44.).max(32.), c.h),
@@ -1817,7 +1836,11 @@ impl Expose {
                 c.sym("\u{e711}", clr, 10, if clear_hot { WHITE } else { DIM });
             } else {
                 c.text(
-                    "Search open windows…",
+                    if compact {
+                        "Search windows…"
+                    } else {
+                        "Search windows · F2 rename · Drag to desktop"
+                    },
                     b(44., 0., (text_right - 44.).max(32.), c.h),
                     14,
                     FAINT,
@@ -1825,7 +1848,16 @@ impl Expose {
             }
             let badge = b(c.w - badge_w - 8., 7., badge_w, c.h - 14.);
             c.fill(badge, 15., TILE);
-            c.mid(&count_text, badge, 12, DIM);
+            c.mid(
+                if self.rename.is_some() {
+                    "↵ Save"
+                } else {
+                    &count_text
+                },
+                badge,
+                12,
+                DIM,
+            );
         })
     }
 
@@ -1845,7 +1877,10 @@ impl Expose {
                 );
                 let active = self.desktops.get(chip.index).is_some_and(|d| d.active);
                 let is_hot = hot == Hit::Desktop(chip.index);
-                if active {
+                if is_hot && matches!(self.pressed, Some(Hit::Card(_))) {
+                    c.fill(r, 15., 0x604da6e4);
+                    c.border(inset(r, 0.5), 14.5, BLUE, 1.5);
+                } else if active {
                     c.fill(r, 15., ACTIVE_CHIP_BG);
                     c.border(inset(r, 0.5), 14.5, ACTIVE_CHIP_RIM, 0.85);
                 } else if is_hot {
@@ -1859,6 +1894,12 @@ impl Expose {
                     } else {
                         DIM
                     };
+                    if let Some((edit, _)) = &self.rename {
+                        if edit.desktop_index == chip.index {
+                            c.mid(&format!("{}│", edit.draft), r, 12, BLUE);
+                            continue;
+                        }
+                    }
                     c.mid(&d.name, r, 12, ink);
                 }
             }
@@ -1904,6 +1945,102 @@ impl Expose {
         })
     }
 
+    fn start_rename(&mut self, scene: &Scene, s: &State, idx: usize) -> Result<()> {
+        let Some(desk) = self.desktops.get(idx) else {
+            return Ok(());
+        };
+        let id = if s.demo {
+            String::new()
+        } else {
+            let live = expose_v2::discover_system_desktops();
+            let Some(target) = live
+                .get(idx)
+                .filter(|d| d.guid().is_some() && d.name == desk.name)
+            else {
+                self.feedback = Some("Desktop changed or unavailable. Reopen Exposé.".into());
+                return self.paint_search(scene);
+            };
+            target.id.clone()
+        };
+        self.feedback = None;
+        let mut edit = DesktopRenameSession::begin(idx, &desk.name);
+        edit.draft.clear();
+        self.rename = Some((edit, id));
+        self.paint_search(scene)?;
+        self.paint_strip(scene)
+    }
+
+    fn finish_rename(&mut self, scene: &Scene, s: &State, save: bool) -> Result<()> {
+        if let Some((edit, id)) = self.rename.take().filter(|_| save) {
+            let name = edit.sanitized_draft();
+            let idx = edit.desktop_index;
+            if name.is_empty() {
+                self.feedback = Some("A desktop needs a name".into());
+            } else if let Some(d) = self.desktops.get_mut(idx) {
+                let saved = s.demo
+                    || (expose_v2::discover_system_desktops()
+                        .get(idx)
+                        .is_some_and(|target| {
+                            target.id == id && target.name == edit.original_name
+                        })
+                        && expose_v2::persist_desktop_name_to_registry(&id, &name)
+                        && expose_v2::discover_system_desktops()
+                            .iter()
+                            .any(|t| t.id == id && t.name == name));
+                if saved {
+                    d.name = name;
+                } else {
+                    self.feedback = Some("Couldn't save the desktop name. Reopen Exposé.".into());
+                }
+            }
+        }
+        self.paint_search(scene)?;
+        self.paint_strip(scene)
+    }
+
+    fn drop_card(&mut self, s: &State, card: usize, index: usize) -> String {
+        let Some(target) = self.desktops.get(index) else {
+            return "Desktop no longer available".into();
+        };
+        if target.active {
+            return "Window is already on this desktop".into();
+        }
+        let Some(card) = self.cards.get(card) else {
+            return "Window no longer available".into();
+        };
+        if s.demo {
+            return "Demo mode · Window left in place".into();
+        }
+        if !self
+            .wins
+            .iter()
+            .any(|w| w.hwnd == card.hwnd && w.pid == card.pid && w.alive())
+        {
+            return "The window has closed".into();
+        }
+        let desktops = expose_v2::discover_system_desktops();
+        let Some(dest) = desktops
+            .get(index)
+            .filter(|d| d.name == target.name && !d.active)
+        else {
+            return "Desktop changed. Reopen Exposé.".into();
+        };
+        match expose_v2::move_window_to_desktop_com(card.hwnd.0 as isize, &dest.id, dest.guid()) {
+            DesktopMoveResult::MovedViaCom { .. } => {
+                self.wins.retain(|w| w.hwnd != card.hwnd);
+                self.app_names = self
+                    .wins
+                    .iter()
+                    .enumerate()
+                    .map(|(i, w)| resolve_item(s, i, w).name)
+                    .collect();
+                format!("Moved to {}", dest.name)
+            }
+            DesktopMoveResult::Failed { reason }
+            | DesktopMoveResult::MovedViaFallback { reason, .. } => reason,
+        }
+    }
+
     pub fn handle_mouse(
         &mut self,
         scene: &Scene,
@@ -1936,11 +2073,19 @@ impl Expose {
                 self.update_hover(scene, s, -1., -1.)?;
             }
             WM_LBUTTONDOWN | WM_MBUTTONDOWN => {
+                self.feedback = None;
+                if self.rename.is_some() {
+                    self.finish_rename(scene, s, false)?;
+                }
                 self.pressed = Some(self.plan.hit(x, y, !self.query.is_empty()));
             }
             WM_LBUTTONUP => {
                 let hit = self.plan.hit(x, y, !self.query.is_empty());
-                if self.pressed.take() == Some(hit) {
+                let pressed = self.pressed.take();
+                if let (Some(Hit::Card(card)), Hit::Desktop(idx)) = (pressed, hit) {
+                    self.feedback = Some(self.drop_card(s, card, idx));
+                    self.reflow(scene, dock_hwnd, clock, s, true)?;
+                } else if pressed == Some(hit) {
                     return self.activate_hit(scene, dock_hwnd, clock, s, hit);
                 }
             }
@@ -1956,6 +2101,10 @@ impl Expose {
             }
             WM_RBUTTONUP => {
                 self.pressed = None;
+                if let Hit::Desktop(index) = self.plan.hit(x, y, !self.query.is_empty()) {
+                    self.start_rename(scene, s, index)?;
+                    return Ok(Outcome::Keep);
+                }
                 return Ok(Outcome::Dismiss);
             }
             WM_MOUSEWHEEL => {
@@ -2054,6 +2203,24 @@ impl Expose {
         let ctrl =
             unsafe { GetKeyState(VK_CONTROL.0 as i32) < 0 && GetKeyState(VK_MENU.0 as i32) >= 0 };
         let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) < 0 };
+        if self.rename.is_some() {
+            if key == VK_ESCAPE.0 || key == VK_RETURN.0 {
+                self.finish_rename(scene, s, key == VK_RETURN.0)?;
+            }
+            return Ok(Outcome::Keep);
+        }
+        if key == VK_F2.0 {
+            let idx = match self.hot {
+                Hit::Desktop(idx) => idx,
+                _ => self
+                    .desktops
+                    .iter()
+                    .position(|d| d.active)
+                    .unwrap_or_default(),
+            };
+            self.start_rename(scene, s, idx)?;
+            return Ok(Outcome::Keep);
+        }
         if ctrl && matches!(key, k if k == VK_LEFT.0 || k == VK_RIGHT.0) {
             return Ok(Outcome::SwitchDesktop(if key == VK_LEFT.0 {
                 -1
@@ -2135,6 +2302,16 @@ impl Expose {
         s: &State,
         ch: char,
     ) -> Result<()> {
+        if let Some((edit, _)) = &mut self.rename {
+            if ch == '\u{8}' {
+                edit.backspace()
+            } else {
+                edit.push_char(ch)
+            }
+            self.paint_strip(scene)?;
+            return self.paint_search(scene);
+        }
+        self.feedback = None;
         if ch == '\u{8}' {
             if self.query.pop().is_none() {
                 return Ok(());

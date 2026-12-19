@@ -278,8 +278,19 @@ impl PrismCompanion {
             }
         } else {
             self.mood = CompanionMood::Hidden;
-            self.celebration_remaining_secs = 0.0;
-            self.particles.clear();
+            self.reset_motion();
+        }
+    }
+
+    pub fn reset_motion(&mut self) {
+        self.celebration_remaining_secs = 0.0;
+        self.particles.clear();
+        self.hop = Spring1D::new(0.0, 180.0, 16.0);
+        self.tilt = Spring1D::new(0.0, 90.0, 16.0);
+        self.curl = Spring1D::new(0.0, 48.0, 12.0);
+        self.gaze = Spring2D::new(72.0, 14.0);
+        if self.enabled {
+            self.mood = CompanionMood::Perching;
         }
     }
 
@@ -392,13 +403,19 @@ impl PrismCompanion {
             return PrismStepOutcome::YieldedZeroCpu;
         }
 
-        let dt = dt_secs.clamp(0.0, 0.05);
-        self.clock_secs += dt;
+        // Keep the spring integrator stable but age the burst in real time,
+        // including a long gap while the dock was tucked away.
+        let elapsed = dt_secs.max(0.0);
+        let dt = elapsed.min(0.05);
+        self.clock_secs += elapsed;
+        if elapsed > CELEBRATION_DURATION_SECS && self.celebration_remaining_secs > 0.0 {
+            self.reset_motion();
+        }
         let (ax, ay) = self.perch_anchor(metrics);
 
         // Determine active mood & spring targets.
         if self.celebration_remaining_secs > 0.0 {
-            self.celebration_remaining_secs = (self.celebration_remaining_secs - dt).max(0.0);
+            self.celebration_remaining_secs = (self.celebration_remaining_secs - elapsed).max(0.0);
             self.mood = CompanionMood::Celebrating;
             self.curl.target = 0.0;
             self.hop.target = 0.0;
@@ -443,7 +460,7 @@ impl PrismCompanion {
         // Step starlight burst particles with gentle buoyancy + gravity settle.
         const GRAVITY_DIPS_S2: f32 = 125.0;
         for p in &mut self.particles {
-            p.age += dt;
+            p.age += elapsed;
             p.vy += GRAVITY_DIPS_S2 * dt;
             p.vx *= (1.0 - 1.4 * dt).max(0.0);
             p.x += p.vx * dt;

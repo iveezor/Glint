@@ -29,7 +29,7 @@ use std::{
     path::{Path, PathBuf},
 };
 use windows::{
-    core::{GUID, HSTRING, PCWSTR},
+    core::{Interface, GUID, HSTRING, PCWSTR},
     Devices::{
         Bluetooth::{
             BluetoothConnectionStatus, BluetoothLEDevice,
@@ -49,16 +49,16 @@ use windows::{
             },
             Properties::DEVPROPTYPE,
         },
-        Foundation::{DEVPROPKEY, HWND, LPARAM, POINT, WPARAM},
-        Graphics::Gdi::ScreenToClient,
+        Foundation::{DEVPROPKEY, HWND},
         System::{
             Com::{CoCreateInstance, CLSCTX_ALL},
             Variant::VARIANT,
         },
         UI::{
             Accessibility::{
-                CUIAutomation, IUIAutomation, IUIAutomationInvokePattern, TreeScope_Subtree,
-                UIA_ButtonControlTypeId, UIA_ControlTypePropertyId, UIA_InvokePatternId,
+                CUIAutomation, IUIAutomation, IUIAutomationElement3, IUIAutomationInvokePattern,
+                TreeScope_Subtree, UIA_ButtonControlTypeId, UIA_ControlTypePropertyId,
+                UIA_InvokePatternId,
             },
             Input::XboxController::{
                 XInputGetBatteryInformation, BATTERY_DEVTYPE_GAMEPAD, BATTERY_LEVEL_EMPTY,
@@ -66,10 +66,7 @@ use windows::{
                 BATTERY_TYPE_DISCONNECTED, BATTERY_TYPE_NIMH, BATTERY_TYPE_WIRED,
                 XINPUT_BATTERY_INFORMATION,
             },
-            WindowsAndMessaging::{
-                FindWindowExW, FindWindowW, PostMessageW, WM_CONTEXTMENU, WM_LBUTTONDOWN,
-                WM_LBUTTONUP, WM_RBUTTONDOWN, WM_RBUTTONUP,
-            },
+            WindowsAndMessaging::{FindWindowExW, FindWindowW},
         },
     },
 };
@@ -250,10 +247,10 @@ fn is_shell_chrome_button(name: &str, automation_id: &str) -> bool {
             | "system tray chevron"
             | "notification chevron"
     ) || a.starts_with("appid:")
+        || a.contains("chevron")
         || a == "startbutton"
         || a == "searchbutton"
         || a == "taskviewbutton"
-        || a == "systemtrayicon"
 }
 
 // ============================================================================
@@ -334,11 +331,28 @@ pub fn enumerate_system_tray_icons() -> Vec<TrayIconEntry> {
                     .CurrentAutomationId()
                     .map(|s| s.to_string())
                     .unwrap_or_default();
+                let class = elem
+                    .CurrentClassName()
+                    .map(|s| s.to_string())
+                    .unwrap_or_default();
+                // On Windows 11 the entire taskbar may be the UIA root.
+                // Never treat ordinary pinned task buttons as notification icons.
+                if container == TrayContainer::Taskbar
+                    && !class.contains("NotifyIcon")
+                    && !class.contains("TrayIcon")
+                    && !automation_id.to_ascii_lowercase().contains("trayicon")
+                    && !automation_id.to_ascii_lowercase().contains("notifyicon")
+                    && !matches!(class.as_str(), "ToolbarWindow32" | "Button")
+                {
+                    continue;
+                }
                 if is_shell_chrome_button(&name, &automation_id) {
                     continue;
                 }
                 let rect = elem.CurrentBoundingRectangle().unwrap_or_default();
-                let key = if !automation_id.trim().is_empty() {
+                let key = if !automation_id.trim().is_empty()
+                    && !automation_id.eq_ignore_ascii_case("SystemTrayIcon")
+                {
                     normalize_tray_key(&automation_id)
                 } else {
                     normalize_tray_key(&name)
@@ -362,91 +376,95 @@ pub fn enumerate_system_tray_icons() -> Vec<TrayIconEntry> {
     results
 }
 
-/// Dispatches a left-click (UIA `InvokePattern` with message fallback) or right-click
-/// (native context-menu coordinate proxy) onto a discovered tray icon.
+/// Resolve the live UIA element again instead of sending clicks to coordinates
+/// which could now belong to another application after an Explorer refresh.
 pub fn dispatch_tray_click(icon: &TrayIconEntry, click: TrayClickKind) -> Result<(), String> {
-    if icon.source_hwnd == 0 {
-        return Err("tray icon has no native container HWND".into());
-    }
-    let hwnd = HWND(icon.source_hwnd as *mut core::ffi::c_void);
+    let current = enumerate_system_tray_icons()
+        .into_iter()
+        .find(|i| {
+            i.key == icon.key
+                && i.name == icon.name
+                && i.automation_id == icon.automation_id
+                && i.container == icon.container
+                && i.source_hwnd == icon.source_hwnd
+        })
+        .ok_or("Tray changed. Refresh and select the icon again.")?;
+    dispatch_button(Some(&current), click)
+}
 
-    // For Left click, prefer UIA InvokePattern directly so hidden/offscreen tray items activate.
-    if click == TrayClickKind::Left {
-        let _com = ComGuard::enter();
-        if let Ok(uia) =
-            unsafe { CoCreateInstance::<_, IUIAutomation>(&CUIAutomation, None, CLSCTX_ALL) }
-        {
-            if let Ok(button_cond) = unsafe {
-                uia.CreatePropertyCondition(
-                    UIA_ControlTypePropertyId,
-                    &VARIANT::from(UIA_ButtonControlTypeId.0),
-                )
-            } {
-                if let Ok(root) = unsafe { uia.ElementFromHandle(hwnd) } {
-                    if let Ok(found) = unsafe { root.FindAll(TreeScope_Subtree, &button_cond) } {
-                        let len = unsafe { found.Length().unwrap_or(0) };
-                        for i in 0..len {
-                            let Ok(elem) = (unsafe { found.GetElement(i) }) else {
-                                continue;
-                            };
-                            let elem_name = unsafe {
-                                elem.CurrentName()
-                                    .map(|s| s.to_string())
-                                    .unwrap_or_default()
-                            };
-                            let elem_aid = unsafe {
-                                elem.CurrentAutomationId()
-                                    .map(|s| s.to_string())
-                                    .unwrap_or_default()
-                            };
-                            let matched = (!icon.automation_id.is_empty()
-                                && elem_aid == icon.automation_id)
-                                || elem_name.trim() == icon.name;
-                            if matched {
-                                if let Ok(invoke) = unsafe {
-                                    elem.GetCurrentPatternAs::<IUIAutomationInvokePattern>(
-                                        UIA_InvokePatternId,
-                                    )
-                                } {
-                                    if unsafe { invoke.Invoke() }.is_ok() {
-                                        return Ok(());
-                                    }
-                                }
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
+pub(crate) fn toggle_overflow() -> Result<(), String> {
+    dispatch_button(None, TrayClickKind::Left)
+}
 
-    // Coordinate proxy fallback (and primary path for Right-click native context menus).
-    let cx = (icon.bounds.0 + icon.bounds.2) / 2;
-    let cy = (icon.bounds.1 + icon.bounds.3) / 2;
-    let mut pt = POINT { x: cx, y: cy };
+fn matches_button(icon: Option<&TrayIconEntry>, name: &str, id: &str) -> bool {
+    if let Some(icon) = icon {
+        return name.trim() == icon.name && id == icon.automation_id;
+    }
+    matches!(
+        name.trim().to_ascii_lowercase().as_str(),
+        "show hidden icons" | "system tray chevron" | "notification chevron"
+    ) || matches!(
+        id.to_ascii_lowercase().as_str(),
+        "systemtrayiconchevron"
+            | "systemtray.chevronbutton"
+            | "systemtraychevron"
+            | "chevronbutton"
+    )
+}
+
+fn dispatch_button(icon: Option<&TrayIconEntry>, click: TrayClickKind) -> Result<(), String> {
+    let _com = ComGuard::enter();
     unsafe {
-        let _ = ScreenToClient(hwnd, &mut pt);
-        let client_lparam = LPARAM(((pt.y as isize & 0xFFFF) << 16) | (pt.x as isize & 0xFFFF));
-        let screen_lparam = LPARAM(((cy as isize & 0xFFFF) << 16) | (cx as isize & 0xFFFF));
-        match click {
-            TrayClickKind::Left => {
-                let _ = PostMessageW(Some(hwnd), WM_LBUTTONDOWN, WPARAM(1), client_lparam);
-                let _ = PostMessageW(Some(hwnd), WM_LBUTTONUP, WPARAM(0), client_lparam);
+        let hwnd = if let Some(icon) = icon {
+            HWND(icon.source_hwnd as *mut _)
+        } else {
+            FindWindowW(windows::core::w!("Shell_TrayWnd"), PCWSTR::null())
+                .map_err(|_| "Windows tray unavailable")?
+        };
+        let uia: IUIAutomation =
+            CoCreateInstance(&CUIAutomation, None, CLSCTX_ALL).map_err(|e| e.to_string())?;
+        let root = uia.ElementFromHandle(hwnd).map_err(|e| e.to_string())?;
+        let cond = uia
+            .CreatePropertyCondition(
+                UIA_ControlTypePropertyId,
+                &VARIANT::from(UIA_ButtonControlTypeId.0),
+            )
+            .map_err(|e| e.to_string())?;
+        let buttons = root
+            .FindAll(TreeScope_Subtree, &cond)
+            .map_err(|e| e.to_string())?;
+        let mut target = None;
+        for i in 0..buttons.Length().map_err(|e| e.to_string())? {
+            let Ok(button) = buttons.GetElement(i) else {
+                continue;
+            };
+            let name = button
+                .CurrentName()
+                .map(|s| s.to_string())
+                .unwrap_or_default();
+            let id = button
+                .CurrentAutomationId()
+                .map(|s| s.to_string())
+                .unwrap_or_default();
+            if !matches_button(icon, &name, &id) {
+                continue;
             }
-            TrayClickKind::Right => {
-                let _ = PostMessageW(Some(hwnd), WM_RBUTTONDOWN, WPARAM(2), client_lparam);
-                let _ = PostMessageW(Some(hwnd), WM_RBUTTONUP, WPARAM(0), client_lparam);
-                let _ = PostMessageW(
-                    Some(hwnd),
-                    WM_CONTEXTMENU,
-                    WPARAM(hwnd.0 as usize),
-                    screen_lparam,
-                );
+            if target.is_some() {
+                return Err("Ambiguous tray icon. Open it from Windows.".into());
             }
+            target = Some(button);
         }
+        let target = target.ok_or("Windows did not expose this tray button")?;
+        match click {
+            TrayClickKind::Left => target
+                .GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
+                .and_then(|p| p.Invoke()),
+            TrayClickKind::Right => target
+                .cast::<IUIAutomationElement3>()
+                .and_then(|p| p.ShowContextMenu()),
+        }
+        .map_err(|e| format!("Explorer rejected this tray action. {e}"))
     }
-    Ok(())
 }
 
 // ============================================================================
@@ -947,6 +965,15 @@ impl TrayHubController {
         &self.batteries
     }
 
+    pub(crate) fn accept_scan(
+        &mut self,
+        icons: Vec<TrayIconEntry>,
+        batteries: Vec<PeripheralBattery>,
+    ) -> Vec<LowBatteryAlert> {
+        self.icons = icons;
+        self.update_batteries(batteries)
+    }
+
     /// Refreshes native UIA tray icons and multi-source peripheral batteries.
     /// Returns any newly triggered low-battery (<15%) alerts!
     pub fn refresh_live(&mut self, include_gatt: bool) -> Vec<LowBatteryAlert> {
@@ -1028,6 +1055,22 @@ impl TrayHubLayout {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tray_action_never_matches_id_or_name_alone() {
+        let icon = TrayIconEntry {
+            key: "one".into(),
+            automation_id: "SystemTrayIcon".into(),
+            name: "One".into(),
+            container: TrayContainer::Overflow,
+            bounds: (0, 0, 0, 0),
+            source_hwnd: 0,
+        };
+        assert!(matches_button(Some(&icon), "One", "SystemTrayIcon"));
+        assert!(!matches_button(Some(&icon), "Two", "SystemTrayIcon"));
+        assert!(!matches_button(Some(&icon), "One", "other"));
+        assert!(!matches_button(None, "One", "SystemTrayIcon"));
+    }
 
     #[test]
     fn tray_rules_persist_and_partition_pinned_overflow_hidden() {

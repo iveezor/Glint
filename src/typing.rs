@@ -18,7 +18,10 @@ pub fn unit(pending: &mut Option<u16>, next: u16) -> Option<char> {
     }
 }
 pub fn append(text: &mut String, block: &str) -> bool {
-    let room = LIMIT.saturating_sub(text.chars().count());
+    append_bounded(text, block, LIMIT)
+}
+fn append_bounded(text: &mut String, block: &str, limit: usize) -> bool {
+    let room = limit.saturating_sub(text.chars().count());
     let start = text.len();
     text.extend(
         block
@@ -34,6 +37,12 @@ pub fn append(text: &mut String, block: &str) -> bool {
     text.len() != start
 }
 pub fn paste(hwnd: HWND, text: &mut String) -> bool {
+    paste_bounded(hwnd, text, LIMIT)
+}
+pub fn paste_long(hwnd: HWND, text: &mut String) -> bool {
+    paste_bounded(hwnd, text, 4096)
+}
+fn paste_bounded(hwnd: HWND, text: &mut String, limit: usize) -> bool {
     unsafe {
         if OpenClipboard(Some(hwnd)).is_err() {
             return false;
@@ -41,7 +50,7 @@ pub fn paste(hwnd: HWND, text: &mut String) -> bool {
         let mut changed = false;
         if let Ok(h) = GetClipboardData(CF_UNICODETEXT.0 as u32) {
             let mem = HGLOBAL(h.0);
-            let len = (GlobalSize(mem) / 2).min(4 * LIMIT + 4);
+            let len = (GlobalSize(mem) / 2).min(4 * limit + 4);
             let data = GlobalLock(mem).cast::<u16>();
             if !data.is_null() {
                 let slice = std::slice::from_raw_parts(data, len);
@@ -49,7 +58,7 @@ pub fn paste(hwnd: HWND, text: &mut String) -> bool {
                 if end > 0 && (0xd800..=0xdbff).contains(&slice[end - 1]) {
                     end -= 1;
                 }
-                changed = append(text, &String::from_utf16_lossy(&slice[..end]));
+                changed = append_bounded(text, &String::from_utf16_lossy(&slice[..end]), limit);
                 let _ = GlobalUnlock(mem);
             }
         }

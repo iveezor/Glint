@@ -53,6 +53,8 @@ pub struct OverlaysDomain {
     pub gaming_yielding: bool,
     pub focus_active: bool,
     pub reduce_motion: bool,
+    pub power_error: Option<String>,
+    pub awake_error: Option<String>,
     last_metrics: Option<ResponsiveMetrics>,
 }
 
@@ -69,6 +71,8 @@ impl OverlaysDomain {
             gaming_yielding: false,
             focus_active: false,
             reduce_motion: false,
+            power_error: None,
+            awake_error: None,
             last_metrics: None,
         }
     }
@@ -80,6 +84,9 @@ impl OverlaysDomain {
         focus_active: bool,
         reduce_motion: bool,
     ) {
+        if (gaming_yielding && !self.gaming_yielding) || (reduce_motion && !self.reduce_motion) {
+            self.prism_pet.reset_motion();
+        }
         self.gaming_yielding = gaming_yielding;
         self.focus_active = focus_active;
         self.reduce_motion = reduce_motion;
@@ -118,6 +125,9 @@ impl OverlaysDomain {
 
     /// Synchronizes cross-feature indicators (peripheral pill dots, scheduled countdowns, eye-care pill).
     pub fn sync_cross_feature_state(&mut self, now_ms: u64) {
+        if !self.live_activity.is_enabled() {
+            return;
+        }
         self.live_activity.set_peripheral_flags(
             self.privacy_shield.is_shield_active(),
             self.caffeine.is_awake(),
@@ -145,11 +155,28 @@ impl OverlaysDomain {
         if !self.live_activity.prune_expired(now_ms).is_empty() {
             dirty |= DirtyFlags::CENTER_PILL;
         }
-        if let Ok(Some(_)) = self.power_overlay.tick(now_ms) {
-            dirty |= DirtyFlags::DOCK | DirtyFlags::CENTER_PILL;
+        if let Some(timer) = self.power_overlay.scheduled_timer() {
+            if timer.is_due(now_ms) {
+                self.power_error = if self.gaming_yielding {
+                    self.power_overlay.cancel_schedule();
+                    Some("Timer cancelled during gaming yield".into())
+                } else {
+                    self.power_overlay.tick(now_ms).err()
+                };
+                dirty |= DirtyFlags::DOCK | DirtyFlags::CENTER_PILL;
+            }
         }
-        if let Ok(true) = self.caffeine.tick(now_ms) {
-            dirty |= DirtyFlags::DOCK | DirtyFlags::CENTER_PILL;
+        // Expiry and release must run even when telemetry and animation yield.
+        match self.caffeine.tick(now_ms) {
+            Ok(true) => {
+                self.awake_error = None;
+                dirty |= DirtyFlags::DOCK | DirtyFlags::CENTER_PILL;
+            }
+            Err(error) => {
+                self.awake_error = Some(error);
+                dirty |= DirtyFlags::DOCK;
+            }
+            Ok(false) => {}
         }
 
         let prev_phase = self.eyecare.phase().clone();
@@ -159,6 +186,12 @@ impl OverlaysDomain {
             dirty |= DirtyFlags::CENTER_PILL | DirtyFlags::DOCK;
         }
 
+        if self.gaming_yielding {
+            if !dirty.is_empty() {
+                self.sync_cross_feature_state(now_ms);
+            }
+            return dirty;
+        }
         let metrics = self.viewport_metrics();
         let prism_ctx = self.prism_tick_context(cursor_dip);
         if self
@@ -172,6 +205,9 @@ impl OverlaysDomain {
         }
 
         self.sync_cross_feature_state(now_ms);
+        if self.power_overlay.scheduled_timer().is_some() {
+            dirty |= DirtyFlags::CENTER_PILL;
+        }
         dirty
     }
 
@@ -447,7 +483,18 @@ impl FeatureRuntime for OverlaysDomain {
                         self.sync_cross_feature_state(now_ms);
                         ActionOutcome::handled(
                             FeatureId::F21PowerOverlay,
-                            format!("executed power action {action:?}"),
+                            self.power_overlay
+                                .scheduled_timer()
+                                .filter(|_| {
+                                    matches!(
+                                        action,
+                                        crate::suite::PowerAction::ScheduleSleepMinutes(_)
+                                    )
+                                })
+                                .map_or_else(
+                                    || format!("Windows accepted {action:?}"),
+                                    |timer| timer.format_badge(now_ms),
+                                ),
                             DirtyFlags::DOCK | DirtyFlags::CENTER_PILL,
                         )
                     }
@@ -461,7 +508,6 @@ impl FeatureRuntime for OverlaysDomain {
                 let res = if *presentation {
                     self.caffeine.set_presentation_mode(true, now_ms)
                 } else {
-                    let _ = self.caffeine.set_presentation_mode(false, now_ms);
                     match minutes {
                         Some(0) => self.caffeine.deactivate_manual(now_ms),
                         Some(30) => {
@@ -559,6 +605,12 @@ impl FeatureRuntime for OverlaysDomain {
                 )
             }
             SuiteAction::TriggerPrismCelebration => {
+                if self.gaming_yielding || self.reduce_motion {
+                    return ActionOutcome::rejected(
+                        FeatureId::F50PrismCompanion,
+                        "Animation paused by gaming yield or reduced motion",
+                    );
+                }
                 let metrics = self.viewport_metrics();
                 if self.prism_pet.trigger_celebration(&metrics) {
                     ActionOutcome::handled(
@@ -587,17 +639,11 @@ impl FeatureRuntime for OverlaysDomain {
                         self.power_overlay.open();
                         ActionOutcome::handled(*feature, "opened Power Overlay", DirtyFlags::DOCK)
                     }
-                    FeatureId::F22KeepAwake => {
-                        let _ =
-                            self.caffeine
-                                .activate_preset(AwakePreset::Indefinite, true, now_ms);
-                        self.sync_cross_feature_state(now_ms);
-                        ActionOutcome::handled(
-                            *feature,
-                            "Keep-Awake enabled",
-                            DirtyFlags::DOCK | DirtyFlags::CENTER_PILL,
-                        )
-                    }
+                    FeatureId::F22KeepAwake => ActionOutcome::handled(
+                        *feature,
+                        self.caffeine.snapshot(now_ms).summary,
+                        DirtyFlags::CENTER_PILL,
+                    ),
                     FeatureId::F42StreamerShield => {
                         self.privacy_shield.set_manual_shield(true);
                         self.sync_cross_feature_state(now_ms);
@@ -608,7 +654,9 @@ impl FeatureRuntime for OverlaysDomain {
                         )
                     }
                     FeatureId::F49EyeCareGuard => {
-                        self.eyecare.set_enabled(true);
+                        if !self.eyecare.is_enabled() {
+                            return ActionOutcome::rejected(*feature, "Enable Eye Care first");
+                        }
                         ActionOutcome::handled(
                             *feature,
                             "Eye-Care Guard enabled",
@@ -616,7 +664,12 @@ impl FeatureRuntime for OverlaysDomain {
                         )
                     }
                     FeatureId::F50PrismCompanion => {
-                        self.prism_pet.set_enabled(true);
+                        if !self.prism_pet.is_enabled() {
+                            return ActionOutcome::rejected(
+                                *feature,
+                                "Enable Prism Companion first",
+                            );
+                        }
                         ActionOutcome::handled(
                             *feature,
                             "Prism Companion enabled",
@@ -634,26 +687,16 @@ impl FeatureRuntime for OverlaysDomain {
                         next
                     }
                     FeatureId::F21PowerOverlay => {
-                        if self.power_overlay.is_visible() {
-                            self.power_overlay.dismiss();
-                            false
-                        } else {
-                            self.power_overlay.open();
-                            true
-                        }
+                        let next = !self.power_overlay.is_enabled();
+                        self.power_overlay.set_enabled(next);
+                        next
                     }
                     FeatureId::F22KeepAwake => {
-                        if self.caffeine.is_awake() {
-                            let _ = self.caffeine.deactivate_manual(now_ms);
-                            false
-                        } else {
-                            let _ = self.caffeine.activate_preset(
-                                AwakePreset::Indefinite,
-                                true,
-                                now_ms,
-                            );
-                            true
+                        let next = !self.caffeine.is_enabled();
+                        if let Err(error) = self.caffeine.set_enabled(next) {
+                            return ActionOutcome::rejected(*feature, error);
                         }
+                        next
                     }
                     FeatureId::F42StreamerShield => self.privacy_shield.toggle_manual_shield(),
                     FeatureId::F49EyeCareGuard => {
@@ -685,14 +728,14 @@ impl FeatureRuntime for OverlaysDomain {
                 match *feature {
                     FeatureId::F06DynamicPill => self.live_activity.set_enabled(*enabled),
                     FeatureId::F21PowerOverlay => {
-                        if *enabled {
-                            self.power_overlay.open();
-                        } else {
-                            self.power_overlay.dismiss();
-                        }
+                        self.power_overlay.set_enabled(*enabled);
+                        self.power_error = None;
                     }
                     FeatureId::F22KeepAwake => {
-                        let _ = self.caffeine.set_enabled(*enabled);
+                        if let Err(error) = self.caffeine.set_enabled(*enabled) {
+                            return ActionOutcome::rejected(*feature, error);
+                        }
+                        self.awake_error = None;
                     }
                     FeatureId::F42StreamerShield => self.privacy_shield.set_enabled(*enabled),
                     FeatureId::F49EyeCareGuard => self.eyecare.set_enabled(*enabled),
@@ -734,7 +777,11 @@ impl FeatureRuntime for OverlaysDomain {
             )
         };
 
-        let f21 = if self.power_overlay.is_visible() {
+        let f21 = if !self.power_overlay.is_enabled() {
+            FeatureHealth::disabled(FeatureId::F21PowerOverlay, "Power overlay disabled")
+        } else if let Some(error) = &self.power_error {
+            FeatureHealth::degraded(FeatureId::F21PowerOverlay, error)
+        } else if self.power_overlay.is_visible() {
             FeatureHealth::active(FeatureId::F21PowerOverlay, "Power Deck overlay visible")
         } else if let Some(timer) = self.power_overlay.scheduled_timer() {
             FeatureHealth::active(FeatureId::F21PowerOverlay, timer.format_badge(now_ms))
@@ -743,7 +790,9 @@ impl FeatureRuntime for OverlaysDomain {
         };
 
         let caff_snap = self.caffeine.snapshot(now_ms);
-        let f22 = if !self.caffeine.is_enabled() {
+        let f22 = if let Some(error) = &self.awake_error {
+            FeatureHealth::degraded(FeatureId::F22KeepAwake, error)
+        } else if !self.caffeine.is_enabled() {
             FeatureHealth::disabled(FeatureId::F22KeepAwake, "Keep-Awake disabled")
         } else if caff_snap.awake {
             FeatureHealth::active(FeatureId::F22KeepAwake, caff_snap.summary)

@@ -121,6 +121,22 @@ mod tests {
         assert_eq!(e.check(step(990), true, away), Wait);
     }
     #[test]
+    fn today_stays_visible_even_at_the_top_of_a_wrapped_rail() {
+        for pins in [6, 25, 50] {
+            let l = crate::model::Layout::new(1440., 807., crate::model::Mode::Bar).with_pins(pins);
+            let mut e = Edge::default();
+            let t = Instant::now();
+            let p = Pointer {
+                bottom: 818. - l.media.y,
+                lift: l.hover_lift(),
+                ..AT_EDGE
+            };
+            assert_eq!(e.check(t, false, p), Wait);
+            assert_eq!(e.check(t + Duration::from_secs(1), false, p), Wait);
+        }
+    }
+
+    #[test]
     fn tucked_state_change_resets_dwell_timer() {
         let mut e = Edge::default();
         let t = Instant::now();

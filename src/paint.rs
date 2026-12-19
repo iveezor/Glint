@@ -21,6 +21,7 @@ pub use nightfall::{Detail, PANEL_RADIUS};
 #[path = "page_edges.rs"]
 mod page_edges;
 pub use clock_pill::ClockPill;
+pub(crate) use dock_shape::Orbit;
 pub use dock_shape::{color as comp_color, Crown};
 pub fn nightfall_finish(comp: &Compositor, rim: bool) -> Result<CompositionBrush> {
     nightfall::finish(comp, rim)
@@ -292,6 +293,7 @@ pub struct Scene {
     pub comp: Compositor,
     edges: Option<CompositionNineGridBrush>,
     tint: Option<CompositionEffectBrush>,
+    active_frost: RefCell<Option<(f32, CompositionEffectBrush)>>,
     dev: CompositionGraphicsDevice,
     _target: DesktopWindowTarget,
     root: ContainerVisual,
@@ -607,6 +609,7 @@ impl Scene {
             veil: None,
             edges: None,
             tint: None,
+            active_frost: RefCell::new(None),
             comp,
             dev,
             root,
@@ -636,6 +639,7 @@ impl Scene {
             veil: None,
             edges: None,
             tint: None,
+            active_frost: RefCell::new(None),
             comp,
             dev: self.dev.clone(),
             _target: target,
@@ -808,6 +812,27 @@ impl Scene {
             bounds: area,
         })
     }
+    // One effect brush is shared by all simultaneously visible Orbit surfaces.
+    // Recreate it only when the requested optical radius actually changes.
+    fn themed_frost(
+        &self,
+        tokens: &crate::theme_studio::ThemeTokens,
+    ) -> Option<CompositionEffectBrush> {
+        self.tint.as_ref()?;
+        if tokens.optics.frost_sigma <= 0.5 {
+            return None;
+        }
+        let sigma = tokens.effective_frost_sigma(self.scale, false, false);
+        if let Some((radius, brush)) = self.active_frost.borrow().as_ref() {
+            if *radius == sigma {
+                return Some(brush.clone());
+            }
+        }
+        let brush = backdrop::frost(self, sigma).ok()?;
+        self.active_frost.replace(Some((sigma, brush.clone())));
+        Some(brush)
+    }
+
     pub(crate) fn glass_blur(&self) -> Option<&CompositionEffectBrush> {
         self.tint.as_ref()
     }
@@ -1800,6 +1825,26 @@ impl Canvas<'_> {
             sink.EndFigure(D2D1_FIGURE_END_CLOSED);
             if sink.Close().is_ok() {
                 self.rt.FillGeometry(&path, self.brush(col), None);
+            }
+        }
+    }
+    pub fn facet(&self, pts: &[(f32, f32)], fill: u32, rim: u32) {
+        if pts.len() < 3 {
+            return;
+        }
+        unsafe {
+            let Ok(path) = self.rt.GetFactory().and_then(|f| f.CreatePathGeometry()) else {
+                return;
+            };
+            let Ok(sink) = path.Open() else { return };
+            sink.BeginFigure(v(pts[0].0, pts[0].1), D2D1_FIGURE_BEGIN_FILLED);
+            for &(x, y) in &pts[1..] {
+                sink.AddLine(v(x, y));
+            }
+            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+            if sink.Close().is_ok() {
+                self.rt.FillGeometry(&path, self.brush(fill), None);
+                self.rt.DrawGeometry(&path, self.brush(rim), 0.7, None);
             }
         }
     }

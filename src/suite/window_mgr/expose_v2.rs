@@ -291,7 +291,7 @@ impl DesktopMoveResult {
 }
 
 /// Moves `hwnd` to `target_guid` using Win32 `IVirtualDesktopManager::MoveWindowToDesktop`,
-/// gracefully falling back with diagnostics if Windows denies cross-process COM movement.
+/// A rejected cross-process move must not change the local window ledger.
 pub fn move_window_to_desktop_com(
     hwnd: isize,
     target_desktop_id: &str,
@@ -303,10 +303,8 @@ pub fn move_window_to_desktop_com(
         };
     }
     let Some(guid) = target_guid else {
-        return DesktopMoveResult::MovedViaFallback {
-            hwnd,
-            target_desktop_id: target_desktop_id.to_owned(),
-            reason: "virtual desktop GUID unavailable; updated local desktop registry".into(),
+        return DesktopMoveResult::Failed {
+            reason: "Windows did not provide a desktop identifier".into(),
         };
     };
 
@@ -318,20 +316,21 @@ pub fn move_window_to_desktop_com(
             Ok(vdm) => {
                 let win = HWND(hwnd as *mut c_void);
                 match vdm.MoveWindowToDesktop(win, &guid) {
-                    Ok(()) => DesktopMoveResult::MovedViaCom {
-                        hwnd,
-                        target_desktop_id: target_desktop_id.to_owned(),
+                    Ok(()) if vdm.GetWindowDesktopId(win).is_ok_and(|id| id == guid) => {
+                        DesktopMoveResult::MovedViaCom {
+                            hwnd,
+                            target_desktop_id: target_desktop_id.to_owned(),
+                        }
+                    }
+                    Ok(()) => DesktopMoveResult::Failed {
+                        reason: "Windows did not confirm the new desktop".into(),
                     },
-                    Err(e) => DesktopMoveResult::MovedViaFallback {
-                        hwnd,
-                        target_desktop_id: target_desktop_id.to_owned(),
-                        reason: format!("IVirtualDesktopManager fallback: {e}"),
+                    Err(e) => DesktopMoveResult::Failed {
+                        reason: format!("Windows declined the desktop move ({})", e.code()),
                     },
                 }
             }
-            Err(e) => DesktopMoveResult::MovedViaFallback {
-                hwnd,
-                target_desktop_id: target_desktop_id.to_owned(),
+            Err(e) => DesktopMoveResult::Failed {
                 reason: format!("COM VirtualDesktopManager unavailable: {e}"),
             },
         }
@@ -2086,7 +2085,7 @@ mod tests {
     }
 
     #[test]
-    fn registry_guid_parsing_new_desktop_drop_and_com_fallback_work_cleanly() {
+    fn registry_guid_parsing_new_desktop_drop_and_rejected_live_moves() {
         let g1 = [
             0x78, 0x56, 0x34, 0x12, 0xbc, 0x9a, 0xf0, 0xde, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66,
             0x77, 0x88,
@@ -2107,9 +2106,12 @@ mod tests {
         assert!(parsed[1].active);
         assert!(parsed[0].guid().is_some());
 
-        // COM helper degrades gracefully on non-existent synthetic HWND without panicking.
-        let fallback = move_window_to_desktop_com(0xDEAD, &parsed[1].id, parsed[1].guid());
-        assert!(fallback.succeeded());
+        // A rejected real move must not fall back to a successful change in
+        // the in-memory desktop list. Never send COM requests to made-up HWNDs.
+        assert!(matches!(
+            move_window_to_desktop_com(0, &parsed[1].id, parsed[1].guid()),
+            DesktopMoveResult::Failed { .. }
+        ));
 
         // Dragging a card onto the "+ New Desktop" pill creates Desktop 3 and migrates the window.
         let metrics = ResponsiveMetrics::for_viewport(1920, 1080, 96);
@@ -2118,6 +2120,9 @@ mod tests {
             desktops: parsed,
             ..ExposeDesktopState::default()
         });
+        let before = mgr.state.desktops.clone();
+        assert!(!mgr.move_window_to_desktop(0, 1, true).unwrap().succeeded());
+        assert_eq!(mgr.state.desktops, before);
         mgr.open(None);
         let layout = mgr.compute_layout(&metrics, &wins);
         let card = &layout.cards[0];

@@ -196,11 +196,11 @@ impl Layout {
     }
     pub fn clock(self) -> Box2 {
         let full = self.full_date();
-        b(full.x, full.y, 120., 35.)
+        b(self.date.x, full.y, (self.date.w - 84.).max(0.), 35.)
     }
     pub fn battery(self) -> Box2 {
         let full = self.full_date();
-        let w = if self.date.w < 204. { self.date.w } else { 84. };
+        let w = if self.date.w < 144. { self.date.w } else { 84. };
         b(full.x + 204. - w, full.y, w, 35.)
     }
     pub fn full_date(&self) -> Box2 {
@@ -218,24 +218,53 @@ impl Layout {
         } else {
             self.slots.div_ceil(rows).max(10).min(max)
         };
-        let appw = 18. + self.cols as f32 * 32.;
-        let x = ((self.width - fixed - appw) * 0.5).round();
-        let y = self.media.y + self.media.h;
-        self.date = b(x, y - 35., 204., 35.);
-        self.status = b(x + 213., y - 35., 130., 35.);
-        self.media = b(x + 352., y - 42., 324., 42.);
+        let y = self.apps.y + self.apps.h;
         let h = 35. + 38. * (rows - 1) as f32;
-        self.apps = b(x + 685., y - h, appw, h);
-        self.cpu = b(self.apps.x + appw + 9., y - 35., 110., 35.);
-        self.desk = b(self.cpu.x + 119., y - 35., 80., 35.);
+        let grid = self.cols as f32 * 32. + 18.;
+        let rail = grid
+            .max((self.width * 0.35).round().clamp(420., 580.))
+            .min((self.width - 590.).max(grid));
+        let x = ((self.width - rail) * 0.5).round();
+        // Orbit keeps the app row centered on the display. No part of Today
+        // consumes a slot or shifts the icons when the active activity changes.
+        self.apps = b(x, y - h, rail, h);
+        self.media = b(x + (rail - 324.) * 0.5, y - h - 42., 324., 42.);
+        self.status = b(x - 144., y - 35., 130., 35.);
+        self.date = b(self.status.x - 144., y - 35., 144., 35.);
+        self.cpu = b(x + rail + 14., y - 35., 110., 35.);
+        self.desk = b(self.cpu.x + 110., y - 35., 80., 35.);
         if self.mode == Mode::Bar {
             self.main = self.media;
         } else {
+            // The open Studio and launcher need the extra horizontal room.
+            // Fold the app gutters away while retaining every live icon.
+            self.apps.w = grid;
+            self.date.w = 204.;
             let (mut next, body) = self.expand(Bay::Center, self.main.w, self.main.h);
             next.main = body;
             return next;
         }
         self
+    }
+
+    pub fn orbit(self) -> bool {
+        self.mode == Mode::Bar
+            && self.status.x == self.date.x + self.date.w
+            && self.cpu.x == self.apps.x + self.apps.w + 14.
+            && self.desk.x == self.cpu.x + self.cpu.w
+    }
+
+    /// Extra reach above a single app row, including Orbit's raised tab.
+    pub fn hover_lift(self) -> f32 {
+        self.apps.y + self.apps.h - self.apps.y.min(self.media.y) - 35.
+    }
+
+    pub fn pitch(self) -> f32 {
+        ((self.apps.w - 18.) / self.cols as f32).clamp(32., 44.)
+    }
+
+    pub fn grid_start(self) -> f32 {
+        self.apps.x + (self.apps.w - self.cols as f32 * self.pitch()) * 0.5
     }
 
     pub fn bay(self, owner: Bay) -> Box2 {
@@ -252,7 +281,7 @@ impl Layout {
     // anchored to its original coordinates throughout the morph. Every other
     // pill gets a new position, and the bottom of the page stays on the dock.
     pub fn expand(mut self, owner: Bay, w: f32, h: f32) -> (Self, Box2) {
-        let bottom = self.media.y + self.media.h;
+        let bottom = self.apps.y + self.apps.h;
         let ordinary = [
             self.date,
             self.status,
@@ -270,6 +299,9 @@ impl Layout {
         };
         let mut widths = ordinary.map(|a| a.w);
         widths[which] = w;
+        if which != 2 {
+            widths[2] = 0.;
+        }
         let available = self.width - 20.;
         let min_span = |v: &[f32; 6]| {
             v.iter().sum::<f32>() + 6. * (v.iter().filter(|x| **x > 0.).count() - 1) as f32
@@ -299,7 +331,16 @@ impl Layout {
         }
         let gaps = (widths.iter().filter(|v| **v > 0.).count() - 1) as f32;
         let used = widths.iter().sum::<f32>();
-        let gap = ((available - used) / gaps).clamp(5., 9.).floor();
+        // A dense Today row needs to retain the middle of the raised tab
+        // under the pointer as the desktop panel opens.
+        let gap_limit = if matches!(self.mode, Mode::Day | Mode::Workspace)
+            && used + 5. * 9. > self.width - 90.
+        {
+            6.
+        } else {
+            9.
+        };
+        let gap = ((available - used) / gaps).clamp(5., gap_limit).floor();
         let room = (self.width - used - gap * gaps).max(0.);
         let clock_bias = if matches!(self.mode, Mode::Day | Mode::Workspace) {
             114f32.min((room - 20.).max(0.))
@@ -337,7 +378,7 @@ impl Layout {
                 .sum::<f32>()
                 + if which != 4 && which != 5 { 9. } else { 0. };
             let mut edge = (cells[3].x + cells[3].w).min(self.width - 8.);
-            let mut y = cells[3].y - 55.;
+            let mut y = cells[3].y - if which == 2 { 55. } else { 98. };
             let hits_body = |edge: f32, y: f32| {
                 let left = edge - up_w;
                 left < body.x + body.w && edge > body.x && y < body.y + body.h && y + 35. > body.y
@@ -381,6 +422,10 @@ impl Layout {
             self.cpu,
             self.desk,
         ] = cells;
+        if which != 2 {
+            self.media.x = self.apps.x + (self.apps.w - self.media.w) * 0.5;
+            self.media.y = self.apps.y - self.media.h;
+        }
         if self.mode == Mode::Bar {
             self.main = self.media;
         }
@@ -389,7 +434,7 @@ impl Layout {
 
     pub fn icon(&self, i: usize) -> Box2 {
         b(
-            self.apps.x + 9. + 32. * (i % self.cols) as f32,
+            self.grid_start() + self.pitch() * (i % self.cols) as f32 + (self.pitch() - 32.) * 0.5,
             self.apps.y - 5. + 38. * (i / self.cols) as f32,
             32.,
             40.,
@@ -431,7 +476,15 @@ impl Layout {
         )
     }
     pub fn dock(&self, x: f32, y: f32) -> Option<usize> {
-        (0..self.slots).rev().find(|&i| self.icon(i).has(x, y))
+        if self.orbit() && y < self.apps.y {
+            return None;
+        }
+        (0..self.slots).rev().find(|&i| {
+            let mut slot = self.icon(i);
+            slot.x -= (self.pitch() - 32.) * 0.5;
+            slot.w = self.pitch();
+            slot.has(x, y)
+        })
     }
 }
 
@@ -1274,7 +1327,10 @@ mod tests {
                 for n in (0..101).chain([135, 170, 205, 249]) {
                     let l = Layout::new(width, 807., mode).with_pins(n);
                     assert_eq!(l, l.with_pins(n));
-                    assert_eq!(l.main.y + l.main.h, 807.);
+                    assert_eq!(
+                        l.main.y + l.main.h,
+                        if mode == Mode::Bar { l.apps.y } else { 807. }
+                    );
                     let rects = [l.date, l.status, l.main, l.apps, l.cpu, l.desk];
                     for (idx, r) in rects.iter().enumerate() {
                         assert!(
@@ -1301,14 +1357,17 @@ mod tests {
         }
     }
     #[test]
-    fn expanded_center_replaces_the_pill_and_shares_its_baseline() {
+    fn orbit_tab_stays_centered_above_apps_and_expands_to_the_baseline() {
         for n in 0..50 {
             let idle = Layout::new(1440., 807., Mode::Bar).with_pins(n);
             let day = Layout::new(1440., 807., Mode::Day).with_pins(n);
             assert_eq!(idle.media, day.media);
-            assert_eq!(idle.media.y + idle.media.h, day.main.y + day.main.h);
+            assert_eq!(idle.media.y + idle.media.h, idle.apps.y);
+            assert_eq!(idle.apps.y + idle.apps.h, day.main.y + day.main.h);
+            assert!((idle.media.x + idle.media.w * 0.5 - 720.).abs() <= 0.5);
+            assert!(idle.orbit());
             assert_eq!(day.date.w, 90.);
-            assert!(day.date.x > idle.date.x);
+            assert!(day.date.x >= 8.);
             assert!(day.apps.x > idle.apps.x);
             assert_eq!(idle.cols, day.cols);
             assert!(day.main.has(idle.media.x + 162., 790.));
@@ -1504,7 +1563,7 @@ mod tests {
             let tail = l.icon(n);
             assert_eq!(l.dock(tail.x + 16., tail.y + 20.), Some(n));
             assert_eq!(l.dock(tail.x + 48., tail.y + 20.), None);
-            assert_eq!(l.cpu.x, l.apps.x + l.apps.w + 9.);
+            assert_eq!(l.cpu.x, l.apps.x + l.apps.w + 14.);
         }
     }
     #[test]

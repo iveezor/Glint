@@ -967,12 +967,14 @@ pub fn execute_lan_http_request(
         ))
         .ok_or_else(|| SmartHomeError::TransportError("WinHttpOpenRequest failed".into()))?;
 
-        let disable = WINHTTP_DISABLE_COOKIES;
-        let _ = WinHttpSetOption(
+        let disable = WINHTTP_DISABLE_COOKIES
+            | windows::Win32::Networking::WinHttp::WINHTTP_DISABLE_REDIRECTS;
+        WinHttpSetOption(
             Some(handle.0),
             WINHTTP_OPTION_DISABLE_FEATURE,
             Some(&disable.to_ne_bytes()),
-        );
+        )
+        .map_err(|e| SmartHomeError::TransportError(format!("Cannot restrict LAN request: {e}")))?;
         if req.https && req.allow_self_signed_lan_tls {
             let sec = WINHTTP_SECURITY_IGNORE_SELF_SIGNED_LAN;
             let _ = WinHttpSetOption(

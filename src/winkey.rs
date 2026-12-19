@@ -2,6 +2,10 @@
 //!
 //! The shell still sees ordinary modifier downs and unrelated chords. No key
 //! history, character translation, app injection or system settings changes.
+use crate::suite::{
+    vaults::hotkey_remap::{parse_vk_name, KeyChord, ModifierMask},
+    SuiteConfig,
+};
 use std::{
     cell::Cell,
     sync::{
@@ -128,12 +132,79 @@ pub fn suite_hotkey_by_id(id: i32) -> Option<SuiteHotkeySpec> {
     SUITE_HOTKEYS.into_iter().find(|h| h.id == id)
 }
 
-/// Registers all conflict-safe Glint 1.0 Suite hotkeys on `hwnd`; silently skips any chord owned
-/// by Windows or another app and returns the IDs actually registered.
-pub unsafe fn register_suite_hotkeys(hwnd: HWND) -> Vec<i32> {
+/// Unlike the permissive import parser, require one final key and unique modifiers.
+pub(crate) fn parse_shortcut(value: &str) -> Option<KeyChord> {
+    let mut parts = value.split('+').map(str::trim);
+    let vk = parse_vk_name(parts.next_back()?)?;
+    if matches!(
+        VIRTUAL_KEY(vk),
+        VK_CONTROL | VK_SHIFT | VK_MENU | VK_LWIN | VK_RWIN | VK_CAPITAL | VK_F12
+    ) {
+        return None;
+    }
+    let mut mods = ModifierMask::NONE;
+    for part in parts {
+        let flag = match part.to_ascii_lowercase().as_str() {
+            "ctrl" | "control" => ModifierMask::CTRL,
+            "alt" => ModifierMask::ALT,
+            "shift" => ModifierMask::SHIFT,
+            "win" => ModifierMask::WIN,
+            "hyper" if mods.is_empty() => ModifierMask::HYPER,
+            _ => return None,
+        };
+        if mods.contains(flag) {
+            return None;
+        }
+        mods |= flag;
+    }
+    if mods.is_empty()
+        || mods == ModifierMask::SHIFT
+        || (vk == VK_TAB.0 && (mods == ModifierMask::ALT || mods == ModifierMask::WIN))
+    {
+        return None;
+    }
+    Some(KeyChord::new(mods, vk))
+}
+
+pub(crate) fn modifiers(chord: KeyChord) -> HOT_KEY_MODIFIERS {
+    let mut flags = MOD_NOREPEAT;
+    for (mask, flag) in [
+        (ModifierMask::ALT, MOD_ALT),
+        (ModifierMask::SHIFT, MOD_SHIFT),
+        (ModifierMask::CTRL, MOD_CONTROL),
+        (ModifierMask::WIN, MOD_WIN),
+    ] {
+        if chord.modifiers.contains(mask) {
+            flags |= flag;
+        }
+    }
+    flags
+}
+
+pub(crate) fn configured_shortcut(spec: SuiteHotkeySpec, config: &SuiteConfig) -> Option<KeyChord> {
+    if !config.is_enabled(crate::suite::FeatureId::F38HotkeyRemapper) {
+        return parse_shortcut(spec.label);
+    }
+    parse_shortcut(
+        config
+            .hotkey_overrides
+            .get(&spec.feature)
+            .map_or(spec.label, String::as_str),
+    )
+}
+
+/// Return only the bindings actually acquired from Windows. Avoid claiming the
+/// OS default chords named in feature metadata when the shell specifies others.
+pub(crate) unsafe fn register_enabled_suite_hotkeys(hwnd: HWND, config: &SuiteConfig) -> Vec<i32> {
     let mut active = Vec::with_capacity(SUITE_HOTKEYS.len());
     for spec in SUITE_HOTKEYS {
-        if RegisterHotKey(Some(hwnd), spec.id, spec.mods, spec.vk).is_ok() {
+        if !config.is_enabled(spec.feature) {
+            continue;
+        }
+        let Some(chord) = configured_shortcut(spec, config) else {
+            continue;
+        };
+        if RegisterHotKey(Some(hwnd), spec.id, modifiers(chord), u32::from(chord.vk)).is_ok() {
             active.push(spec.id);
         }
     }
@@ -148,6 +219,8 @@ pub unsafe fn unregister_suite_hotkeys(hwnd: HWND, ids: &[i32]) {
 const MARK: usize = 0x474C_494E_5457_494E;
 const MASK: VIRTUAL_KEY = VIRTUAL_KEY(0xE8);
 pub static ENABLED: AtomicBool = AtomicBool::new(false);
+pub(crate) static EXPLORER_SPACE: AtomicBool = AtomicBool::new(false);
+pub(crate) const QUICK_LOOK: i32 = 2101;
 thread_local! {
     static TARGET: Cell<HWND> = const { Cell::new(HWND(std::ptr::null_mut())) };
     static STATE: Cell<Tap> = const { Cell::new(Tap{held:0,chord:false}) };
@@ -318,6 +391,36 @@ unsafe extern "system" fn tap(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
         if data.dwExtraInfo != MARK {
             let vk = data.vkCode as u16;
             let down = matches!(w.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
+            if crate::actions::windows::switch_key(TARGET.get(), data, down) {
+                return LRESULT(1);
+            }
+            // Never consume Space. Limit wakeups to a physical, unmodified press
+            // in Explorer. The UI thread checks the actual focused list item.
+            if vk == VK_SPACE.0
+                && down
+                && !data.flags.contains(LLKHF_INJECTED)
+                && EXPLORER_SPACE.load(Ordering::Relaxed)
+                && [VK_CONTROL, VK_SHIFT, VK_MENU, VK_LWIN, VK_RWIN, VK_SPACE]
+                    .iter()
+                    .all(|k| GetAsyncKeyState(k.0 as i32) >= 0)
+            {
+                let fg = GetForegroundWindow();
+                let mut class = [0u16; 32];
+                let len = GetClassNameW(fg, &mut class);
+                if len > 0
+                    && class[..len as usize]
+                        .iter()
+                        .copied()
+                        .eq("CabinetWClass".encode_utf16())
+                {
+                    let _ = PostMessageW(
+                        Some(TARGET.get()),
+                        WM_HOTKEY,
+                        WPARAM(QUICK_LOOK as usize),
+                        LPARAM(0),
+                    );
+                }
+            }
             let mut tap = STATE.get();
             let win = vk == VK_LWIN.0 || vk == VK_RWIN.0;
             if tap.held != 0 || win || vk == VK_TAB.0 {
@@ -487,6 +590,9 @@ mod tests {
         let mut ids = HashSet::new();
         let mut chords = HashSet::new();
         for spec in SUITE_HOTKEYS {
+            let chord = configured_shortcut(spec, &SuiteConfig::default()).unwrap();
+            assert_eq!(u32::from(chord.vk), spec.vk);
+            assert_eq!(modifiers(chord), spec.mods);
             assert!((101..=112).contains(&spec.id));
             assert!(ids.insert(spec.id), "duplicate hotkey id {}", spec.id);
             assert!(
@@ -504,5 +610,28 @@ mod tests {
         }
         assert_eq!(suite_hotkey_by_id(1), None);
         assert_eq!(suite_hotkey_by_id(999), None);
+    }
+    #[test]
+    fn hotkey_overrides_require_a_complete_modified_chord() {
+        for bad in [
+            "A",
+            "Shift+L",
+            "Ctrl++A",
+            "Alt+A+B",
+            "Ctrl+Ctrl+X",
+            "Ctrl+Win",
+            "Ctrl+F12",
+        ] {
+            assert_eq!(parse_shortcut(bad), None);
+        }
+        let mut cfg = SuiteConfig::default();
+        let spec = SUITE_HOTKEYS[0];
+        cfg.hotkey_overrides
+            .insert(spec.feature, "Ctrl + Shift + K".into());
+        let ch = configured_shortcut(spec, &cfg).unwrap();
+        assert_eq!(ch.vk, VK_K.0);
+        assert_eq!(modifiers(ch), MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT);
+        cfg.set_enabled(crate::suite::FeatureId::F38HotkeyRemapper, false);
+        assert_eq!(configured_shortcut(spec, &cfg), parse_shortcut(spec.label));
     }
 }

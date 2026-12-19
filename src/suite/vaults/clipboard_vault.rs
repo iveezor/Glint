@@ -29,7 +29,8 @@ use chacha20poly1305::{AeadInOut, ChaCha20Poly1305, KeyInit, Nonce};
 use serde::{Deserialize, Serialize};
 use std::{
     ffi::c_void,
-    fs, io,
+    fs,
+    io::{self, Write},
     mem::size_of,
     path::{Path, PathBuf},
     ptr,
@@ -38,7 +39,7 @@ use std::{
         mpsc, Arc, Mutex,
     },
     thread::{self, JoinHandle},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{SystemTime, UNIX_EPOCH},
 };
 use windows::{
     core::{w, HSTRING, PCWSTR, PWSTR},
@@ -1458,16 +1459,23 @@ pub fn decrypt_vault_blob(blob: &[u8], key: &[u8; 32]) -> io::Result<Vec<u8>> {
     Ok(ct)
 }
 
-/// Loads or creates the 32-byte local vault key, protected at rest with Win32 DPAPI.
+fn read_dpapi_key(path: &Path) -> io::Result<[u8; 32]> {
+    let wrapped = fs::read(path)?;
+    if wrapped.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "empty vault key",
+        ));
+    }
+    dpapi_unprotect(&wrapped)?
+        .try_into()
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "unexpected vault key length"))
+}
+
+/// Create a key only for a new vault. Never replace an unreadable key.
 pub fn load_or_create_dpapi_key(key_path: &Path) -> io::Result<[u8; 32]> {
-    if let Ok(protected) = fs::read(key_path) {
-        if let Ok(plain) = dpapi_unprotect(&protected) {
-            if plain.len() == 32 {
-                let mut key = [0u8; 32];
-                key.copy_from_slice(&plain);
-                return Ok(key);
-            }
-        }
+    if key_path.try_exists()? || key_path.with_file_name(VAULT_DATA_FILENAME).try_exists()? {
+        return read_dpapi_key(key_path);
     }
     let mut key = [0u8; 32];
     getrandom::fill(&mut key).map_err(|_| io::Error::other("CSPRNG unavailable"))?;
@@ -1475,7 +1483,9 @@ pub fn load_or_create_dpapi_key(key_path: &Path) -> io::Result<[u8; 32]> {
         fs::create_dir_all(parent)?;
     }
     let wrapped = dpapi_protect(&key)?;
-    write_atomic(key_path, &wrapped)?;
+    let mut file = fs::File::create_new(key_path)?;
+    file.write_all(&wrapped)?;
+    file.sync_all()?;
     Ok(key)
 }
 
@@ -1520,6 +1530,9 @@ fn dpapi_unprotect(protected: &[u8]) -> io::Result<Vec<u8>> {
             &mut out_blob,
         )
         .map_err(|e| io::Error::other(format!("CryptUnprotectData failed: {e}")))?;
+        if out_blob.pbData.is_null() {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "empty key"));
+        }
         let slice = std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize);
         let vec = slice.to_vec();
         let _ = LocalFree(Some(HLOCAL(out_blob.pbData.cast())));
@@ -1704,6 +1717,9 @@ pub struct ClipboardVault {
     pub items: Vec<ClipboardItem>,
     pub rejected_privacy_count: u64,
     next_seq: u64,
+    // An uninitialized or failed load must never authorize a write on shutdown.
+    storage_dir: Option<PathBuf>,
+    load_error: Option<String>,
 }
 
 impl Default for ClipboardVault {
@@ -1715,7 +1731,7 @@ impl Default for ClipboardVault {
 impl ClipboardVault {
     pub fn new() -> Self {
         Self {
-            enabled: true,
+            enabled: false,
             is_open: false,
             active_tab: ClipFilterTab::All,
             active_pinboard: None,
@@ -1728,25 +1744,85 @@ impl ClipboardVault {
             items: Vec::new(),
             rejected_privacy_count: 0,
             next_seq: 1,
+            storage_dir: None,
+            load_error: None,
         }
     }
 
-    /// Loads encrypted vault from `%LOCALAPPDATA%\Glint\vault\` using DPAPI-protected master key.
+    /// Called only after opt-in. A missing file is a fresh vault, a failed
+    /// load disables capture and preserves both files until the next retry.
     pub fn load_or_default() -> Self {
-        let Ok(key) = load_or_create_dpapi_key(&default_key_path()) else {
-            return Self::new();
-        };
-        Self::load_encrypted_from(&default_vault_path(), &key).unwrap_or_else(|_| Self::new())
+        Self::load_store(&vault_dir())
     }
 
-    /// Saves encrypted vault to `%LOCALAPPDATA%\Glint\vault\` using DPAPI-protected master key.
+    fn load_store(dir: &Path) -> Self {
+        let path = dir.join(VAULT_DATA_FILENAME);
+        let key = dir.join(VAULT_KEY_FILENAME);
+        let load = || -> io::Result<Self> {
+            if path.try_exists()? {
+                Self::load_encrypted_from(&path, &read_dpapi_key(&key)?)
+            } else {
+                if key.try_exists()? {
+                    read_dpapi_key(&key)?;
+                }
+                Ok(Self::new())
+            }
+        };
+        match load() {
+            Ok(mut vault) => {
+                vault.storage_dir = Some(dir.to_owned());
+                vault.enabled = true;
+                vault
+            }
+            Err(error) => Self {
+                load_error: Some(format!("Clipboard capture paused. Could not open saved vault ({error}). Repair or restore the vault and key, then enable again.")),
+                ..Self::new()
+            },
+        }
+    }
+
+    pub(super) fn set_capture(&mut self, enabled: bool, persistent: bool) -> io::Result<()> {
+        if enabled {
+            if persistent && self.storage_dir.is_none() {
+                *self = Self::load_or_default();
+                if let Some(error) = &self.load_error {
+                    return Err(io::Error::other(error.clone()));
+                }
+            }
+            self.enabled = true;
+        } else {
+            self.enabled = false;
+            self.is_open = false;
+            self.search_query.clear();
+            if persistent && self.storage_dir.is_some() {
+                // On failure, leave pending changes in memory for an exit retry.
+                self.save_default()?;
+            }
+            *self = Self::new();
+        }
+        Ok(())
+    }
+
+    pub fn persistence_error(&self) -> Option<&str> {
+        self.load_error.as_deref()
+    }
+
     pub fn save_default(&self) -> io::Result<()> {
-        let key = load_or_create_dpapi_key(&default_key_path())?;
-        self.save_encrypted_to(&default_vault_path(), &key)
+        if let Some(error) = &self.load_error {
+            return Err(io::Error::other(error.clone()));
+        }
+        let Some(dir) = self.storage_dir.as_ref() else {
+            return Ok(());
+        };
+        let key = load_or_create_dpapi_key(&dir.join(VAULT_KEY_FILENAME))?;
+        self.save_encrypted_to(&dir.join(VAULT_DATA_FILENAME), &key)
     }
 
     /// Saves encrypted vault state atomically to `path` with ChaCha20-Poly1305.
     pub fn save_encrypted_to(&self, path: &Path, key: &[u8; 32]) -> io::Result<()> {
+        if let Some(error) = &self.load_error {
+            return Err(io::Error::other(error.clone()));
+        }
         let disk = VaultDiskState {
             schema_version: 1,
             next_seq: self.next_seq,
@@ -1770,6 +1846,12 @@ impl ClipboardVault {
         let plain = decrypt_vault_blob(&raw, key)?;
         let disk: VaultDiskState = serde_json::from_slice(&plain)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        if disk.schema_version != 1 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unsupported clipboard schema",
+            ));
+        }
         let mut vault = Self::new();
         vault.next_seq = disk.next_seq.max(1);
         if !disk.pinboards.is_empty() {
@@ -1794,6 +1876,9 @@ impl ClipboardVault {
         source_app: Option<String>,
         now_ms: u64,
     ) -> Result<Option<String>, PrivacyDenyReason> {
+        if !self.enabled || self.load_error.is_some() {
+            return Ok(None);
+        }
         let cloud_sync_allowed =
             match evaluate_privacy_policy(privacy, source_app.as_deref(), &self.ignored_apps) {
                 PrivacyDecision::Allow { cloud_sync_allowed } => cloud_sync_allowed,
@@ -2045,6 +2130,9 @@ impl ClipboardVault {
         tab: ClipFilterTab,
         pinboard: Option<&str>,
     ) -> Vec<VaultSearchHit> {
+        if !self.enabled {
+            return Vec::new();
+        }
         let needle = query.trim().to_ascii_lowercase();
         let mut hits = Vec::new();
 
@@ -2158,6 +2246,9 @@ impl ClipboardVault {
         now_ms: u64,
         execute_win32: bool,
     ) -> Result<String, String> {
+        if !self.enabled {
+            return Err("Clipboard Vault is disabled".into());
+        }
         let text = self
             .resolve_paste_text(id, plain_text, color_override)
             .ok_or_else(|| format!("clipboard item `{id}` not found"))?;
@@ -2516,14 +2607,11 @@ impl Drop for OpenClipboardGuard {
     }
 }
 
-fn open_clipboard_with_retry() -> io::Result<OpenClipboardGuard> {
-    for _ in 0..8 {
-        if unsafe { OpenClipboard(None) }.is_ok() {
-            return Ok(OpenClipboardGuard);
-        }
-        thread::sleep(Duration::from_millis(8));
-    }
-    Err(io::Error::other("OpenClipboard busy after retries"))
+// WM_CLIPBOARDUPDATE runs on the UI thread. Leave retries to the caller.
+fn try_open_clipboard() -> io::Result<OpenClipboardGuard> {
+    unsafe { OpenClipboard(None) }
+        .map(|_| OpenClipboardGuard)
+        .map_err(|_| io::Error::new(io::ErrorKind::WouldBlock, "Clipboard is busy"))
 }
 
 fn register_format_id(name: &str) -> u32 {
@@ -2557,21 +2645,36 @@ unsafe fn inspect_open_clipboard_privacy() -> ClipboardPrivacyFlags {
     let fmt_excl = register_format_id(FMT_EXCLUDE_FROM_MONITOR);
     let fmt_ignore = register_format_id(FMT_CLIPBOARD_VIEWER_IGNORE);
 
+    // An advertised marker with an unreadable value must fail closed.
+    let marker = |id| {
+        if id == 0 {
+            Some(0)
+        } else if IsClipboardFormatAvailable(id).is_ok() {
+            Some(read_clipboard_dword_format(id).unwrap_or(0))
+        } else {
+            None
+        }
+    };
     ClipboardPrivacyFlags {
-        can_include_in_history: read_clipboard_dword_format(fmt_hist),
-        can_upload_to_cloud: read_clipboard_dword_format(fmt_cloud),
-        exclude_from_monitor_processing: fmt_excl != 0
-            && IsClipboardFormatAvailable(fmt_excl).is_ok(),
-        clipboard_viewer_ignore: fmt_ignore != 0 && IsClipboardFormatAvailable(fmt_ignore).is_ok(),
+        can_include_in_history: marker(fmt_hist),
+        can_upload_to_cloud: marker(fmt_cloud),
+        exclude_from_monitor_processing: fmt_excl == 0
+            || IsClipboardFormatAvailable(fmt_excl).is_ok(),
+        clipboard_viewer_ignore: fmt_ignore == 0 || IsClipboardFormatAvailable(fmt_ignore).is_ok(),
     }
 }
 
 /// Reads the live Win32 clipboard snapshot (privacy flags first — skips payload if denied!).
 pub fn read_live_clipboard_snapshot(seq: u32) -> io::Result<LiveClipboardCapture> {
-    let source_app = query_clipboard_source_app();
-    let _guard = open_clipboard_with_retry()?;
-
+    let _guard = try_open_clipboard()?;
     unsafe {
+        if seq == 0 || GetClipboardSequenceNumber() != seq {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Clipboard contents changed",
+            ));
+        }
+        let source_app = query_clipboard_source_app();
         let privacy = inspect_open_clipboard_privacy();
         // If privacy flags deny monitoring, never touch the payload bytes!
         if !evaluate_privacy_policy(&privacy, source_app.as_deref(), &default_ignored_apps())
@@ -2736,24 +2839,59 @@ pub fn decode_dib_to_bgra(dib: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
 
 /// Reads plain Unicode text from the live Windows clipboard (used by Snippets `{{clipboard}}` too).
 pub fn read_clipboard_unicode_text() -> Option<String> {
-    let _guard = open_clipboard_with_retry().ok()?;
+    let _guard = try_open_clipboard().ok()?;
     unsafe {
-        if IsClipboardFormatAvailable(CF_UNICODETEXT).is_err() {
+        let source = query_clipboard_source_app();
+        let privacy = inspect_open_clipboard_privacy();
+        if !evaluate_privacy_policy(&privacy, source.as_deref(), &default_ignored_apps())
+            .is_allowed()
+            || IsClipboardFormatAvailable(CF_UNICODETEXT).is_err()
+        {
             return None;
         }
         read_open_clipboard_unicode_text()
     }
 }
 
+struct ClipboardOwner(HWND);
+impl Drop for ClipboardOwner {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = DestroyWindow(self.0);
+        }
+    }
+}
+
 /// Writes plain Unicode text onto the live Windows clipboard (`CF_UNICODETEXT`).
 pub fn write_clipboard_unicode_text(text: &str) -> Result<(), String> {
-    let _guard = open_clipboard_with_retry().map_err(|e| e.to_string())?;
+    // EmptyClipboard assigns ownership to the HWND passed to OpenClipboard.
+    // A message-only STATIC also works on worker threads with no UI window.
+    let owner = ClipboardOwner(
+        unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                w!("Glint Clipboard"),
+                WINDOW_STYLE(0),
+                0,
+                0,
+                0,
+                0,
+                Some(HWND_MESSAGE),
+                None,
+                None,
+                None,
+            )
+        }
+        .map_err(|e| format!("Clipboard owner unavailable ({e})"))?,
+    );
+    unsafe { OpenClipboard(Some(owner.0)) }.map_err(|_| "Clipboard is busy".to_string())?;
+    let _guard = OpenClipboardGuard;
     let mut wide: Vec<u16> = text.encode_utf16().collect();
     wide.push(0);
     let byte_len = wide.len() * size_of::<u16>();
 
     unsafe {
-        EmptyClipboard().map_err(|e| format!("EmptyClipboard failed: {e}"))?;
         let hmem =
             GlobalAlloc(GMEM_MOVEABLE, byte_len).map_err(|e| format!("GlobalAlloc failed: {e}"))?;
         let locked = GlobalLock(hmem);
@@ -2763,6 +2901,10 @@ pub fn write_clipboard_unicode_text(text: &str) -> Result<(), String> {
         }
         ptr::copy_nonoverlapping(wide.as_ptr(), locked as *mut u16, wide.len());
         let _ = GlobalUnlock(hmem);
+        if let Err(error) = EmptyClipboard() {
+            let _ = GlobalFree(Some(hmem));
+            return Err(format!("EmptyClipboard failed: {error}"));
+        }
         if SetClipboardData(
             CF_UNICODETEXT,
             Some(windows::Win32::Foundation::HANDLE(hmem.0)),
@@ -2969,13 +3111,12 @@ pub(crate) fn write_atomic(path: &Path, data: &[u8]) -> io::Result<()> {
         std::process::id(),
         u64::from_le_bytes(nonce)
     ));
-    fs::write(&tmp, data)?;
-    if fs::rename(&tmp, path).is_ok() {
-        return Ok(());
-    }
-    let res = fs::write(path, data);
-    let _ = fs::remove_file(&tmp);
-    res
+    let mut file = fs::File::create_new(&tmp)?;
+    let write = file.write_all(data).and_then(|_| file.sync_all());
+    drop(file);
+    write.and_then(|_| fs::rename(&tmp, path)).inspect_err(|_| {
+        let _ = fs::remove_file(&tmp);
+    })
 }
 
 #[cfg(test)]
@@ -2983,8 +3124,41 @@ mod tests {
     use super::*;
 
     #[test]
+    fn unreadable_or_unpaired_vault_never_replaces_either_file() {
+        let mut nonce = [0u8; 8];
+        getrandom::fill(&mut nonce).unwrap();
+        let dir =
+            std::env::temp_dir().join(format!("glint-vault-{:016x}", u64::from_le_bytes(nonce)));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join(VAULT_DATA_FILENAME);
+        let key = dir.join(VAULT_KEY_FILENAME);
+        assert!(!ClipboardVault::new().enabled);
+        assert!(ClipboardVault::load_store(&dir).enabled);
+        assert!(!key.exists());
+        fs::write(&path, b"previous vault").unwrap();
+        assert!(load_or_create_dpapi_key(&key).is_err());
+        assert!(!key.exists());
+        for invalid_key in [None, Some(b"".as_slice()), Some(b"bad key".as_slice())] {
+            if let Some(bytes) = invalid_key {
+                fs::write(&key, bytes).unwrap();
+            }
+            let failed = ClipboardVault::load_store(&dir);
+            assert!(!failed.enabled);
+            assert!(failed.persistence_error().is_some());
+            assert!(failed.save_default().is_err());
+            assert!(failed.save_encrypted_to(&path, &[42; 32]).is_err());
+            assert_eq!(fs::read(&path).unwrap(), b"previous vault");
+            assert_eq!(fs::read(&key).ok().as_deref(), invalid_key);
+        }
+        fs::remove_file(path).unwrap();
+        fs::remove_file(key).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
     fn password_manager_privacy_flags_and_apps_are_strictly_rejected() {
         let mut vault = ClipboardVault::new();
+        vault.enabled = true;
         let secret = RawClipboardPayload::Text {
             text: "s3cr3t-master-password!".into(),
             has_rich_formatting: false,
@@ -3134,6 +3308,7 @@ mod tests {
     #[test]
     fn ocr_search_pinboards_and_chacha20_encrypted_vault_round_trip() {
         let mut vault = ClipboardVault::new();
+        vault.enabled = true;
         let flags = ClipboardPrivacyFlags::default();
 
         let id_color = vault
@@ -3229,6 +3404,7 @@ mod tests {
     #[test]
     fn retention_pruning_evicts_oldest_unpinned_while_preserving_pinned() {
         let mut vault = ClipboardVault::new();
+        vault.enabled = true;
         vault.retention.max_items = 2;
         vault.retention.preserve_pinned = true;
         let flags = ClipboardPrivacyFlags::default();
@@ -3297,6 +3473,7 @@ mod tests {
 
         // Files payload classification + deduplication promotion
         let mut vault = ClipboardVault::new();
+        vault.enabled = true;
         let flags = ClipboardPrivacyFlags::default();
         let f_id = vault
             .ingest(

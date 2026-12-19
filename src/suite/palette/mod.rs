@@ -37,7 +37,6 @@ use ai_ask::{AiAskController, AiProvider, AiQuickAction, WinCredSecretStore};
 use command_palette::CommandPaletteEngine;
 use dev_hub::{eval_dev_util, kill_listening_port, toggle_docker_container, DevHubController};
 use qr_tool::{scan_screen_region_qr, QrToolController};
-use std::collections::BTreeMap;
 use translator::{speak_pronunciation_async, TranslatorController};
 
 /// Canonical ordered list of the 5 Glint 1.0 features owned by `PaletteDomain`.
@@ -56,7 +55,6 @@ pub struct PaletteDomain {
     pub ai_ask: AiAskController,
     pub qr_tool: QrToolController,
     pub translator: TranslatorController,
-    enabled_flags: BTreeMap<FeatureId, bool>,
     apply_system_side_effects: bool,
 }
 
@@ -79,17 +77,12 @@ impl PaletteDomain {
     }
 
     fn build(apply_system_side_effects: bool) -> Self {
-        let mut enabled_flags = BTreeMap::new();
-        for f in OWNED_FEATURES {
-            enabled_flags.insert(f, f.meta().enabled_default);
-        }
         Self {
             palette: CommandPaletteEngine::new(),
             dev_hub: DevHubController::new(),
             ai_ask: AiAskController::new(),
             qr_tool: QrToolController::new(),
             translator: TranslatorController::new(),
-            enabled_flags,
             apply_system_side_effects,
         }
     }
@@ -102,17 +95,14 @@ impl PaletteDomain {
         if feature == FeatureId::F36AiQuickAsk {
             return self.ai_ask.is_enabled();
         }
-        self.enabled_flags
-            .get(&feature)
-            .copied()
-            .unwrap_or_else(|| feature.meta().enabled_default)
+        self.palette.enabled(feature)
     }
 
     pub fn set_feature_enabled(&mut self, feature: FeatureId, enabled: bool) {
         if !Self::owns(feature) {
             return;
         }
-        self.enabled_flags.insert(feature, enabled);
+        self.palette.set_enabled(feature, enabled);
         match feature {
             FeatureId::F01CommandPalette if !enabled => self.palette.close(),
             FeatureId::F35DevCommandHub if !enabled => self.dev_hub.open = false,
@@ -650,6 +640,23 @@ mod tests {
     use super::*;
     use crate::suite::DomainStatus;
     use crate::theme_studio::MaterialFamily;
+
+    #[test]
+    fn disabled_palette_tools_stop_producing_inline_results() {
+        let mut domain = PaletteDomain::new_simulated();
+        for (id, query) in [
+            (FeatureId::F35DevCommandHub, "uuid"),
+            (FeatureId::F44TranslatorDictionary, "tr es hello"),
+            (FeatureId::F41QrTool, "qr hello"),
+        ] {
+            assert!(domain.palette.set_query(query).answer_card.is_some());
+            domain.set_feature_enabled(id, false);
+            assert!(domain.palette.snapshot().answer_card.is_none());
+        }
+        domain.set_feature_enabled(FeatureId::F01CommandPalette, false);
+        let snap = domain.palette.set_query("12 * 7");
+        assert!(snap.results.is_empty() && snap.answer_card.is_none());
+    }
 
     #[test]
     fn palette_domain_runtime_dispatches_all_five_features_cleanly() {

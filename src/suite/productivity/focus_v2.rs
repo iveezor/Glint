@@ -1464,11 +1464,11 @@ impl FocusStudioController {
         }
         match self.phase {
             FocusPhase::Working => {
-                let record = self.finalize_record(now_epoch_s, true);
+                let record = self.finalize_record(end, true);
                 let break_s = self.preset.break_secs();
-                if break_s > 0 {
+                if break_s > 0 && now_epoch_s < end + break_s as i64 {
                     self.phase = FocusPhase::Break;
-                    self.phase_end_epoch_s = Some(now_epoch_s + break_s as i64);
+                    self.phase_end_epoch_s = Some(end + break_s as i64);
                 } else {
                     self.phase = FocusPhase::Completed;
                     self.phase_end_epoch_s = None;
@@ -1594,7 +1594,7 @@ impl FocusStudioController {
                 .or_else(|| matched.strip_suffix(".EXE"))
                 .unwrap_or(&matched);
             let message = format!(
-                "{mins}m left in {} ({}) — {clean_app} is paused by Focus Shield",
+                "{mins}m left in {} ({}) · Return to focus from {clean_app}",
                 self.preset.label(),
                 self.tag.label()
             );

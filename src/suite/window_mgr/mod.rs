@@ -23,7 +23,10 @@ use std::{
     ffi::c_void,
     time::{SystemTime, UNIX_EPOCH},
 };
-use windows::Win32::{Foundation::HWND, UI::WindowsAndMessaging::GetForegroundWindow};
+use windows::Win32::{
+    Foundation::HWND,
+    UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId},
+};
 
 #[allow(unused_imports)]
 pub use alt_tab::{
@@ -152,12 +155,63 @@ impl WindowMgrDomain {
             return Some(provided);
         }
         if self.execute_win32 {
-            let fg = unsafe { GetForegroundWindow() };
-            if !fg.0.is_null() {
-                return Some(fg.0 as isize);
+            for candidate in [unsafe { GetForegroundWindow() }, crate::PREVIOUS.get()] {
+                let mut pid = 0;
+                unsafe {
+                    GetWindowThreadProcessId(candidate, Some(&mut pid));
+                }
+                if pid != 0 && pid != std::process::id() {
+                    return Some(candidate.0 as isize);
+                }
             }
+            return None;
         }
         self.alt_tab.ring.windows().first().map(|w| w.hwnd)
+    }
+
+    fn snap_window(&self, feature: FeatureId, target: isize, zone: &str) -> ActionOutcome {
+        if !self.tiling.enabled {
+            return ActionOutcome::rejected(feature, "Smart Window Tiling is disabled");
+        }
+        let monitors = self.active_monitors();
+        let Some(target) = self.resolve_target_hwnd(target) else {
+            return ActionOutcome::rejected(feature, "Select a window before snapping");
+        };
+        let hwnd = HWND(target as *mut c_void);
+        let display = if self.execute_win32 {
+            let monitor = crate::suite::shell_dock::multi_monitor::monitor_handle_for_window(hwnd);
+            monitors.iter().find(|m| {
+                let b = m.bounds;
+                crate::suite::shell_dock::multi_monitor::monitor_handle_at_point(
+                    b.left + b.width() / 2,
+                    b.top + b.height() / 2,
+                ) == monitor
+            })
+        } else {
+            monitors.first()
+        };
+        let Some(display) = display else {
+            return ActionOutcome::rejected(feature, "Window display not found");
+        };
+        let Some(resolved) = self.tiling.find_zone(zone, display) else {
+            return ActionOutcome::rejected(feature, format!("unknown snap zone `{zone}`"));
+        };
+        if self.execute_win32
+            && !tiling::snap_window_to_zone(hwnd, &resolved, display.dpi).succeeded
+        {
+            return ActionOutcome::rejected(
+                feature,
+                "Windows could not place the window in the chosen zone",
+            );
+        }
+        ActionOutcome::handled(
+            feature,
+            format!(
+                "snapped window to `{}` ({})",
+                resolved.id, resolved.dimension_badge
+            ),
+            DirtyFlags::DOCK,
+        )
     }
 
     fn set_feature_enabled(&mut self, feature: FeatureId, enabled: bool) -> ActionOutcome {
@@ -333,23 +387,7 @@ impl WindowMgrDomain {
                     self.execute_win32,
                 ) {
                     InlineActionOutcome::SnapRequested { hwnd, zone_id } => {
-                        let monitors = self.active_monitors();
-                        if let Some(zone) = self.tiling.find_zone(&zone_id, &monitors[0]) {
-                            if self.execute_win32 {
-                                let _ = tiling::snap_window_to_zone(
-                                    HWND(hwnd as *mut c_void),
-                                    &zone,
-                                    monitors[0].dpi,
-                                );
-                            }
-                            ActionOutcome::handled(
-                                feature,
-                                format!("snapped hwnd {hwnd} to zone `{}`", zone.id),
-                                DirtyFlags::DOCK,
-                            )
-                        } else {
-                            ActionOutcome::rejected(feature, format!("unknown zone `{zone_id}`"))
-                        }
+                        self.snap_window(feature, hwnd, &zone_id)
                     }
                     _ => ActionOutcome::rejected(feature, "no active Alt+Tab session"),
                 }
@@ -497,21 +535,36 @@ impl FeatureRuntime for WindowMgrDomain {
                 }
                 let monitors = self.active_monitors();
                 let open = self.active_open_windows();
+                let previous = (
+                    self.tiling.store.active_profile_id.clone(),
+                    self.tiling.active_layout_id.clone(),
+                );
                 match self
                     .tiling
                     .plan_profile_activation(profile, &monitors, &open)
                 {
                     Ok(plan) => {
                         if self.execute_win32 && !plan.placements.is_empty() {
-                            let _ = tiling::snap_windows_batched(&plan.placements);
+                            let placed = tiling::snap_windows_batched(&plan.placements)
+                                .into_iter()
+                                .filter(|r| r.succeeded)
+                                .count();
+                            if placed != plan.placements.len() {
+                                (
+                                    self.tiling.store.active_profile_id,
+                                    self.tiling.active_layout_id,
+                                ) = previous;
+                                return ActionOutcome::rejected(FeatureId::F04WindowTiling,
+                                    format!("Verified {placed} of {} placements. Other profile settings were skipped.", plan.placements.len()));
+                            }
                         }
                         ActionOutcome::handled(
                             FeatureId::F04WindowTiling,
                             format!(
-                                "applied workspace profile `{}` ({} placed, gaming_yield={})",
+                                "{} · {} placed · {} not open",
                                 plan.profile_name,
                                 plan.placements.len(),
-                                plan.gaming_auto_yield
+                                plan.unmatched_assignments.len()
                             ),
                             DirtyFlags::DOCK
                                 | DirtyFlags::WIDGETS
@@ -525,36 +578,7 @@ impl FeatureRuntime for WindowMgrDomain {
                 }
             }
             SuiteAction::SnapActiveWindow { zone } => {
-                if !self.tiling.enabled {
-                    return ActionOutcome::rejected(
-                        FeatureId::F04WindowTiling,
-                        "Smart Window Tiling is disabled",
-                    );
-                }
-                let monitors = self.active_monitors();
-                let Some(resolved) = self.tiling.find_zone(zone, &monitors[0]) else {
-                    return ActionOutcome::rejected(
-                        FeatureId::F04WindowTiling,
-                        format!("unknown snap zone `{zone}`"),
-                    );
-                };
-                if let Some(hwnd) = self.resolve_target_hwnd(0) {
-                    if self.execute_win32 {
-                        let _ = tiling::snap_window_to_zone(
-                            HWND(hwnd as *mut c_void),
-                            &resolved,
-                            monitors[0].dpi,
-                        );
-                    }
-                }
-                ActionOutcome::handled(
-                    FeatureId::F04WindowTiling,
-                    format!(
-                        "snapped active window to `{}` ({})",
-                        resolved.id, resolved.dimension_badge
-                    ),
-                    DirtyFlags::DOCK,
-                )
+                self.snap_window(FeatureId::F04WindowTiling, 0, zone)
             }
             SuiteAction::OpenExpose { filter } => {
                 if !self.expose.enabled {
@@ -806,6 +830,18 @@ fn now_epoch_ms() -> u64 {
 mod tests {
     use super::*;
     use crate::suite::DomainStatus;
+
+    #[test]
+    fn missing_snap_target_and_missing_live_desktop_id_fail_closed() {
+        let mut wm = WindowMgrDomain::new_headless();
+        assert!(matches!(
+            wm.handle_action(&SuiteAction::SnapActiveWindow {
+                zone: "primary".into()
+            }),
+            ActionOutcome::Rejected { .. }
+        ));
+        assert!(!expose_v2::move_window_to_desktop_com(1, "unknown", None).succeeded());
+    }
 
     #[test]
     fn window_mgr_domain_routes_all_four_features_cleanly() {

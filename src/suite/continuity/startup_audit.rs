@@ -34,15 +34,18 @@ use std::{
 use windows::{
     core::{Interface, BSTR, HSTRING, PWSTR},
     Win32::{
-        Foundation::{CloseHandle, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS, HANDLE, WAIT_OBJECT_0},
+        Foundation::{
+            CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS, HANDLE,
+            WAIT_OBJECT_0,
+        },
         System::{
             Com::{CoCreateInstance, CLSCTX_INPROC_SERVER},
             Registry::{
-                RegCloseKey, RegCreateKeyExW, RegEnumValueW, RegNotifyChangeKeyValue,
+                RegCloseKey, RegCreateKeyExW, RegEnumValueW, RegGetValueW, RegNotifyChangeKeyValue,
                 RegOpenKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE,
                 KEY_NOTIFY, KEY_READ, KEY_SET_VALUE, KEY_WOW64_32KEY, KEY_WOW64_64KEY, REG_BINARY,
                 REG_EXPAND_SZ, REG_NOTIFY_CHANGE_LAST_SET, REG_NOTIFY_CHANGE_NAME,
-                REG_OPTION_NON_VOLATILE, REG_SZ, REG_VALUE_TYPE,
+                REG_OPTION_NON_VOLATILE, REG_SZ, REG_VALUE_TYPE, RRF_RT_REG_BINARY,
             },
             TaskScheduler::{
                 IExecAction, ITaskFolder, ITaskService, TaskScheduler, TASK_ENUM_HIDDEN,
@@ -163,7 +166,7 @@ impl StartupEntry {
             .filter(|m| m.is_file())
             .map(|m| m.len());
         let impact = score_boot_impact(&name, &command, source, binary_size_bytes);
-        let id = format!("{:?}:{}", source, name.trim().to_ascii_lowercase());
+        let id = format!("{:?}:{}", source, name.to_ascii_lowercase());
         Self {
             id,
             name,
@@ -414,6 +417,73 @@ pub fn apply_hkcu_startup_approved(value_name: &str, enabled: bool) -> Result<()
                 "RegSetValueExW StartupApproved failed: {set_status:?}"
             ));
         }
+    }
+    Ok(())
+}
+
+// Only the standard user Run records are editable here. A missing approval
+// means Windows uses its enabled default. Leave managed or unknown formats
+// to Settings instead of overwriting them.
+fn standard_approval(data: &[u8]) -> Result<bool, String> {
+    match data {
+        [value @ (2 | 3), 0, 0, 0, ..] if data.len() == 12 => Ok(*value == 2),
+        _ => Err("Unrecognized startup policy. Use Windows Startup Apps.".into()),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn editable_approval_requires_a_standard_run_record() {
+    let mut record = encode_startup_approved_bytes(false, 1);
+    assert_eq!(standard_approval(&record), Ok(false));
+    assert_eq!(
+        standard_approval(&encode_startup_approved_bytes(true, 1)),
+        Ok(true)
+    );
+    assert!(standard_approval(&record[..4]).is_err());
+    record[0] = 7;
+    assert!(standard_approval(&record).is_err());
+}
+
+fn user_run_enabled(name: &str) -> Result<bool, String> {
+    let mut data = [0u8; 12];
+    let mut len = data.len() as u32;
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            &HSTRING::from(STARTUP_APPROVED_RUN_SUBKEY),
+            &HSTRING::from(name),
+            RRF_RT_REG_BINARY,
+            None,
+            Some(data.as_mut_ptr().cast()),
+            Some(&mut len),
+        )
+    };
+    match status {
+        ERROR_FILE_NOT_FOUND => Ok(true),
+        ERROR_SUCCESS => standard_approval(&data[..len as usize]),
+        _ => Err("Could not read startup policy. Use Windows Startup Apps.".into()),
+    }
+}
+
+fn toggle_verified(entry: &StartupEntry, enable: bool) -> Result<(), String> {
+    if entry.source != StartupSource::HkcuRun
+        || entry.name.is_empty()
+        || entry.state == StartupState::Delayed60s
+    {
+        return Err("Manage this source in Windows.".into());
+    }
+    let current = read_run_registry_values(HKEY_CURRENT_USER, RUN_SUBKEY, 0);
+    if !current
+        .iter()
+        .any(|(name, cmd)| name == &entry.name && cmd == &entry.command)
+        || user_run_enabled(&entry.name)? != (entry.state == StartupState::Enabled)
+    {
+        return Err("Startup entry changed. Rescan before editing.".into());
+    }
+    apply_hkcu_startup_approved(&entry.name, enable)?;
+    if user_run_enabled(&entry.name)? != enable {
+        return Err("Windows did not confirm the startup change. Rescan.".into());
     }
     Ok(())
 }
@@ -1062,19 +1132,28 @@ impl StartupAuditor {
         state: StartupState,
         execute_win32: bool,
     ) -> Result<StartupEntry, String> {
-        let entry = self
+        let index = self
             .entries
-            .iter_mut()
-            .find(|e| e.id.eq_ignore_ascii_case(id) || e.name.eq_ignore_ascii_case(id))
+            .iter()
+            .position(|e| e.id == id)
+            .or_else(|| {
+                if execute_win32 {
+                    return None;
+                }
+                self.entries
+                    .iter()
+                    .position(|e| e.id.eq_ignore_ascii_case(id) || e.name.eq_ignore_ascii_case(id))
+            })
             .ok_or_else(|| format!("startup entry `{id}` not found"))?;
+        let entry = &mut self.entries[index];
+        if execute_win32 {
+            if state == StartupState::Delayed60s {
+                return Err("Delayed startup is unavailable.".into());
+            }
+            toggle_verified(entry, state == StartupState::Enabled)?;
+        }
         entry.state = state;
         self.policy.states.insert(entry.id.clone(), state);
-
-        if execute_win32 && entry.source == StartupSource::HkcuRun {
-            // Delayed60s disables immediate OS logon launch so Glint launches it 60s post-boot.
-            let os_enabled = state == StartupState::Enabled;
-            apply_hkcu_startup_approved(&entry.name, os_enabled)?;
-        }
         Ok(entry.clone())
     }
 
@@ -1097,10 +1176,13 @@ impl StartupAuditor {
         } else {
             WatchdogDecision::Blocked
         };
-        alert.decision = decision;
         let entry_id = alert.entry.id.clone();
+        let resolved_id = alert.id.clone();
         if !allow {
-            let _ = self.set_entry_state(&entry_id, StartupState::Disabled, execute_win32);
+            self.set_entry_state(&entry_id, StartupState::Disabled, execute_win32)?;
+        }
+        if let Some(alert) = self.alerts.iter_mut().find(|a| a.id == resolved_id) {
+            alert.decision = decision;
         }
         Ok(decision)
     }

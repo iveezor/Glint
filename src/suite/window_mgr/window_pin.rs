@@ -683,21 +683,25 @@ impl WindowPinManager {
         if hwnd == 0 {
             return None;
         }
-        let next_topmost = match self.pinned.get(&hwnd) {
-            Some(rec) => !rec.always_on_top,
-            None => {
-                if execute_win32 {
-                    !is_window_topmost_win32(HWND(hwnd as *mut c_void))
-                } else {
-                    true
-                }
-            }
+        // A different app may have pinned or unpinned the target since the
+        // last command. Base live toggles on Windows and commit only after
+        // the style actually changed.
+        let target = HWND(hwnd as *mut c_void);
+        let next_topmost = if execute_win32 {
+            !is_window_topmost_win32(target)
+        } else {
+            !self.pinned.get(&hwnd).is_some_and(|r| r.always_on_top)
         };
         let record = self.ensure_record(hwnd, execute_win32);
-        record.always_on_top = next_topmost;
-        if execute_win32 {
-            let _ = apply_topmost_win32(HWND(hwnd as *mut c_void), next_topmost);
+        if execute_win32
+            && (!apply_topmost_win32(target, next_topmost)
+                || !unsafe { IsWindow(Some(target)).as_bool() }
+                || is_window_topmost_win32(target) != next_topmost)
+        {
+            self.prune_if_neutral(hwnd);
+            return None;
         }
+        record.always_on_top = next_topmost;
         self.prune_if_neutral(hwnd);
         Some(next_topmost)
     }
@@ -1005,6 +1009,19 @@ mod tests {
             let raw = h.0 as isize;
             let mut mgr = WindowPinManager::new();
 
+            // Force a real z-order transition even when no other top-level
+            // windows were created on the test desktop.
+            SetWindowPos(
+                h,
+                Some(HWND_BOTTOM),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            )
+            .unwrap();
+            assert!(!is_window_topmost_win32(h));
             assert_eq!(mgr.toggle_always_on_top(raw, true), Some(true));
             assert!(is_window_topmost_win32(h));
 
@@ -1025,7 +1042,9 @@ mod tests {
             assert_eq!(mgr.toggle_always_on_top(raw, true), Some(false));
             assert!(!is_window_topmost_win32(h));
 
-            let _ = DestroyWindow(h);
+            DestroyWindow(h).unwrap();
+            assert_eq!(mgr.toggle_always_on_top(raw, true), None);
+            assert!(!mgr.pinned.contains_key(&raw));
         }
     }
 

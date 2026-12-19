@@ -77,6 +77,8 @@ impl SuitePanelTab {
 /// Zero-allocation `Copy` UI command enum embedded inside `crate::model::Action::Suite`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SuiteUiCmd {
+    DetailRow(usize),
+    DetailKey(u16),
     OpenTab(SuitePanelTab),
     OverviewPage(i8),
     ToolsPage(i8),
@@ -199,6 +201,8 @@ pub struct DockAppOverlay {
 /// paint live Glint 1.0 Suite state without borrowing `SuiteRuntime` during Direct2D paint closures.
 #[derive(Clone, Debug)]
 pub struct SuiteUiSnapshot {
+    pub detail: Option<crate::actions::Detail>,
+    pub enabled: [bool; 50],
     pub tab: SuitePanelTab,
     pub overview_page: usize,
     pub tools_page: usize,
@@ -271,6 +275,8 @@ pub struct SuiteUiSnapshot {
 impl Default for SuiteUiSnapshot {
     fn default() -> Self {
         Self {
+            detail: None,
+            enabled: [false; 50],
             tab: SuitePanelTab::Overview,
             overview_page: 0,
             tools_page: 0,
@@ -321,7 +327,7 @@ impl Default for SuiteUiSnapshot {
             wallpaper_reactive: false,
             solar_pack_name: "Nightfall Peaks".into(),
             active_workspace: "coding".into(),
-            phone_status: "Ready (AES-GCM LAN)".into(),
+            phone_status: "Link phone".into(),
             tray_count: 0,
             peripheral_batteries: Vec::new(),
             pocket_count: 0,
@@ -400,6 +406,9 @@ impl SuiteUiSnapshot {
 
         // Full 50/50 Feature Health Matrix
         self.health_50 = rt.all_50_health();
+        for h in &self.health_50 {
+            self.enabled[h.feature.meta().rank as usize - 1] = rt.config.is_enabled(h.feature);
+        }
 
         // Clipboard Vault (#2)
         let filter_tab = match self.clipboard_filter {
@@ -410,7 +419,12 @@ impl SuiteUiSnapshot {
             5 => ClipFilterTab::Links,
             _ => ClipFilterTab::All,
         };
-        let hits = rt.vaults.clipboard.search("", filter_tab, None);
+        let hits =
+            if rt.config.is_enabled(FeatureId::F02ClipboardVault) && rt.vaults.clipboard.enabled {
+                rt.vaults.clipboard.search("", filter_tab, None)
+            } else {
+                Vec::new()
+            };
         self.clipboard_cards = hits
             .into_iter()
             .take(6)
@@ -516,7 +530,7 @@ impl SuiteUiSnapshot {
         self.phone_status = if let Some(dev) = rt.continuity.phone_bridge.telemetry() {
             format!("{} · {}%", dev.model, dev.battery_pct)
         } else {
-            "Ready · AES-256-GCM LAN".into()
+            "Link phone".into()
         };
         self.tray_count = rt.hardware.tray.icons().len();
         self.peripheral_batteries = rt
@@ -687,6 +701,9 @@ fn render_surface(
     hit: &mut Hits,
 ) {
     hit.clear();
+    if let Some(view) = &ui.detail {
+        return view.draw(c, (w, h), &ui.tokens, hover, hit);
+    }
     let pal = ui.tokens.palette;
     let ink = pal.ink_primary;
     let dim = pal.ink_secondary;
@@ -743,7 +760,7 @@ fn render_surface(
                 if ui.gaming_yielding {
                     "Gaming Yield"
                 } else {
-                    "50/50 Ready"
+                    "50 features"
                 }
             );
             let badge_rect = b(badge_x, 15.0, badge_avail.min(182.0), 24.0);
@@ -951,7 +968,7 @@ fn draw_overview(
                 );
             }
         }
-        let is_on = item.status != DomainStatus::Disabled;
+        let is_on = ui.enabled[item.feature.meta().rank as usize - 1];
         pill_button(
             c,
             hit,
@@ -2344,6 +2361,21 @@ mod tests {
         let vp = ResponsiveMetrics::for_viewport(1920, 1080, 96);
         snap.sync_from(&rt, vp, true);
         assert_eq!(snap.health_50.len(), 50);
+        let mut launchers = Vec::new();
+        for page in 0..50usize.div_ceil(OVERVIEW_PER_PAGE) {
+            snap.overview_page = page;
+            for (_, action) in collect_hits(700., 540., &snap, SuitePanelTab::Overview) {
+                if let Action::Suite(SuiteUiCmd::TriggerFeature(id)) = action {
+                    launchers.push(id);
+                    assert_eq!(
+                        snap.enabled[id.meta().rank as usize - 1],
+                        rt.config.is_enabled(id)
+                    );
+                }
+            }
+        }
+        assert_eq!(launchers, FeatureId::ALL);
+        snap.overview_page = 0;
         assert_eq!(snap.family, MaterialFamily::NightfallObsidian);
         assert_eq!(SuitePanelTab::ALL.len(), 6);
 

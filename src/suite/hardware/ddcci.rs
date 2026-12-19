@@ -24,7 +24,7 @@ use std::{
     sync::{
         atomic::{AtomicU64, Ordering},
         mpsc::{self, Receiver, Sender},
-        Arc,
+        Arc, Mutex, Weak,
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -421,7 +421,7 @@ pub fn capture_gamma_ramp(device_name: Option<&str>) -> Option<GammaRamp> {
                 if hdc.is_invalid() {
                     return None;
                 }
-                let r = GetDeviceGammaRamp(hdc, ramp.red.as_mut_ptr()) != 0;
+                let r = GetDeviceGammaRamp(hdc, std::ptr::from_mut(&mut ramp).cast()) != 0;
                 let _ = DeleteDC(hdc);
                 r
             }
@@ -430,7 +430,7 @@ pub fn capture_gamma_ramp(device_name: Option<&str>) -> Option<GammaRamp> {
                 if hdc.is_invalid() {
                     return None;
                 }
-                let r = GetDeviceGammaRamp(hdc, ramp.red.as_mut_ptr()) != 0;
+                let r = GetDeviceGammaRamp(hdc, std::ptr::from_mut(&mut ramp).cast()) != 0;
                 let _ = ReleaseDC(None, hdc);
                 r
             }
@@ -458,7 +458,7 @@ pub fn apply_gamma_ramp(device_name: Option<&str>, ramp: &GammaRamp) -> Result<(
                 if hdc.is_invalid() {
                     return Err(format!("CreateDCW failed for `{dev}`"));
                 }
-                let r = SetDeviceGammaRamp(hdc, ramp.red.as_ptr()) != 0;
+                let r = SetDeviceGammaRamp(hdc, std::ptr::from_ref(ramp).cast()) != 0;
                 let _ = DeleteDC(hdc);
                 r
             }
@@ -467,7 +467,7 @@ pub fn apply_gamma_ramp(device_name: Option<&str>, ramp: &GammaRamp) -> Result<(
                 if hdc.is_invalid() {
                     return Err("GetDC(None) failed".into());
                 }
-                let r = SetDeviceGammaRamp(hdc, ramp.red.as_ptr()) != 0;
+                let r = SetDeviceGammaRamp(hdc, std::ptr::from_ref(ramp).cast()) != 0;
                 let _ = ReleaseDC(None, hdc);
                 r
             }
@@ -488,7 +488,7 @@ pub fn apply_gamma_ramp(device_name: Option<&str>, ramp: &GammaRamp) -> Result<(
 // ============================================================================
 
 enum WriterMsg {
-    Write(DdcWriteOp),
+    Write(DdcWriteOp, String),
     Shutdown,
 }
 
@@ -497,6 +497,7 @@ pub struct DebouncedDdcWriter {
     tx: Sender<WriterMsg>,
     join: Option<JoinHandle<()>>,
     flushed_batches: Arc<AtomicU64>,
+    results: Receiver<(DdcWriteOp, Result<(), String>)>,
 }
 
 impl DebouncedDdcWriter {
@@ -504,20 +505,24 @@ impl DebouncedDdcWriter {
         let (tx, rx) = mpsc::channel();
         let flushed_batches = Arc::new(AtomicU64::new(0));
         let counter = Arc::clone(&flushed_batches);
+        let (report, results) = mpsc::channel();
         let debounce = Duration::from_millis(debounce_ms.clamp(10, 250));
         let join = thread::Builder::new()
             .name("glint-ddcci-i2c".into())
-            .spawn(move || ddc_writer_loop(rx, debounce, counter))
+            .spawn(move || ddc_writer_loop(rx, debounce, counter, report))
             .ok();
         Self {
             tx,
             join,
             flushed_batches,
+            results,
         }
     }
 
-    pub fn enqueue(&self, op: DdcWriteOp) -> bool {
-        self.tx.send(WriterMsg::Write(op)).is_ok()
+    fn enqueue(&self, op: DdcWriteOp, expected_name: &str) -> bool {
+        self.tx
+            .send(WriterMsg::Write(op, expected_name.into()))
+            .is_ok()
     }
 
     pub fn flushed_batches(&self) -> u64 {
@@ -534,13 +539,18 @@ impl Drop for DebouncedDdcWriter {
     }
 }
 
-fn ddc_writer_loop(rx: Receiver<WriterMsg>, debounce: Duration, flushed_batches: Arc<AtomicU64>) {
+fn ddc_writer_loop(
+    rx: Receiver<WriterMsg>,
+    debounce: Duration,
+    flushed_batches: Arc<AtomicU64>,
+    report: Sender<(DdcWriteOp, Result<(), String>)>,
+) {
     while let Ok(first) = rx.recv() {
-        let mut pending: BTreeMap<(String, u8), DdcWriteOp> = BTreeMap::new();
+        let mut pending = BTreeMap::new();
         match first {
             WriterMsg::Shutdown => break,
-            WriterMsg::Write(op) => {
-                pending.insert(op.key(), op);
+            WriterMsg::Write(op, name) => {
+                pending.insert(op.key(), (op, name));
             }
         }
         let deadline = Instant::now() + debounce;
@@ -551,8 +561,8 @@ fn ddc_writer_loop(rx: Receiver<WriterMsg>, debounce: Duration, flushed_batches:
                 break;
             }
             match rx.recv_timeout(deadline - now) {
-                Ok(WriterMsg::Write(op)) => {
-                    pending.insert(op.key(), op);
+                Ok(WriterMsg::Write(op, name)) => {
+                    pending.insert(op.key(), (op, name));
                 }
                 Ok(WriterMsg::Shutdown) => {
                     shutting_down = true;
@@ -565,15 +575,16 @@ fn ddc_writer_loop(rx: Receiver<WriterMsg>, debounce: Duration, flushed_batches:
                 }
             }
         }
-        if !pending.is_empty() {
-            for op in pending.into_values() {
-                let _ = execute_ddc_write_live(&op);
-            }
-            flushed_batches.fetch_add(1, Ordering::AcqRel);
-        }
         if shutting_down {
             break;
         }
+        for (mut op, name) in pending.into_values() {
+            let result = execute_ddc_write_live(&mut op, &name);
+            if report.send((op, result)).is_err() {
+                return;
+            }
+        }
+        flushed_batches.fetch_add(1, Ordering::AcqRel);
     }
 }
 
@@ -791,12 +802,18 @@ pub fn probe_physical_monitors() -> Vec<PhysicalMonitorInfo> {
     results
 }
 
-fn execute_ddc_write_live(op: &DdcWriteOp) -> Result<(), String> {
-    let target_id = match op {
-        DdcWriteOp::Brightness { monitor_id, .. }
-        | DdcWriteOp::Contrast { monitor_id, .. }
-        | DdcWriteOp::InputSource { monitor_id, .. } => monitor_id.as_str(),
-    };
+fn verify_vcp(read: bool, expected: u32, actual: u32) -> Result<(), String> {
+    if !read {
+        Err("Write sent, readback unavailable".into())
+    } else if expected != actual {
+        Err(format!("Expected {expected}, read {actual}"))
+    } else {
+        Ok(())
+    }
+}
+
+fn execute_ddc_write_live(op: &mut DdcWriteOp, expected_name: &str) -> Result<(), String> {
+    let target_id = op.key().0;
     let hmonitors = enumerate_hmonitors();
     for entry in hmonitors {
         let Some(guard) = open_physical_monitors(entry.hmonitor) else {
@@ -804,27 +821,65 @@ fn execute_ddc_write_live(op: &DdcWriteOp) -> Result<(), String> {
         };
         for (idx, pm) in guard.0.iter().enumerate() {
             let id = format!("{}#{idx}", entry.device_name);
-            if id != target_id && entry.device_name != target_id {
+            if id != target_id {
                 continue;
+            }
+            let raw_name = pm.szPhysicalMonitorDescription;
+            let mut actual = wide_slice_to_string(&raw_name);
+            if actual.is_empty() {
+                actual = format!("Display {}", idx + 1);
+            }
+            if actual != expected_name {
+                return Err("Display changed. Rescan before adjusting.".into());
             }
             unsafe {
                 return match op {
                     DdcWriteOp::Brightness { percent, .. } => {
                         let (mut min_v, mut cur_v, mut max_v) = (0u32, 0u32, 100u32);
-                        let raw = if GetMonitorBrightness(
+                        let high_level = GetMonitorBrightness(
                             pm.hPhysicalMonitor,
                             &mut min_v,
                             &mut cur_v,
                             &mut max_v,
-                        ) != 0
-                        {
-                            pct_to_vcp_value(*percent, min_v, max_v)
-                        } else {
-                            u32::from((*percent).min(100))
-                        };
-                        if SetMonitorBrightness(pm.hPhysicalMonitor, raw) != 0
+                        ) != 0;
+                        if !high_level {
+                            min_v = 0;
+                            if GetVCPFeatureAndVCPFeatureReply(
+                                pm.hPhysicalMonitor,
+                                VCP_LUMINANCE,
+                                None,
+                                &mut cur_v,
+                                Some(&mut max_v),
+                            ) == 0
+                            {
+                                return Err("Brightness unavailable".into());
+                            }
+                        }
+                        if max_v <= min_v {
+                            return Err("Invalid brightness range".into());
+                        }
+                        let raw = pct_to_vcp_value(*percent, min_v, max_v);
+                        if (high_level && SetMonitorBrightness(pm.hPhysicalMonitor, raw) != 0)
                             || SetVCPFeature(pm.hPhysicalMonitor, VCP_LUMINANCE, raw) != 0
                         {
+                            let read = if high_level {
+                                GetMonitorBrightness(
+                                    pm.hPhysicalMonitor,
+                                    &mut min_v,
+                                    &mut cur_v,
+                                    &mut max_v,
+                                )
+                            } else {
+                                GetVCPFeatureAndVCPFeatureReply(
+                                    pm.hPhysicalMonitor,
+                                    VCP_LUMINANCE,
+                                    None,
+                                    &mut cur_v,
+                                    Some(&mut max_v),
+                                )
+                            };
+                            verify_vcp(read != 0, raw, cur_v)?;
+                            *percent = normalize_vcp_to_pct(cur_v, min_v, max_v);
                             Ok(())
                         } else {
                             Err(format!("DDC/CI brightness write failed on `{target_id}`"))
@@ -840,11 +895,23 @@ fn execute_ddc_write_live(op: &DdcWriteOp) -> Result<(), String> {
                             Some(&mut max),
                         ) != 0
                         {
-                            pct_to_vcp_value(*percent, 0, max.max(1))
+                            if max == 0 {
+                                return Err("Invalid contrast range".into());
+                            }
+                            pct_to_vcp_value(*percent, 0, max)
                         } else {
-                            u32::from((*percent).min(100))
+                            return Err("Contrast unavailable".into());
                         };
                         if SetVCPFeature(pm.hPhysicalMonitor, VCP_CONTRAST, raw) != 0 {
+                            let read = GetVCPFeatureAndVCPFeatureReply(
+                                pm.hPhysicalMonitor,
+                                VCP_CONTRAST,
+                                None,
+                                &mut cur,
+                                None,
+                            );
+                            verify_vcp(read != 0, raw, cur)?;
+                            *percent = normalize_vcp_to_pct(cur, 0, max);
                             Ok(())
                         } else {
                             Err(format!("DDC/CI contrast write failed on `{target_id}`"))
@@ -857,7 +924,15 @@ fn execute_ddc_write_live(op: &DdcWriteOp) -> Result<(), String> {
                             u32::from(*vcp_code),
                         ) != 0
                         {
-                            Ok(())
+                            let mut cur = 0;
+                            let read = GetVCPFeatureAndVCPFeatureReply(
+                                pm.hPhysicalMonitor,
+                                VCP_INPUT_SOURCE,
+                                None,
+                                &mut cur,
+                                None,
+                            );
+                            verify_vcp(read != 0, u32::from(*vcp_code), cur)
                         } else {
                             Err(format!("DDC/CI input switch failed on `{target_id}`"))
                         }
@@ -878,8 +953,11 @@ pub struct MonitorStudioController {
     monitors: Vec<PhysicalMonitorInfo>,
     link_sync: LinkedBrightnessSync,
     night_shift: CircadianNightShift,
-    original_ramps: BTreeMap<String, GammaRamp>,
+    calibration: Arc<Mutex<Calibration>>,
+    power: Option<PowerSubscription>,
     writer: Option<DebouncedDdcWriter>,
+    pub(crate) reports: BTreeMap<(String, u8), String>,
+    pub(crate) gamma_error: Option<String>,
 }
 
 impl Default for MonitorStudioController {
@@ -894,8 +972,11 @@ impl MonitorStudioController {
             monitors: Vec::new(),
             link_sync: LinkedBrightnessSync::default(),
             night_shift: CircadianNightShift::default(),
-            original_ramps: BTreeMap::new(),
+            calibration: Arc::default(),
+            power: None,
             writer: None,
+            reports: BTreeMap::new(),
+            gamma_error: None,
         }
     }
 
@@ -916,129 +997,358 @@ impl MonitorStudioController {
         &self.monitors
     }
 
+    pub(crate) fn accept_scan(&mut self, monitors: Vec<PhysicalMonitorInfo>) {
+        self.monitors = monitors;
+        self.reports
+            .retain(|(id, _), _| self.monitors.iter().any(|display| display.id == *id));
+        self.set_link_all(self.is_link_all_enabled());
+    }
+
     pub fn set_link_all(&mut self, enabled: bool) {
         self.link_sync.set_enabled(enabled, &self.monitors);
     }
 
-    /// Sets brightness (`0..=100`) on `monitor_id` (or all linked monitors when `Link All` is on)
-    /// using the debounced async I²C writer thread (`~40ms` coalescing).
-    pub fn set_brightness(&mut self, monitor_id: &str, percent: u8) -> Vec<(String, u8)> {
+    fn queue(&mut self, op: DdcWriteOp) -> Result<(), String> {
+        let key = op.key();
+        let Some(display) = self.monitors.iter().find(|m| m.id == key.0) else {
+            return Err("Display changed. Refresh first.".into());
+        };
+        if !display.ddcci_supported
+            || (key.1 == VCP_CONTRAST && display.contrast.is_none())
+            || (key.1 == VCP_INPUT_SOURCE && display.current_input.is_none())
+        {
+            return Err(format!("Control unavailable on {}", display.description));
+        }
+        let writer = self
+            .writer
+            .get_or_insert_with(|| DebouncedDdcWriter::start(DEFAULT_I2C_DEBOUNCE_MS));
+        if !writer.enqueue(op, &display.description) {
+            return Err("DDC/CI worker unavailable".into());
+        }
+        self.reports
+            .insert(key, "Waiting for monitor readback".into());
+        Ok(())
+    }
+
+    pub(crate) fn collect_results(&mut self) -> Option<Result<String, String>> {
+        let writer = self.writer.as_ref()?;
+        let mut changed = None;
+        while let Ok((op, result)) = writer.results.try_recv() {
+            let key = op.key();
+            if !matches!(changed, Some(Err(_))) {
+                changed = Some(match &result {
+                    Ok(()) => Ok(format!("{} confirmed", key.0)),
+                    Err(error) => Err(format!("{} · {error}", key.0)),
+                });
+            }
+            let status = match result {
+                Err(e) => e,
+                Ok(()) => {
+                    if let Some(display) = self.monitors.iter_mut().find(|m| m.id == key.0) {
+                        match op {
+                            DdcWriteOp::Brightness { percent, .. } => display.brightness = percent,
+                            DdcWriteOp::Contrast { percent, .. } => {
+                                display.contrast = Some(percent)
+                            }
+                            DdcWriteOp::InputSource { vcp_code, .. } => {
+                                display.current_input =
+                                    Some(MonitorInputSource::from_vcp_code(vcp_code))
+                            }
+                        }
+                    }
+                    "Confirmed by monitor".into()
+                }
+            };
+            self.reports.insert(key, status);
+        }
+        changed
+    }
+
+    pub fn set_brightness(&mut self, id: &str, percent: u8) -> Result<usize, String> {
+        if !self
+            .monitors
+            .iter()
+            .any(|m| m.id == id && m.ddcci_supported)
+        {
+            return Err("No DDC/CI brightness on selected display".into());
+        }
         let targets = self
             .link_sync
-            .compute_targets(&self.monitors, monitor_id, percent.min(100));
-        let writer = self
-            .writer
-            .get_or_insert_with(|| DebouncedDdcWriter::start(DEFAULT_I2C_DEBOUNCE_MS));
-        for (id, pct) in &targets {
-            if let Some(m) = self.monitors.iter_mut().find(|m| m.id == *id) {
-                m.brightness = *pct;
+            .compute_targets(&self.monitors, id, percent.min(100));
+        let mut sent = 0;
+        for (monitor_id, percent) in targets {
+            if let Err(err) = self.queue(DdcWriteOp::Brightness {
+                monitor_id: monitor_id.clone(),
+                percent,
+            }) {
+                self.reports.insert((monitor_id, VCP_LUMINANCE), err);
+            } else {
+                sent += 1;
             }
-            let _ = writer.enqueue(DdcWriteOp::Brightness {
-                monitor_id: id.clone(),
-                percent: *pct,
-            });
         }
-        targets
+        if sent == 0 {
+            Err("No brightness requests queued".into())
+        } else {
+            Ok(sent)
+        }
     }
 
-    pub fn set_contrast(&mut self, monitor_id: &str, percent: u8) {
-        let clamped = percent.min(100);
-        if let Some(m) = self.monitors.iter_mut().find(|m| m.id == monitor_id) {
-            m.contrast = Some(clamped);
-        }
-        let writer = self
-            .writer
-            .get_or_insert_with(|| DebouncedDdcWriter::start(DEFAULT_I2C_DEBOUNCE_MS));
-        let _ = writer.enqueue(DdcWriteOp::Contrast {
-            monitor_id: monitor_id.to_owned(),
-            percent: clamped,
-        });
+    pub fn set_contrast(&mut self, id: &str, percent: u8) -> Result<(), String> {
+        self.queue(DdcWriteOp::Contrast {
+            monitor_id: id.into(),
+            percent: percent.min(100),
+        })
     }
 
-    pub fn set_input_source(&mut self, monitor_id: &str, vcp_code: u16) {
-        if let Some(m) = self.monitors.iter_mut().find(|m| m.id == monitor_id) {
-            m.current_input = Some(MonitorInputSource::from_vcp_code(vcp_code));
-        }
-        let writer = self
-            .writer
-            .get_or_insert_with(|| DebouncedDdcWriter::start(DEFAULT_I2C_DEBOUNCE_MS));
-        let _ = writer.enqueue(DdcWriteOp::InputSource {
-            monitor_id: monitor_id.to_owned(),
+    pub fn set_input_source(&mut self, id: &str, vcp_code: u16) -> Result<(), String> {
+        self.queue(DdcWriteOp::InputSource {
+            monitor_id: id.into(),
             vcp_code,
-        });
+        })
     }
 
-    /// Sets Circadian Night Shift temperature (`2700K..=6500K`), capturing original hardware gamma
-    /// ramps before modifying so `restore_night_shift()` is always 100% reversible.
-    pub fn set_night_shift_kelvin(&mut self, kelvin: u16, apply_hardware: bool) -> GammaRamp {
-        let clamped = kelvin.clamp(MIN_NIGHT_SHIFT_KELVIN, MAX_NIGHT_SHIFT_KELVIN);
-        self.night_shift.current_kelvin = clamped;
-        self.night_shift.enabled = clamped < MAX_NIGHT_SHIFT_KELVIN;
-        self.night_shift.auto_schedule = false;
+    pub(crate) fn cancel_writes(&mut self) {
+        self.writer = None;
+        self.reports.clear();
+    }
 
-        let base = self
-            .original_ramps
-            .get("__primary__")
-            .cloned()
-            .unwrap_or_else(GammaRamp::identity);
-        let ramp = GammaRamp::blended(&base, clamped, 1.0);
-
-        if apply_hardware {
-            if !self.original_ramps.contains_key("__primary__") {
-                if let Some(orig) = capture_gamma_ramp(None) {
-                    self.original_ramps.insert("__primary__".into(), orig);
-                }
-            }
-            let active_base = self
-                .original_ramps
-                .get("__primary__")
-                .cloned()
-                .unwrap_or_else(GammaRamp::identity);
-            let hw_ramp = GammaRamp::blended(&active_base, clamped, 1.0);
-            let _ = apply_gamma_ramp(None, &hw_ramp);
-            for m in &self.monitors {
-                if !self.original_ramps.contains_key(&m.device_name) {
-                    if let Some(orig) = capture_gamma_ramp(Some(&m.device_name)) {
-                        self.original_ramps.insert(m.device_name.clone(), orig);
-                    }
-                }
-                let dev_base = self
-                    .original_ramps
-                    .get(&m.device_name)
-                    .cloned()
-                    .unwrap_or_else(GammaRamp::identity);
-                let _ = apply_gamma_ramp(
-                    Some(&m.device_name),
-                    &GammaRamp::blended(&dev_base, clamped, 1.0),
-                );
-            }
-            return hw_ramp;
+    // Use only one DC per logical display. A desktop-wide write followed by per-monitor
+    // capture would save an already-tinted ramp for the primary display.
+    fn update_gamma(&mut self, kelvin: u16) -> Result<(), String> {
+        if kelvin == MAX_NIGHT_SHIFT_KELVIN {
+            return self.restore_ramps();
         }
-        ramp
+        if self.power.is_none() {
+            self.power = Some(PowerSubscription::register(&self.calibration)?);
+        }
+        let mut state = self
+            .calibration
+            .lock()
+            .map_err(|_| "Calibration unavailable")?;
+        if state.asleep {
+            return Err("Night Shift paused during sleep".into());
+        }
+        let devices = enumerate_hmonitors();
+        if devices.is_empty() {
+            return Err("No active displays".into());
+        }
+        let mut errors = Vec::new();
+        for device in devices {
+            let name = device.device_name;
+            if name.is_empty() {
+                errors.push("Unknown display".to_string());
+                continue;
+            }
+            if !state.ramps.contains_key(&name) {
+                let Some(original) =
+                    capture_gamma_ramp(Some(&name)).filter(GammaRamp::is_monotonic)
+                else {
+                    errors.push(format!("{name} calibration unavailable"));
+                    continue;
+                };
+                state.ramps.insert(name.clone(), original);
+            }
+            let target = GammaRamp::blended(&state.ramps[&name], kelvin, 1.0);
+            if let Err(err) = write_and_verify_gamma(&name, &target) {
+                errors.push(format!("{name} {err}"));
+            }
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors.join(" · "))
+        }
     }
 
-    /// Restores the exact original captured display gamma ramps instantaneously.
+    pub fn set_night_shift_kelvin(
+        &mut self,
+        kelvin: u16,
+        apply_hardware: bool,
+    ) -> Result<(), String> {
+        let kelvin = kelvin.clamp(MIN_NIGHT_SHIFT_KELVIN, MAX_NIGHT_SHIFT_KELVIN);
+        self.night_shift.enabled = kelvin < MAX_NIGHT_SHIFT_KELVIN;
+        self.night_shift.auto_schedule = false;
+        self.night_shift.current_kelvin = kelvin;
+        let result = if apply_hardware {
+            self.update_gamma(kelvin)
+        } else {
+            Ok(())
+        };
+        self.gamma_error = result.clone().err();
+        result
+    }
+
+    pub(crate) fn schedule(&mut self, plan: CircadianNightShift) {
+        self.night_shift = plan;
+    }
+
+    pub(crate) fn tick_schedule(&mut self, hour: f32) -> Result<(), String> {
+        if !self.night_shift.enabled || !self.night_shift.auto_schedule {
+            return Ok(());
+        }
+        let kelvin = self.night_shift.kelvin_at_hour(hour);
+        self.night_shift.current_kelvin = kelvin;
+        let result = self.update_gamma(kelvin);
+        self.gamma_error = result.clone().err();
+        result
+    }
+
+    fn restore_ramps(&mut self) -> Result<(), String> {
+        let result = self
+            .calibration
+            .lock()
+            .map_err(|_| "Calibration unavailable")?
+            .restore();
+        if result.is_ok() {
+            self.power = None;
+        }
+        result
+    }
+
+    pub(crate) fn resumed(&mut self) -> bool {
+        self.power.is_some()
+            && self
+                .calibration
+                .lock()
+                .is_ok_and(|mut state| std::mem::take(&mut state.resumed))
+    }
+
+    /// Restore only captured ramps, retaining failed entries for an explicit retry.
     pub fn restore_night_shift(&mut self, apply_hardware: bool) {
         self.night_shift.enabled = false;
         self.night_shift.current_kelvin = MAX_NIGHT_SHIFT_KELVIN;
         if apply_hardware {
-            if let Some(orig) = self.original_ramps.get("__primary__") {
-                let _ = apply_gamma_ramp(None, orig);
-            } else {
-                let _ = apply_gamma_ramp(None, &GammaRamp::identity());
-            }
-            for (dev, ramp) in &self.original_ramps {
-                if dev != "__primary__" {
-                    let _ = apply_gamma_ramp(Some(dev), ramp);
-                }
-            }
+            self.gamma_error = self.restore_ramps().err();
         }
     }
 }
 
+#[derive(Default)]
+struct Calibration {
+    ramps: BTreeMap<String, GammaRamp>,
+    asleep: bool,
+    resumed: bool,
+}
+
+impl Calibration {
+    fn restore(&mut self) -> Result<(), String> {
+        let mut errors = Vec::new();
+        self.ramps.retain(|name, ramp| {
+            if let Err(err) = write_and_verify_gamma(name, ramp) {
+                errors.push(format!("{name} {err}"));
+                true
+            } else {
+                false
+            }
+        });
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(format!("Restore unconfirmed · {}", errors.join(" · ")))
+        }
+    }
+}
+
+// The callback can run off the UI thread. A weak reference keeps it independent
+// of App and prevents a late notification from dereferencing a dropped owner.
+static ACTIVE_CALIBRATION: Mutex<Weak<Mutex<Calibration>>> = Mutex::new(Weak::new());
+
+struct PowerSubscription(windows::Win32::System::Power::HPOWERNOTIFY);
+
+impl PowerSubscription {
+    fn register(state: &Arc<Mutex<Calibration>>) -> Result<Self, String> {
+        use windows::Win32::{
+            Foundation::HANDLE,
+            System::Power::{
+                PowerRegisterSuspendResumeNotification, DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS,
+                HPOWERNOTIFY,
+            },
+            UI::WindowsAndMessaging::DEVICE_NOTIFY_CALLBACK,
+        };
+        let mut slot = ACTIVE_CALIBRATION
+            .lock()
+            .map_err(|_| "Power monitor unavailable")?;
+        if slot.upgrade().is_some() {
+            return Err("Another Night Shift controller is active".into());
+        }
+        let mut params = DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS {
+            Callback: Some(power_event),
+            ..Default::default()
+        };
+        let mut handle = std::ptr::null_mut();
+        let result = unsafe {
+            PowerRegisterSuspendResumeNotification(
+                DEVICE_NOTIFY_CALLBACK,
+                HANDLE(std::ptr::from_mut(&mut params).cast()),
+                &mut handle,
+            )
+        };
+        if result.0 != 0 {
+            return Err(format!("Cannot monitor sleep ({})", result.0));
+        }
+        *slot = Arc::downgrade(state);
+        Ok(Self(HPOWERNOTIFY(handle as isize)))
+    }
+}
+
+impl Drop for PowerSubscription {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = windows::Win32::System::Power::PowerUnregisterSuspendResumeNotification(self.0);
+        }
+        if let Ok(mut slot) = ACTIVE_CALIBRATION.lock() {
+            *slot = Weak::new();
+        }
+    }
+}
+
+unsafe extern "system" fn power_event(
+    _: *const std::ffi::c_void,
+    event: u32,
+    _: *const std::ffi::c_void,
+) -> u32 {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, PBT_APMSUSPEND,
+    };
+    if let Some(state) = ACTIVE_CALIBRATION
+        .lock()
+        .ok()
+        .and_then(|slot| slot.upgrade())
+    {
+        if let Ok(mut state) = state.lock() {
+            match event {
+                PBT_APMSUSPEND => {
+                    state.asleep = true;
+                    let _ = state.restore();
+                }
+                PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND => {
+                    state.asleep = false;
+                    state.resumed = true;
+                }
+                _ => {}
+            }
+        }
+    }
+    0
+}
+
+fn write_and_verify_gamma(name: &str, ramp: &GammaRamp) -> Result<(), String> {
+    apply_gamma_ramp(Some(name), ramp)?;
+    let actual = capture_gamma_ramp(Some(name)).ok_or("Gamma readback unavailable")?;
+    // Some drivers quantize the LUT to eight bits.
+    if [&ramp.red, &ramp.green, &ramp.blue]
+        .into_iter()
+        .zip([&actual.red, &actual.green, &actual.blue])
+        .any(|(a, b)| a.iter().zip(b).any(|(x, y)| x.abs_diff(*y) > 257))
+    {
+        return Err("Gamma readback mismatch".into());
+    }
+    Ok(())
+}
+
 impl Drop for MonitorStudioController {
     fn drop(&mut self) {
-        if !self.original_ramps.is_empty() && self.night_shift.enabled {
+        if self.power.is_some() {
             self.restore_night_shift(true);
         }
     }
@@ -1095,6 +1405,58 @@ impl MonitorStudioLayout {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn monitor_only_publishes_confirmed_values() {
+        let (tx, _requests) = mpsc::channel();
+        let (report, results) = mpsc::channel();
+        let writer = DebouncedDdcWriter {
+            tx,
+            join: None,
+            flushed_batches: Arc::new(AtomicU64::new(0)),
+            results,
+        };
+        let mut controller = MonitorStudioController::new();
+        controller.writer = Some(writer);
+        controller.monitors.push(PhysicalMonitorInfo {
+            id: "test".into(),
+            device_name: "unit".into(),
+            description: "test".into(),
+            physical_index: 0,
+            primary: false,
+            ddcci_supported: true,
+            brightness: 20,
+            min_brightness: 0,
+            max_brightness: 100,
+            contrast: None,
+            current_input: None,
+            bounds: (0, 0, 0, 0),
+        });
+        let op = DdcWriteOp::Brightness {
+            monitor_id: "test".into(),
+            percent: 40,
+        };
+        assert_eq!(controller.set_brightness("test", 40), Ok(1));
+        assert_eq!(controller.monitors[0].brightness, 20);
+        report
+            .send((op.clone(), Err("Disconnected".into())))
+            .unwrap();
+        assert!(controller.collect_results().unwrap().is_err());
+        assert_eq!(controller.monitors[0].brightness, 20);
+        report.send((op, Ok(()))).unwrap();
+        assert!(controller.collect_results().unwrap().is_ok());
+        assert_eq!(controller.monitors[0].brightness, 40);
+    }
+
+    #[test]
+    fn no_monitor_success_without_readback() {
+        assert!(verify_vcp(true, 42, 42).is_ok());
+        assert!(verify_vcp(false, 42, 42).is_err());
+        assert!(verify_vcp(true, 42, 43).is_err());
+        let mut controller = MonitorStudioController::new();
+        assert!(controller.set_brightness("missing", 45).is_err());
+        assert!(controller.writer.is_none());
+    }
 
     #[test]
     fn kelvin_to_gamma_ramp_is_identity_at_6500k_and_warm_monotonic_at_2700k() {

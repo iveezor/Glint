@@ -4,11 +4,11 @@
 //! - Real Win32 `GetAdaptersAddresses` enumerating active interfaces, link speed (bps + formatted
 //!   `Gbps`/`Mbps`), local IPv4/IPv6 addresses, DNS servers, and gateway presence.
 //! - Native Windows RAS VPN enumeration (`RasEnumEntriesW`, `RasEnumConnectionsW`) plus safe
-//!   `RasDialW` / `RasHangUpW` dial/hangup wrappers and WireGuard tunnel adapter detection.
+//!   `RasDialDlgW` / `RasHangUpW` dial/hangup wrappers and WireGuard tunnel adapter detection.
 //! - Local Tailscale CLI/status JSON parser (`BackendState`, self IPs, connected state, available
 //!   and active exit nodes).
 //! - Live TCP RTT latency probe (`ms`).
-//! - 1-click Privacy DNS presets (`Auto`, `Cloudflare 1.1.1.1`, `Quad9 9.9.9.9`,
+//! - Adapter-specific IPv4 DNS presets (`Auto`, `Cloudflare 1.1.1.1`, `Quad9 9.9.9.9`,
 //!   `AdGuard 94.140.14.14`) with validated argument building and active-preset detection.
 
 use crate::{
@@ -25,18 +25,21 @@ use std::{
     time::{Duration, Instant},
 };
 use windows::{
-    core::PCWSTR,
+    core::{GUID, HSTRING, PCWSTR, PWSTR},
     Win32::{
         Foundation::{ERROR_BUFFER_OVERFLOW, ERROR_SUCCESS},
         NetworkManagement::{
             IpHelper::{
-                GetAdaptersAddresses, GAA_FLAG_INCLUDE_GATEWAYS, GAA_FLAG_INCLUDE_PREFIX,
+                FreeInterfaceDnsSettings, GetAdaptersAddresses, GetInterfaceDnsSettings,
+                SetInterfaceDnsSettings, DNS_INTERFACE_SETTINGS, DNS_INTERFACE_SETTINGS_VERSION1,
+                DNS_SETTING_NAMESERVER, GAA_FLAG_INCLUDE_GATEWAYS, GAA_FLAG_INCLUDE_PREFIX,
                 IP_ADAPTER_ADDRESSES_LH,
             },
             Ndis::IfOperStatusUp,
             Rras::{
-                RasDialW, RasEnumConnectionsW, RasEnumEntriesW, RasHangUpW, HRASCONN, RASCONNW,
-                RASDIALPARAMSW, RASENTRYNAMEW,
+                RASCS_Connected, RASET_Vpn, RasDialDlgW, RasEnumConnectionsW, RasEnumEntriesW,
+                RasGetConnectStatusW, RasGetEntryPropertiesW, RasHangUpW, HRASCONN, RASCONNSTATUSW,
+                RASCONNW, RASDIALDLG, RASENTRYNAMEW, RASENTRYW,
             },
         },
         Networking::WinSock::{AF_INET, AF_INET6, AF_UNSPEC, SOCKADDR, SOCKADDR_IN, SOCKADDR_IN6},
@@ -293,9 +296,9 @@ unsafe fn pwstr_to_string(p: windows::core::PWSTR) -> String {
 pub fn probe_network_adapters(include_down: bool) -> Vec<NetworkAdapterInfo> {
     let flags = GAA_FLAG_INCLUDE_PREFIX | GAA_FLAG_INCLUDE_GATEWAYS;
     let mut buf_len = 16_384u32;
-    let mut buffer: Vec<u8> = vec![0u8; buf_len as usize];
+    let mut buffer = vec![0u64; (buf_len as usize).div_ceil(8)];
 
-    for _ in 0..4 {
+    for attempt in 0..4 {
         let rc = unsafe {
             GetAdaptersAddresses(
                 u32::from(AF_UNSPEC.0),
@@ -308,8 +311,8 @@ pub fn probe_network_adapters(include_down: bool) -> Vec<NetworkAdapterInfo> {
         if rc == ERROR_SUCCESS.0 {
             break;
         }
-        if rc == ERROR_BUFFER_OVERFLOW.0 {
-            buffer.resize(buf_len as usize, 0);
+        if rc == ERROR_BUFFER_OVERFLOW.0 && attempt < 3 {
+            buffer.resize((buf_len as usize).div_ceil(8), 0);
             continue;
         }
         return Vec::new();
@@ -401,7 +404,7 @@ fn wide_buf_to_string(buf: &[u16]) -> String {
     String::from_utf16_lossy(&buf[..len]).trim().to_owned()
 }
 
-fn enumerate_active_ras_connections() -> Vec<(String, HRASCONN, String)> {
+fn enumerate_active_ras_connections() -> Result<Vec<(String, HRASCONN, String)>, String> {
     let mut capacity = 4usize;
     for _ in 0..4 {
         let mut conns = vec![
@@ -415,9 +418,10 @@ fn enumerate_active_ras_connections() -> Vec<(String, HRASCONN, String)> {
         let mut count = 0u32;
         let rc = unsafe { RasEnumConnectionsW(Some(conns.as_mut_ptr()), &mut cb, &mut count) };
         if rc == 0 {
-            return conns
+            return Ok(conns
                 .into_iter()
                 .take(count as usize)
+                .filter(|c| wide_buf_to_string(&c.szDeviceType).eq_ignore_ascii_case("vpn"))
                 .map(|c| {
                     (
                         wide_buf_to_string(&c.szEntryName),
@@ -426,20 +430,54 @@ fn enumerate_active_ras_connections() -> Vec<(String, HRASCONN, String)> {
                     )
                 })
                 .filter(|(name, _, _)| !name.is_empty())
-                .collect();
+                .collect());
         }
         if rc == ERROR_RAS_BUFFER_TOO_SMALL {
             capacity = ((cb as usize) / size_of::<RASCONNW>()).max(capacity * 2) + 1;
             continue;
         }
-        break;
+        return Err(format!("Cannot list active RAS connections ({rc})"));
     }
-    Vec::new()
+    Err("RAS connections changed during refresh".into())
 }
 
 /// Enumerates configured Windows RAS VPN profiles + active connection state (read-only).
 pub fn probe_ras_vpns() -> Vec<VpnProfile> {
-    let active = enumerate_active_ras_connections();
+    checked_ras_profiles().unwrap_or_default()
+}
+
+// The RAS phonebook can also contain metered dial-up entries. Only allow
+// Windows VPN entries, and fail closed for unreadable or ambiguous names.
+fn is_vpn_entry(name: &str) -> bool {
+    let entry = HSTRING::from(name);
+    let mut bytes = size_of::<RASENTRYW>() as u32;
+    for _ in 0..2 {
+        let mut info =
+            vec![RASENTRYW::default(); (bytes as usize).div_ceil(size_of::<RASENTRYW>())];
+        info[0].dwSize = size_of::<RASENTRYW>() as u32;
+        let rc = unsafe {
+            RasGetEntryPropertiesW(
+                PCWSTR::null(),
+                &entry,
+                Some(info.as_mut_ptr()),
+                &mut bytes,
+                None,
+                None,
+            )
+        };
+        if rc == 0 {
+            return info[0].dwType == RASET_Vpn;
+        }
+        if rc != ERROR_RAS_BUFFER_TOO_SMALL || !(1..=1048576).contains(&bytes) {
+            break;
+        }
+    }
+    false
+}
+
+pub(crate) fn checked_ras_profiles() -> Result<Vec<VpnProfile>, String> {
+    let active = enumerate_active_ras_connections()?;
+    let mut complete = false;
     let mut entries_out = Vec::new();
     let mut capacity = 8usize;
 
@@ -463,9 +501,10 @@ pub fn probe_ras_vpns() -> Vec<VpnProfile> {
             )
         };
         if rc == 0 {
+            complete = true;
             for e in entries.into_iter().take(count as usize) {
                 let name = wide_buf_to_string(&e.szEntryName);
-                if name.is_empty() {
+                if name.is_empty() || !is_vpn_entry(&name) {
                     continue;
                 }
                 let matched = active
@@ -488,6 +527,9 @@ pub fn probe_ras_vpns() -> Vec<VpnProfile> {
         break;
     }
 
+    if !complete {
+        return Err("Cannot read Windows RAS phonebook".into());
+    }
     // Include any active RAS connections not listed in the default phonebook.
     for (name, handle, dev) in active {
         if !entries_out
@@ -503,53 +545,78 @@ pub fn probe_ras_vpns() -> Vec<VpnProfile> {
             });
         }
     }
-    entries_out
+    Ok(entries_out)
 }
 
-/// Dials a configured Windows RAS VPN profile synchronously via `RasDialW`.
-pub fn dial_ras_vpn(entry_name: &str) -> Result<isize, String> {
-    let trimmed = entry_name.trim();
-    if trimmed.is_empty() || trimmed.len() > 255 {
-        return Err("invalid RAS VPN entry name".into());
+fn same_profile(selected: &VpnProfile, live: &[VpnProfile]) -> bool {
+    let mut matches = live
+        .iter()
+        .filter(|p| p.name.eq_ignore_ascii_case(&selected.name));
+    selected.kind == VpnKind::WindowsRas
+        && matches.next() == Some(selected)
+        && matches.next().is_none()
+}
+
+pub(crate) fn change_ras(selected: &VpnProfile) -> Result<String, String> {
+    if !same_profile(selected, &checked_ras_profiles()?) || selected.name.trim() != selected.name {
+        return Err("RAS profile changed or ambiguous. Refresh first.".into());
     }
-    let mut params = RASDIALPARAMSW {
-        dwSize: size_of::<RASDIALPARAMSW>() as u32,
+    let name = &selected.name;
+    if selected.connected {
+        let handle = HRASCONN(selected.ras_handle as *mut _);
+        let rc = unsafe { RasHangUpW(handle) };
+        if rc != 0 {
+            return Err(format!("RAS disconnect failed ({rc})"));
+        }
+        for _ in 0..30 {
+            if !enumerate_active_ras_connections()?
+                .iter()
+                .any(|(n, _, _)| n.eq_ignore_ascii_case(name))
+            {
+                return Ok(format!("Disconnected {name}"));
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        return Err("Disconnect pending or unconfirmed. Refresh to check.".into());
+    }
+    // Let Windows handle stored credentials, MFA, errors and cancellation.
+    // Neither passwords nor connection tokens need to pass through Glint.
+    let mut dialog = RASDIALDLG {
+        dwSize: size_of::<RASDIALDLG>() as u32,
         ..Default::default()
     };
-    let encoded: Vec<u16> = trimmed.encode_utf16().collect();
-    if encoded.len() >= params.szEntryName.len() {
-        return Err("RAS VPN entry name exceeds Windows limit".into());
+    if !unsafe {
+        RasDialDlgW(
+            PCWSTR::null(),
+            &HSTRING::from(name.as_str()),
+            PCWSTR::null(),
+            &mut dialog,
+        )
     }
-    params.szEntryName[..encoded.len()].copy_from_slice(&encoded);
-
-    let mut conn = HRASCONN::default();
-    let rc = unsafe { RasDialW(None, PCWSTR::null(), &params, 0, None, &mut conn) };
-    if rc == 0 {
-        Ok(conn.0 as isize)
-    } else {
-        if !conn.0.is_null() {
-            unsafe {
-                let _ = RasHangUpW(conn);
-            }
-        }
-        Err(format!("RasDialW failed for `{trimmed}` (RAS error {rc})"))
+    .as_bool()
+    {
+        let code = dialog.dwError;
+        return Err(if code == 0 {
+            "VPN connection cancelled".into()
+        } else {
+            format!("VPN connection failed (RAS {code})")
+        });
     }
-}
-
-/// Disconnects an active Windows RAS VPN connection by profile name via `RasHangUpW`.
-pub fn hangup_ras_vpn(entry_name: &str) -> Result<(), String> {
-    let active = enumerate_active_ras_connections();
-    let Some((_, handle, _)) = active
+    let (_, handle, _) = enumerate_active_ras_connections()?
         .into_iter()
-        .find(|(n, _, _)| n.eq_ignore_ascii_case(entry_name.trim()))
-    else {
-        return Err(format!("RAS VPN `{entry_name}` is not currently connected"));
+        .find(|(n, _, _)| n.eq_ignore_ascii_case(name))
+        .ok_or("Connection unconfirmed. Check Windows VPN.")?;
+    let mut status = RASCONNSTATUSW {
+        dwSize: size_of::<RASCONNSTATUSW>() as u32,
+        ..Default::default()
     };
-    let rc = unsafe { RasHangUpW(handle) };
-    if rc == 0 {
-        Ok(())
+    let rc = unsafe { RasGetConnectStatusW(handle, &mut status) };
+    if rc == 0 && status.rasconnstate == RASCS_Connected && status.dwError == 0 {
+        Ok(format!("Connected {name}"))
     } else {
-        Err(format!("RasHangUpW failed (RAS error {rc})"))
+        Err(format!(
+            "Connection unconfirmed (RAS {rc}). Check Windows VPN."
+        ))
     }
 }
 
@@ -785,28 +852,124 @@ pub fn build_netsh_dns_commands(
     }
 }
 
-/// Applies a Privacy DNS preset onto `interface_alias` using `netsh.exe` (no console flash).
-pub fn apply_dns_preset(interface_alias: &str, preset: DnsPreset) -> Result<String, String> {
-    let cmds = build_netsh_dns_commands(interface_alias, preset)?;
-    for args in cmds {
-        let out = Command::new("netsh")
-            .args(&args)
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
-            .map_err(|e| format!("failed to run netsh: {e}"))?;
-        if !out.status.success() {
-            let err = String::from_utf8_lossy(&out.stderr).trim().to_owned();
-            let stdout = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-            let detail = if !err.is_empty() { err } else { stdout };
-            return Err(format!(
-                "DNS update requires elevation or failed on `{interface_alias}`: {detail}"
-            ));
-        }
+/// The native API can replace both IPv4 servers in one call, by interface
+/// GUID. This leaves IPv6, search lists, profile DNS and other adapters alone.
+fn interface_guid(id: &str) -> Result<GUID, String> {
+    if id.len() != 38 || !id.starts_with('{') || !id.ends_with('}') {
+        return Err("Missing adapter GUID".into());
     }
-    Ok(format!(
-        "DNS set to {} on {interface_alias}",
-        preset.label()
-    ))
+    unsafe { windows::Win32::System::Com::CLSIDFromString(&HSTRING::from(id)) }
+        .map_err(|_| "Invalid adapter GUID".into())
+}
+
+fn parse_servers(value: &str) -> Result<Vec<Ipv4Addr>, String> {
+    value
+        .split([',', ' '])
+        .filter(|v| !v.is_empty())
+        .map(|ip| {
+            ip.parse::<Ipv4Addr>()
+                .map_err(|_| "Cannot safely restore current DNS list".to_owned())
+        })
+        .collect()
+}
+
+pub(crate) fn read_dns(id: &str) -> Result<Vec<Ipv4Addr>, String> {
+    let guid = interface_guid(id)?;
+    let mut settings = DNS_INTERFACE_SETTINGS {
+        Version: DNS_INTERFACE_SETTINGS_VERSION1,
+        ..Default::default()
+    };
+    unsafe {
+        let rc = GetInterfaceDnsSettings(guid, &mut settings);
+        if rc != ERROR_SUCCESS {
+            return Err(format!("Cannot read adapter DNS ({})", rc.0));
+        }
+        let raw = if settings.NameServer.is_null() {
+            Ok(String::new())
+        } else {
+            settings.NameServer.to_string()
+        };
+        FreeInterfaceDnsSettings(&mut settings);
+        parse_servers(&raw.map_err(|_| "Invalid DNS list")?)
+    }
+}
+
+fn write_dns(id: &str, values: &[Ipv4Addr]) -> Result<(), String> {
+    let guid = interface_guid(id)?;
+    let list = values
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    let mut wide = list.encode_utf16().chain([0]).collect::<Vec<_>>();
+    let settings = DNS_INTERFACE_SETTINGS {
+        Version: DNS_INTERFACE_SETTINGS_VERSION1,
+        Flags: DNS_SETTING_NAMESERVER.into(),
+        NameServer: PWSTR(wide.as_mut_ptr()),
+        ..Default::default()
+    };
+    let rc = unsafe { SetInterfaceDnsSettings(guid, &settings) };
+    if rc == ERROR_SUCCESS {
+        Ok(())
+    } else if rc.0 == 5 {
+        Err("Windows requires administrator access. Use adapter settings.".into())
+    } else {
+        Err(format!("Windows rejected DNS change ({})", rc.0))
+    }
+}
+
+fn verified_dns_change(
+    expected: &[Ipv4Addr],
+    desired: &[Ipv4Addr],
+    mut read: impl FnMut() -> Result<Vec<Ipv4Addr>, String>,
+    mut write: impl FnMut(&[Ipv4Addr]) -> Result<(), String>,
+) -> Result<(), String> {
+    if read()? != expected {
+        return Err("DNS changed externally. Refresh first.".into());
+    }
+    if expected == desired {
+        return Ok(());
+    }
+    write(desired)?;
+    if read().is_ok_and(|v| v == desired) {
+        return Ok(());
+    }
+    if write(expected).is_ok() && read().is_ok_and(|v| v == expected) {
+        Err("DNS change unconfirmed. Restored previous settings.".into())
+    } else {
+        Err("DNS rollback unconfirmed. Check Windows adapter settings.".into())
+    }
+}
+
+pub(crate) fn change_dns(
+    id: &str,
+    expected: &[Ipv4Addr],
+    desired: &[Ipv4Addr],
+) -> Result<(), String> {
+    if !probe_network_adapters(false)
+        .iter()
+        .any(|a| a.adapter_id == id)
+    {
+        return Err("Adapter disconnected. Refresh first.".into());
+    }
+    verified_dns_change(expected, desired, || read_dns(id), |v| write_dns(id, v))
+}
+
+pub fn apply_dns_preset(interface_alias: &str, preset: DnsPreset) -> Result<String, String> {
+    let adapters = probe_network_adapters(false);
+    let mut matching = adapters
+        .iter()
+        .filter(|a| a.friendly_name == interface_alias);
+    let Some(adapter) = matching.next() else {
+        return Err("Adapter unavailable".into());
+    };
+    if matching.next().is_some() {
+        return Err("Ambiguous adapter name".into());
+    }
+    let original = read_dns(&adapter.adapter_id)?;
+    let desired = parse_servers(&preset.ipv4_servers().join(","))?;
+    change_dns(&adapter.adapter_id, &original, &desired)?;
+    Ok(format!("IPv4 DNS confirmed on {interface_alias}"))
 }
 
 // ============================================================================
@@ -817,6 +980,7 @@ pub fn apply_dns_preset(interface_alias: &str, preset: DnsPreset) -> Result<Stri
 pub struct NetworkVpnController {
     adapters: Vec<NetworkAdapterInfo>,
     vpns: Vec<VpnProfile>,
+    pub(crate) ras_error: Option<String>,
     tailscale: TailscaleStatus,
     active_dns_preset: DnsPreset,
     latency_ms: Option<u32>,
@@ -833,6 +997,7 @@ impl NetworkVpnController {
         Self {
             adapters: Vec::new(),
             vpns: Vec::new(),
+            ras_error: None,
             tailscale: TailscaleStatus::default(),
             active_dns_preset: DnsPreset::Auto,
             latency_ms: None,
@@ -869,7 +1034,9 @@ impl NetworkVpnController {
     /// Refreshes adapters, RAS/WireGuard VPNs, optional Tailscale status, and optional RTT probe.
     pub fn refresh_live(&mut self, probe_tailscale: bool, probe_rtt: bool) {
         self.adapters = probe_network_adapters(false);
-        let mut vpns = probe_ras_vpns();
+        let result = checked_ras_profiles();
+        self.ras_error = result.as_ref().err().cloned();
+        let mut vpns = result.unwrap_or_default();
 
         // Append any active WireGuard tunnel interfaces discovered via GetAdaptersAddresses.
         for adapter in &self.adapters {
@@ -932,35 +1099,14 @@ impl NetworkVpnController {
             return Err(String::from_utf8_lossy(&out.stderr).trim().to_owned());
         }
 
-        let is_connected = self
+        let profile = self
             .vpns
             .iter()
-            .find(|v| v.name.eq_ignore_ascii_case(trimmed))
-            .is_some_and(|v| v.connected);
-
-        if is_connected {
-            hangup_ras_vpn(trimmed)?;
-            if let Some(v) = self
-                .vpns
-                .iter_mut()
-                .find(|v| v.name.eq_ignore_ascii_case(trimmed))
-            {
-                v.connected = false;
-                v.ras_handle = 0;
-            }
-            Ok(format!("Disconnected VPN `{trimmed}`"))
-        } else {
-            let handle = dial_ras_vpn(trimmed)?;
-            if let Some(v) = self
-                .vpns
-                .iter_mut()
-                .find(|v| v.name.eq_ignore_ascii_case(trimmed))
-            {
-                v.connected = true;
-                v.ras_handle = handle;
-            }
-            Ok(format!("Connected VPN `{trimmed}`"))
-        }
+            .find(|v| v.kind == VpnKind::WindowsRas && v.name.eq_ignore_ascii_case(trimmed))
+            .ok_or("Refresh VPN profiles first")?;
+        let result = change_ras(profile);
+        self.refresh_live(false, false);
+        result
     }
 
     /// Switches DNS preset on the primary active adapter (or records preset if `apply_system` is false).
@@ -969,15 +1115,17 @@ impl NetworkVpnController {
         preset: DnsPreset,
         apply_system: bool,
     ) -> Result<String, String> {
-        self.active_dns_preset = preset;
         if !apply_system {
+            self.active_dns_preset = preset;
             return Ok(format!("DNS preset selected: {}", preset.label()));
         }
         let alias = self
             .primary_adapter()
             .map(|a| a.friendly_name.clone())
             .ok_or_else(|| "no active network interface found".to_owned())?;
-        apply_dns_preset(&alias, preset)
+        let message = apply_dns_preset(&alias, preset)?;
+        self.active_dns_preset = preset;
+        Ok(message)
     }
 }
 
@@ -1089,6 +1237,56 @@ mod tests {
         assert!(parsed.exit_nodes[0].active);
         assert_eq!(parsed.exit_nodes[0].city.as_deref(), Some("Tokyo"));
         assert_eq!(parsed.exit_nodes[1].host_name, "nyc-exit");
+    }
+
+    #[test]
+    fn dns_change_preserves_manual_lists_and_automatic_mode() {
+        use std::cell::RefCell;
+        let custom = parse_servers("192.0.2.1, 192.0.2.2 192.0.2.3").unwrap();
+        assert_eq!(custom.len(), 3);
+        assert!(parse_servers("192.0.2.1 invalid").is_err());
+        let desired = parse_servers("192.0.2.4").unwrap();
+        for old in [custom, vec![]] {
+            let writes = RefCell::new(Vec::new());
+            let result = verified_dns_change(
+                &old,
+                &desired,
+                || Ok(old.clone()),
+                |v| {
+                    writes.borrow_mut().push(v.to_vec());
+                    Ok(())
+                },
+            );
+            assert!(result.is_err());
+            assert_eq!(writes.into_inner(), vec![desired.clone(), old]);
+        }
+        assert!(verified_dns_change(
+            &[],
+            &desired,
+            || Ok(desired.clone()),
+            |_| panic!("stale adapter")
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn vpn_revalidation_rejects_changed_or_ambiguous_targets() {
+        let vpn = VpnProfile {
+            name: "Work".into(),
+            kind: VpnKind::WindowsRas,
+            connected: true,
+            ras_handle: 17,
+            device_name: "VPN".into(),
+        };
+        assert!(same_profile(&vpn, std::slice::from_ref(&vpn)));
+        assert!(!same_profile(&vpn, &[vpn.clone(), vpn.clone()]));
+        assert!(!same_profile(
+            &vpn,
+            &[VpnProfile {
+                ras_handle: 18,
+                ..vpn.clone()
+            }]
+        ));
     }
 
     #[test]

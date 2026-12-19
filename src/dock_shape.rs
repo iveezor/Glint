@@ -61,6 +61,16 @@ impl Picture {
         (1. - solid / 12.).clamp(0., 1.)
     }
 }
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) enum Orbit {
+    #[default]
+    Independent,
+    // Keep the original content visual, hit target and expansion owner.
+    Content,
+    Wing(f32),
+    Rail,
+}
+
 #[derive(Clone, Copy, Debug)]
 struct Profile {
     w: f32,
@@ -69,12 +79,30 @@ struct Profile {
     visible: f32,
     icon: Option<Crown>,
     panel: Option<Sheet>,
+    orbit: Orbit,
 }
 
 impl Profile {
     // A round cap with a horizontal tangent at the apex and both shoulders.
     // Returning the derivative too keeps adjacent Bezier segments tangent.
     fn arch(self, x: f32) -> (f32, f32) {
+        if self.orbit == Orbit::Rail && self.panel.is_none() {
+            // The plateau and the two shoulders belong to one clipped glass path.
+            // A cubic smoothstep meets the straight rail with zero slope.
+            let dx = x - self.w * 0.5;
+            let limit = (self.w * 0.5 - self.radius - 2.).min(184.);
+            let t = ((limit - dx.abs()) / 34.).clamp(0., 1.);
+            let (lift, slope) = self.hover_arch(x);
+            let weight = t * t * (3. - 2. * t);
+            let derivative = -dx.signum() * 6. * t * (1. - t) / 34.;
+            return (
+                lift - (42. + lift) * weight,
+                slope * (1. - weight) - (42. + lift) * derivative,
+            );
+        }
+        self.hover_arch(x)
+    }
+    fn hover_arch(self, x: f32) -> (f32, f32) {
         let Some(crown) = self.icon.filter(|_| self.panel.is_none()) else {
             return (0., 0.);
         };
@@ -130,6 +158,11 @@ impl Profile {
                 self.w - self.visible
             } else {
                 self.w
+                    + if let Orbit::Wing(extra) = self.orbit {
+                        extra
+                    } else {
+                        0.
+                    }
             };
             let (lift, slope) = arch(edge - dir * self.radius);
             let r = self
@@ -234,6 +267,7 @@ impl IGeometrySource2DInterop_Impl for Outline_Impl {
 pub(super) struct Pill {
     path: RefCell<CompositionPathGeometry>,
     blur_visual: Option<SpriteVisual>,
+    blur_enabled: Cell<bool>,
     blur_clip: RefCell<Option<CompositionGeometricClip>>,
     art: ShapeVisual,
     compact: SpriteVisual,
@@ -266,6 +300,7 @@ impl Pill {
             visible: area.w,
             icon: None,
             panel: None,
+            orbit: Orbit::Independent,
         };
         path.SetPath(&profile.outline().path()?)?;
 
@@ -324,6 +359,7 @@ impl Pill {
         let pill = Self {
             path: RefCell::new(path),
             blur_visual,
+            blur_enabled: Cell::new(true),
             blur_clip: RefCell::new(blur_clip),
             art,
             compact: compact.clone(),
@@ -351,6 +387,11 @@ impl Pill {
         let mut left = -5f32;
         let mut right = p.w + 5.;
         let mut top = -19f32;
+        match p.orbit {
+            Orbit::Wing(extra) => right += extra,
+            Orbit::Rail => top = -52.,
+            _ => {}
+        }
         if let Some(sheet) = p.panel {
             let a = sheet.rect;
             // Reserve a little room for elastic settling. Compact surfaces
@@ -387,7 +428,7 @@ impl Pill {
     fn update(&self, comp: &Compositor, next: Profile, duration: i64, resize: bool) -> Result<()> {
         let old = self.profile.replace(next);
         let prev_view = self.viewport.get();
-        if old.panel != next.panel {
+        if old.panel != next.panel || old.orbit != next.orbit {
             self.fit(duration > 0)?;
         }
         let next_view = self.viewport.get();
@@ -426,7 +467,11 @@ impl Pill {
         let a = comp.CreatePathKeyFrameAnimation()?;
         a.SetDuration(ms(duration))?;
         if let Some((from, to)) = old.icon.zip(next.icon).filter(|(from, to)| {
-            old.panel.is_none() && next.panel.is_none() && from.center != to.center
+            old.orbit != Orbit::Rail
+                && next.orbit != Orbit::Rail
+                && old.panel.is_none()
+                && next.panel.is_none()
+                && from.center != to.center
         }) {
             // Keep the first frame implicit even on a rapid reversal.
             // One extra path suffices for a single slot, three for skips.
@@ -565,16 +610,25 @@ impl Pill {
     }
     pub(super) fn apply_theme(
         &self,
-        comp: &Compositor,
+        scene: &Scene,
         tokens: &crate::theme_studio::ThemeTokens,
     ) -> Result<()> {
-        let clamped = tokens.clamped().for_backdrop(self.blur_visual.is_some());
+        let comp = &scene.comp;
+        let tokens = tokens.clamped();
+        let brush = scene.themed_frost(&tokens);
+        if let (Some(vis), Some(tint)) = (&self.blur_visual, &brush) {
+            vis.SetBrush(tint)?;
+        }
+        let clamped = tokens.for_backdrop(self.blur_visual.is_some() && brush.is_some());
+        self.blur_enabled.set(clamped.optics.frost_sigma > 0.);
         if let Some(vis) = &self.blur_visual {
-            vis.SetOpacity(if clamped.optics.frost_sigma > 0.0 {
-                1.0
-            } else {
-                0.0
-            })?;
+            vis.SetOpacity(
+                if self.blur_enabled.get() && self.profile.get().orbit != Orbit::Content {
+                    1.0
+                } else {
+                    0.0
+                },
+            )?;
         }
         self.prism_stretch
             .set(clamped.optics.prism_velocity_stretch);
@@ -598,13 +652,34 @@ impl Pill {
     }
 }
 impl Layer {
+    pub(crate) fn orbit_skin(&self, scene: &Scene, orbit: Orbit, duration: i64) -> Result<()> {
+        let Some(skin) = &self.skin else {
+            return Ok(());
+        };
+        let cur = skin.profile.get();
+        if cur.orbit == orbit {
+            return Ok(());
+        }
+        let opacity = if orbit == Orbit::Content { 0. } else { 1. };
+        skin.art.SetOpacity(opacity)?;
+        if let Some(vis) = &skin.blur_visual {
+            vis.SetOpacity(if skin.blur_enabled.get() { opacity } else { 0. })?;
+        }
+        skin.update(
+            &scene.comp,
+            Profile { orbit, ..cur },
+            if scene.motion { duration } else { 0 },
+            true,
+        )
+    }
+
     pub fn apply_theme(
         &self,
         scene: &Scene,
         tokens: &crate::theme_studio::ThemeTokens,
     ) -> Result<()> {
         if let Some(p) = &self.skin {
-            p.apply_theme(&scene.comp, tokens)?;
+            p.apply_theme(scene, tokens)?;
         }
         Ok(())
     }
@@ -842,12 +917,33 @@ mod tests {
             w,
             h: l.apps.h,
             visible: w,
+            orbit: Orbit::Independent,
             radius: 17.5,
             icon: i.filter(|n| *n < l.cols).map(|n| Crown {
                 center: l.icon(n).x - l.apps.x + 16.,
                 roundness: 0.,
             }),
             panel: None,
+        }
+    }
+
+    #[test]
+    fn orbit_shoulders_stay_smooth_and_the_tab_survives_hover() {
+        let l = Layout::new(1440., 807., Mode::Bar).with_pins(6);
+        for i in 0..l.slots {
+            let p = Profile {
+                orbit: Orbit::Rail,
+                ..profile(l, Some(i))
+            };
+            let cx = p.w / 2.;
+            for dx in [-145., 0., 145.] {
+                assert_eq!(p.arch(cx + dx), (-42., 0.));
+            }
+            assert!(p.arch(cx + 184.).0.abs() < 0.001);
+            assert_eq!(
+                p.outline().curves.len(),
+                profile(l, None).outline().curves.len()
+            );
         }
     }
 
@@ -1004,6 +1100,7 @@ mod tests {
                 h,
                 visible,
                 radius: h / 2.,
+                orbit: Orbit::Independent,
                 icon: None,
                 panel: None,
             };
@@ -1045,6 +1142,7 @@ mod tests {
             w: 204.,
             h: 35.,
             visible: 204.,
+            orbit: Orbit::Independent,
             radius: 17.5,
             icon: None,
             panel: None,

@@ -38,6 +38,7 @@ use windows::{
                 InitiateSystemShutdownExW, LockWorkStation, SHTDN_REASON_FLAG_PLANNED,
                 SHTDN_REASON_MAJOR_OTHER,
             },
+            SystemInformation::GetSystemDirectoryW,
             Threading::{GetCurrentProcess, OpenProcessToken},
         },
     },
@@ -98,8 +99,17 @@ impl Drop for OwnedToken {
     }
 }
 
-/// Enables `SeShutdownPrivilege` on the current process access token.
-pub fn enable_shutdown_privilege() -> Result<(), String> {
+// Restore the previous token privileges even if the operation fails.
+struct ShutdownPrivilege(OwnedToken, TOKEN_PRIVILEGES);
+impl Drop for ShutdownPrivilege {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = AdjustTokenPrivileges(self.0 .0, false, Some(&self.1), 0, None, None);
+        }
+    }
+}
+
+fn enable_shutdown_privilege() -> Result<ShutdownPrivilege, String> {
     let mut raw_token = HANDLE::default();
     unsafe {
         OpenProcessToken(
@@ -122,8 +132,19 @@ pub fn enable_shutdown_privilege() -> Result<(), String> {
             Attributes: SE_PRIVILEGE_ENABLED,
         }],
     };
-    unsafe { AdjustTokenPrivileges(token.0, false, Some(&tp), 0, None, None) }
-        .map_err(|e| format!("AdjustTokenPrivileges failed: {e}"))?;
+    let mut previous = TOKEN_PRIVILEGES::default();
+    let mut length = 0;
+    unsafe {
+        AdjustTokenPrivileges(
+            token.0,
+            false,
+            Some(&tp),
+            size_of::<TOKEN_PRIVILEGES>() as u32,
+            Some(&mut previous),
+            Some(&mut length),
+        )
+    }
+    .map_err(|e| format!("AdjustTokenPrivileges failed: {e}"))?;
 
     let last = unsafe { GetLastError() };
     if last != ERROR_SUCCESS {
@@ -132,7 +153,7 @@ pub fn enable_shutdown_privilege() -> Result<(), String> {
             last.0
         ));
     }
-    Ok(())
+    Ok(ShutdownPrivilege(token, previous))
 }
 
 /// Production Win32 Power Execution Backend (`user32`, `powrprof`, `advapi32`, UEFI `shutdown.exe`).
@@ -145,6 +166,7 @@ impl PowerBackend for Win32PowerBackend {
     }
 
     fn sleep(&self) -> Result<(), String> {
+        let _privilege = enable_shutdown_privilege()?;
         let ok = unsafe { SetSuspendState(false, false, false) };
         if ok {
             Ok(())
@@ -157,6 +179,7 @@ impl PowerBackend for Win32PowerBackend {
         if !unsafe { IsPwrHibernateAllowed() } {
             return Err("Hibernate is not enabled on this system".into());
         }
+        let _privilege = enable_shutdown_privilege()?;
         let ok = unsafe { SetSuspendState(true, false, false) };
         if ok {
             Ok(())
@@ -166,7 +189,7 @@ impl PowerBackend for Win32PowerBackend {
     }
 
     fn restart(&self) -> Result<(), String> {
-        enable_shutdown_privilege()?;
+        let _privilege = enable_shutdown_privilege()?;
         let msg = HSTRING::from("Glint Power Overlay: Restarting system");
         unsafe {
             InitiateSystemShutdownExW(
@@ -182,8 +205,13 @@ impl PowerBackend for Win32PowerBackend {
     }
 
     fn restart_uefi(&self) -> Result<(), String> {
-        let _ = enable_shutdown_privilege();
-        let status = Command::new("shutdown.exe")
+        let mut path = [0u16; 32768];
+        let len = unsafe { GetSystemDirectoryW(Some(&mut path)) } as usize;
+        if len == 0 || len >= path.len() {
+            return Err("Windows system directory unavailable".into());
+        }
+        let system = std::path::PathBuf::from(String::from_utf16_lossy(&path[..len]));
+        let status = Command::new(system.join("shutdown.exe"))
             .args(["/r", "/fw", "/t", "0"])
             .creation_flags(CREATE_NO_WINDOW)
             .status()
@@ -198,7 +226,7 @@ impl PowerBackend for Win32PowerBackend {
     }
 
     fn shutdown(&self) -> Result<(), String> {
-        enable_shutdown_privilege()?;
+        let _privilege = enable_shutdown_privilege()?;
         let msg = HSTRING::from("Glint Power Overlay: Shutting down system");
         unsafe {
             InitiateSystemShutdownExW(
@@ -476,7 +504,7 @@ impl ScheduledPowerTimer {
         LiveActivityFrame {
             id: "power-schedule".into(),
             title: self.format_badge(now_ms),
-            subtitle: Some("Scheduled power timer · Click to cancel".into()),
+            subtitle: Some("Cancel in Power Overlay".into()),
             progress: Some(self.progress(now_ms)),
             accent_argb: Some(SCHEDULE_AMBER),
             priority: 65,
@@ -487,6 +515,8 @@ impl ScheduledPowerTimer {
 
 /// Stateful controller for Feature #21 Native Power Overlay.
 pub struct PowerOverlayController {
+    enabled: bool,
+    pending: Option<PowerAction>,
     visible: bool,
     focused_index: usize,
     shift_held: bool,
@@ -512,6 +542,8 @@ impl PowerOverlayController {
 
     pub fn with_backend(backend: Box<dyn PowerBackend>) -> Self {
         Self {
+            enabled: true,
+            pending: None,
             visible: false,
             focused_index: 0,
             shift_held: false,
@@ -525,12 +557,29 @@ impl PowerOverlayController {
         self.visible
     }
 
+    pub fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
+    pub fn set_enabled(&mut self, enabled: bool) {
+        self.enabled = enabled;
+        if !enabled {
+            self.dismiss();
+            self.cancel_schedule();
+        }
+    }
+
     pub fn open(&mut self) {
+        if !self.enabled {
+            return;
+        }
+        self.pending = None;
         self.visible = true;
         self.focused_index = 0;
     }
 
     pub fn dismiss(&mut self) {
+        self.pending = None;
         self.visible = false;
         self.shift_held = false;
     }
@@ -566,6 +615,9 @@ impl PowerOverlayController {
         minutes: u32,
         now_ms: u64,
     ) -> Result<ScheduledPowerTimer, String> {
+        if !self.enabled {
+            return Err("Power overlay is disabled".into());
+        }
         if minutes == 0 || minutes > 24 * 60 {
             return Err("scheduled duration must be between 1 and 1440 minutes".into());
         }
@@ -591,6 +643,9 @@ impl PowerOverlayController {
         shift_held: bool,
         now_ms: u64,
     ) -> Result<Option<PowerAction>, String> {
+        if !self.visible || !self.enabled {
+            return Ok(None);
+        }
         self.shift_held = shift_held;
         let Some(cmd) = map_power_shortcut_vk(vk, shift_held) else {
             return Ok(None);
@@ -601,25 +656,33 @@ impl PowerOverlayController {
                 Ok(None)
             }
             PowerKeyCommand::MoveFocus(delta) => {
+                self.pending = None;
                 let len = PowerTileKind::ALL.len() as isize;
                 let next = (self.focused_index as isize + isize::from(delta)).rem_euclid(len);
                 self.focused_index = next as usize;
                 Ok(None)
             }
             PowerKeyCommand::ConfirmFocused => {
-                let action = self.focused_tile().to_action(shift_held);
-                self.execute(action, now_ms)?;
-                Ok(Some(action))
+                if let Some(action) = self.pending.take() {
+                    self.execute(action, now_ms)?;
+                    Ok(Some(action))
+                } else {
+                    self.pending = Some(self.focused_tile().to_action(shift_held));
+                    Ok(None)
+                }
             }
             PowerKeyCommand::Execute(action) => {
-                self.execute(action, now_ms)?;
-                Ok(Some(action))
+                self.pending = Some(action);
+                Ok(None)
             }
         }
     }
 
     /// Executes a `PowerAction` via the configured `PowerBackend` (or arms the countdown timer).
     pub fn execute(&mut self, action: PowerAction, now_ms: u64) -> Result<(), String> {
+        if !self.enabled {
+            return Err("Power overlay is disabled".into());
+        }
         match action {
             PowerAction::Lock => self.backend.lock_workstation()?,
             PowerAction::Sleep => self.backend.sleep()?,
@@ -802,9 +865,14 @@ mod tests {
         ctrl.handle_key(0x25, false, 1_000).unwrap();
         assert_eq!(ctrl.focused_tile(), PowerTileKind::Lock);
 
-        // Shift+R triggers UEFI firmware reboot.
+        // Shift+R stages a UEFI firmware reboot. Escape cancels, Enter confirms.
+        assert_eq!(ctrl.handle_key(0x52, true, 1_500).unwrap(), None);
+        ctrl.handle_key(0x1b, false, 1_600).unwrap();
+        assert!(recorder.recorded().is_empty());
+        ctrl.open();
+        assert_eq!(ctrl.handle_key(0x52, true, 2_000).unwrap(), None);
         assert_eq!(
-            ctrl.handle_key(0x52, true, 2_000).unwrap(),
+            ctrl.handle_key(0x0d, false, 2_000).unwrap(),
             Some(PowerAction::RestartUefi)
         );
         assert!(!ctrl.is_visible());
@@ -818,7 +886,8 @@ mod tests {
             (0x55, PowerAction::Shutdown),
         ] {
             ctrl.open();
-            assert_eq!(ctrl.handle_key(vk, false, 3_000).unwrap(), Some(expected));
+            assert_eq!(ctrl.handle_key(vk, false, 3_000).unwrap(), None);
+            assert_eq!(ctrl.handle_key(0x0d, false, 3_001).unwrap(), Some(expected));
         }
 
         ctrl.open();

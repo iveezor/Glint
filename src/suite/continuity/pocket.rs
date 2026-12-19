@@ -32,7 +32,7 @@ use std::{
 use windows::{
     core::{Interface, HSTRING},
     Win32::{
-        Foundation::{GlobalFree, HANDLE, HGLOBAL, SIZE},
+        Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND, SIZE},
         Graphics::Gdi::{
             DeleteObject, GetDC, GetDIBits, GetObjectW, ReleaseDC, BITMAP, BITMAPINFO,
             BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
@@ -1282,11 +1282,11 @@ pub fn extract_paths_from_hdrop(hdrop: HDROP) -> Vec<PathBuf> {
     if hdrop.0.is_null() {
         return Vec::new();
     }
-    let count = unsafe { DragQueryFileW(hdrop, u32::MAX, None) };
+    let count = unsafe { DragQueryFileW(hdrop, u32::MAX, None) }.min(MAX_POCKET_ITEMS as u32);
     let mut out = Vec::with_capacity(count as usize);
     for idx in 0..count {
         let needed = unsafe { DragQueryFileW(hdrop, idx, None) };
-        if needed == 0 {
+        if needed == 0 || needed > 32_767 {
             continue;
         }
         let mut buf = vec![0u16; needed as usize + 1];
@@ -1320,16 +1320,24 @@ pub fn alloc_cf_hdrop_hglobal(paths: &[PathBuf]) -> windows::core::Result<HGLOBA
 /// Places staged files onto the Win32 clipboard in native `CF_HDROP` format so they can be
 /// pasted directly into File Explorer, Discord, Slack, or Figma.
 pub fn copy_files_to_win32_clipboard_hdrop(paths: &[PathBuf]) -> Result<(), String> {
+    copy_files_with_owner(paths, None)
+}
+
+pub(crate) fn copy_files_with_owner(paths: &[PathBuf], owner: Option<HWND>) -> Result<(), String> {
     if paths.is_empty() {
         return Err("no paths to copy".into());
     }
     let hglobal = alloc_cf_hdrop_hglobal(paths).map_err(|e| e.to_string())?;
     unsafe {
-        if OpenClipboard(None).is_err() {
+        if OpenClipboard(owner).is_err() {
             let _ = GlobalFree(Some(hglobal));
             return Err("OpenClipboard failed".into());
         }
-        let _ = EmptyClipboard();
+        if EmptyClipboard().is_err() {
+            let _ = CloseClipboard();
+            let _ = GlobalFree(Some(hglobal));
+            return Err("Could not replace the clipboard.".into());
+        }
         let res = SetClipboardData(u32::from(CF_HDROP.0), Some(HANDLE(hglobal.0)));
         let _ = CloseClipboard();
         if res.is_err() {

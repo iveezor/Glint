@@ -3,6 +3,16 @@ use crate::{model::State, paint::*};
 mod live;
 mod time;
 
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct StudioCard {
+    pub index: usize,
+    pub title: String,
+    pub lines: Vec<String>,
+    pub gauge: Option<f32>,
+    pub position: String,
+    pub core: Option<usize>,
+}
+
 pub const NAMES: [&str; 24] = [
     "Digital clock",
     "Analog clock",
@@ -67,7 +77,33 @@ pub fn draw(c: &Canvas, s: &State, id: usize) {
         (c.w * 0.72, c.h * 0.92),
         glow,
     );
-    if id < 12 {
+    if id >= NAMES.len() {
+        if let Some(card) = s.widgets.studio.get(id - NAMES.len()) {
+            if let Some(core) = card.core.filter(|&i| i < NAMES.len()) {
+                let (w, h) = size(core);
+                c.preview(rect, w, h, |canvas| draw(canvas, s, core));
+            } else {
+                c.bold(&card.title, b(18., 11., 223., 27.), 15, 0xff9cdbff);
+                c.right(&card.position, b(243., 11., 48., 27.), 12, DIM);
+                for (i, line) in card.lines.iter().take(3).enumerate() {
+                    let r = b(18., 40. + i as f32 * 31., 274., 31.);
+                    if i == 0 {
+                        c.bold(line, r, 19, WHITE)
+                    } else {
+                        c.text(line, r, 14, DIM)
+                    }
+                }
+                if let Some(progress) = card.gauge {
+                    c.fill(b(18., 138., 274., 4.), 2., 0x2affffff);
+                    c.fill(
+                        b(18., 138., 274. * progress.clamp(0., 1.), 4.),
+                        2.,
+                        0xff75dbc5,
+                    );
+                }
+            }
+        }
+    } else if id < 12 {
         time::draw(c, s, id);
     } else {
         live::draw(c, s, id);

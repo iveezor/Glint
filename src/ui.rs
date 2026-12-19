@@ -150,23 +150,35 @@ pub fn running_at(c: &Canvas, s: &State, layout: Layout, slot_for: impl Fn(usize
             }
         }
     }
-    // Feature #50: Strictly opt-in Prism Companion origami micro-accent.
-    if s.suite_ui.prism_pet.is_some() && c.w > 32. {
-        let px = c.w - 11.;
-        let py = 6.5;
-        let accent = s.suite_ui.tokens.palette.accent_primary;
-        c.polyline(
-            &[
-                (px, py - 3.5),
-                (px + 3.5, py),
-                (px, py + 3.5),
-                (px - 3.5, py),
-                (px, py - 3.5),
-            ],
-            accent,
-            1.1,
-        );
-        c.fill(b(px - 1.2, py - 1.2, 2.4, 2.4), 1.2, WHITE);
+    // Project the live companion into the spare rail gutter without covering
+    // a launch target. Use the face as the origin so gaze and tilt survive.
+    if let Some(pet) = &s.suite_ui.prism_pet {
+        let gutter = layout.grid_start() - layout.apps.x;
+        if gutter >= 28. {
+            let mid = (
+                (pet.eye_left.0 + pet.eye_right.0) * 0.5,
+                (pet.eye_left.1 + pet.eye_right.1) * 0.5,
+            );
+            let px = c.w - gutter * 0.5;
+            let py = 16.5;
+            let project = |(x, y): (f32, f32)| (px + (x - mid.0) * 0.69, py + (y - mid.1) * 0.69);
+            let mut path = Vec::with_capacity(6);
+            let glow = ((pet.glow_alpha * 75.) as u32) << 24;
+            c.fill(
+                b(px - 13., py - 13., 26., 26.),
+                13.,
+                glow | (s.suite_ui.tokens.palette.accent_primary & 0xffffff),
+            );
+            for face in &pet.facets {
+                path.clear();
+                path.extend(face.points.iter().copied().map(project));
+                c.facet(&path, face.fill_argb, face.rim_argb);
+            }
+            for eye in [pet.eye_left, pet.eye_right] {
+                let (x, y) = project(eye);
+                c.fill(b(x - 1.1, y - 1.1, 2.2, 2.2), 1.1, 0xff112238);
+            }
+        }
     }
 }
 pub fn clock_face(c: &Canvas, s: &State) {
@@ -237,19 +249,6 @@ pub fn media(c: &Canvas, s: &State) {
     if crate::focus::active(s) {
         return crate::focus::draw(c, s);
     }
-    if s.welcome {
-        c.mid(&greeting(s), b(12., 0., c.w - 24., 41.), 15, WHITE);
-        return;
-    }
-    let center = b(12., 0., c.w - 24., 41.);
-    if s.finished {
-        c.mid("Time’s up", center, 15, WHITE);
-        return;
-    }
-    if let Some(time) = s.remaining() {
-        c.mid(&format!("{time} remaining"), center, 15, WHITE);
-        return;
-    }
     // Feature #6: Dynamic Pill Privacy Guard (active Camera / Microphone indicators).
     if s.suite_ui.pill_cam_active || s.suite_ui.pill_mic_active {
         let mut x = 14.;
@@ -303,6 +302,19 @@ pub fn media(c: &Canvas, s: &State) {
         );
         return;
     }
+    if s.welcome {
+        c.mid(&greeting(s), b(12., 0., c.w - 24., 41.), 15, WHITE);
+        return;
+    }
+    let center = b(12., 0., c.w - 24., 41.);
+    if s.finished {
+        c.mid("Time’s up", center, 15, WHITE);
+        return;
+    }
+    if let Some(time) = s.remaining() {
+        c.mid(&format!("{time} remaining"), center, 15, WHITE);
+        return;
+    }
     // Feature #6: Dynamic Pill Live Activities (Named Pipe builds, transfers, meetings).
     if s.suite_ui.pill_layer != crate::suite::overlays::live_activity::PillLayer::Idle
         && !s.suite_ui.pill_title.is_empty()
@@ -345,11 +357,19 @@ pub fn media(c: &Canvas, s: &State) {
         return;
     }
     if s.song.title.is_empty() {
-        let date = s.date();
-        let width = c.label_width(&date, 14).ceil().min(c.w - 85.);
-        let x = (c.w - 54. - width) * 0.5;
-        c.bold("Today", b(x, 0., 48., 41.), 15, WHITE);
-        c.text(&date, b(x + 54., 0., width + 5., 41.), 14, DIM);
+        let count = s.tasks.len();
+        let detail = match count {
+            0 => "All clear".to_owned(),
+            1 => "1 task".to_owned(),
+            n => format!("{n} tasks"),
+        };
+        let accent = 0xff67e0d6;
+        let x = (c.w - 154.) * 0.5;
+        c.border(b(x, 14., 14., 14.), 7., 0x66bfe7eb, 1.8);
+        c.fill(b(x + 6., 12.9, 3.6, 3.6), 1.8, accent);
+        c.bold("Today", b(x + 23., 0., 50., 41.), 14, WHITE);
+        c.text(&detail, b(x + 77., 0., 62., 41.), 13, DIM);
+        c.sym("\u{e73e}", b(x + 140., 0., 18., 41.), 14, accent);
         // Subtle status dots for Streamer Shield (#42) and Keep-Awake (#22)
         let mut dot_x = c.w - 14.;
         if s.suite_ui.streamer_shield_active {
@@ -438,14 +458,13 @@ pub fn graph(c: &Canvas, s: &State, a: Box2, col: u32, stroke: f32) {
 }
 pub fn cpu(c: &Canvas, s: &State) {
     let col = load_color(s.stats.cpu);
-    c.sym("\u{e950}", b(9., 0., 21., 35.), 16, col);
+    graph(c, s, b(13., 8., 40., 19.), col, 1.7);
     c.mid(
         &format!("{}%", s.stats.cpu),
-        b(30., 0., 39., 35.),
+        b(58., 0., 46., 35.),
         14,
         WHITE,
     );
-    graph(c, s, b(68., 7., 31., 19.), col, 1.7);
 }
 pub fn desk(c: &Canvas) {
     c.sym("\u{e7c4}", b(3., 0., 33., 35.), 17, WHITE);
@@ -1252,10 +1271,16 @@ pub fn system(c: &Canvas, s: &State, hover: Option<(Action, f32, f32)>, hit: &mu
                 let ry = 290. + idx as f32 * 29.;
                 let rbox = b(24., ry, 348., 25.);
                 c.fill(rbox, 8., 0x10ffffff);
-                c.bold(&row.name, b(rbox.x + 8., ry + 2., 146., 21.), 12, WHITE);
+                c.bold(&row.name, b(rbox.x + 8., ry + 2., 100., 21.), 12, WHITE);
+                c.text(
+                    &format!("PID {}", row.pid),
+                    b(rbox.x + 108., ry + 2., 72., 21.),
+                    10,
+                    DIM,
+                );
                 c.right(
                     &format!("{:.1}% · {} MiB", row.cpu_pct, row.mem_mb),
-                    b(rbox.x + 156., ry + 2., 126., 21.),
+                    b(rbox.x + 180., ry + 2., 102., 21.),
                     11,
                     DIM,
                 );

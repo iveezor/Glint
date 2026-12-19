@@ -925,7 +925,34 @@ pub fn snap_windows_batched(requests: &[WindowPlacementRequest]) -> Vec<Placemen
         }
     }
 
+    // A successful DeferWindowPos batch can still be adjusted by the target
+    // application's minimum size constraints. Verify the final visible frame.
+    for item in prepared {
+        let result = &mut outcomes[item.idx];
+        result.succeeded &= query_visible_frame(item.hwnd)
+            .is_some_and(|actual| placement_matches(actual, item.req.target_visible));
+    }
     outcomes
+}
+
+fn placement_matches(actual: PixelRect, target: PixelRect) -> bool {
+    actual.left.abs_diff(target.left) <= 2
+        && actual.top.abs_diff(target.top) <= 2
+        && actual.right.abs_diff(target.right) <= 2
+        && actual.bottom.abs_diff(target.bottom) <= 2
+}
+
+#[test]
+fn placement_tolerates_rounding_but_rejects_a_clamped_window() {
+    let target = PixelRect::new(-1200, 0, -400, 1024);
+    assert!(placement_matches(
+        PixelRect::new(-1199, 0, -402, 1024),
+        target
+    ));
+    assert!(!placement_matches(
+        PixelRect::new(-1200, 0, -260, 1024),
+        target
+    ));
 }
 
 /// Convenience helper snapping a single window into a resolved zone.

@@ -58,6 +58,9 @@ pub struct ProductivityDomain {
     pub tasks: TodayTasksManager,
     pub profile_sync: ProfileSyncManager,
     pub smart_home: SmartHomeController,
+    pub light_results: std::collections::BTreeMap<String, String>,
+    pub light_error: Option<String>,
+    light_rx: Option<std::sync::mpsc::Receiver<(String, String)>>,
     execute_side_effects: bool,
 }
 
@@ -86,6 +89,9 @@ impl ProductivityDomain {
             tasks: TodayTasksManager::new(),
             profile_sync: ProfileSyncManager::new(),
             smart_home: SmartHomeController::new(),
+            light_rx: None,
+            light_results: Default::default(),
+            light_error: None,
             execute_side_effects,
         }
     }
@@ -113,18 +119,82 @@ impl ProductivityDomain {
         if !self.smart_home.enabled {
             return Vec::new();
         }
-        let Ok(packets) = self
-            .smart_home
-            .trigger_workspace_profile(profile_name, None)
-        else {
-            return Vec::new();
-        };
-        if self.execute_side_effects {
-            for pkt in &packets {
-                let _ = dispatch_prepared_lan_packet(pkt);
+        self.light_error = None;
+        let mut prepared = self.smart_home.clone();
+        let packets = match prepared.trigger_workspace_profile(profile_name, None) {
+            Ok(packets) => packets,
+            Err(e) => {
+                self.light_error = Some(e.to_string());
+                return Vec::new();
             }
+        };
+        if self.execute_side_effects && !packets.is_empty() {
+            if let Err(e) = self.queue_lights(packets.clone()) {
+                self.light_error = Some(e);
+                return Vec::new();
+            }
+        } else if !self.execute_side_effects {
+            self.smart_home = prepared;
         }
         packets
+    }
+
+    pub fn lights_busy(&self) -> bool {
+        self.light_rx.is_some()
+    }
+    pub fn poll_lights(&mut self) -> bool {
+        let Some(rx) = &self.light_rx else {
+            return false;
+        };
+        let mut changed = false;
+        loop {
+            match rx.try_recv() {
+                Ok((id, outcome)) => {
+                    self.light_results.insert(id, outcome);
+                    changed = true;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => return changed,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.light_rx = None;
+                    return true;
+                }
+            }
+        }
+    }
+    fn queue_lights(&mut self, packets: Vec<PreparedLanPacket>) -> Result<(), String> {
+        self.poll_lights();
+        if self.lights_busy() {
+            return Err("A lighting change is still running".into());
+        }
+        if packets.is_empty() {
+            return Err("No matching lights".into());
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .name("glint-lights".into())
+            .spawn(move || {
+                for packet in packets {
+                    let (id, success) = match &packet {
+                        PreparedLanPacket::Http { device_id, .. } => (device_id, "HTTP accepted"),
+                        PreparedLanPacket::GoveeUdp { device_id, .. } => {
+                            (device_id, "UDP sent · unconfirmed")
+                        }
+                    };
+                    if tx.send((id.clone(), "Sending…".into())).is_err() {
+                        break;
+                    }
+                    let result = dispatch_prepared_lan_packet(&packet)
+                        .map_or_else(|e| format!("Failed · {e}"), |()| success.to_owned());
+                    if tx.send((id.clone(), result)).is_err() {
+                        break;
+                    }
+                }
+            })
+            .map_err(|e| e.to_string())?;
+        self.light_error = None;
+        self.light_results.clear();
+        self.light_rx = Some(rx);
+        Ok(())
     }
 
     fn is_feature_enabled(&self, feature: FeatureId) -> bool {
@@ -149,7 +219,12 @@ impl ProductivityDomain {
             }
             FeatureId::F27TodayTasksPro => self.tasks.enabled = enabled,
             FeatureId::F29ProfileSync => self.profile_sync.enabled = enabled,
-            FeatureId::F46SmartHomeControls => self.smart_home.enabled = enabled,
+            FeatureId::F46SmartHomeControls => {
+                self.smart_home.enabled = enabled;
+                if !enabled {
+                    self.light_rx = None
+                }
+            }
             _ => {}
         }
     }
@@ -381,10 +456,13 @@ impl ProductivityDomain {
                         );
                     }
                     let pkts = self.on_workspace_profile_activated(arg);
+                    if let Some(e) = &self.light_error {
+                        return ActionOutcome::rejected(feature, e.clone());
+                    }
                     ActionOutcome::handled(
                         feature,
                         format!(
-                            "Applied Smart Home profile `{arg}` ({} LAN command(s))",
+                            "Prepared Smart Home profile `{arg}` ({} LAN command(s))",
                             pkts.len()
                         ),
                         DirtyFlags::DOCK,
@@ -401,9 +479,14 @@ impl ProductivityDomain {
 
 fn dispatch_prepared_lan_packet(pkt: &PreparedLanPacket) -> Result<(), String> {
     match pkt {
-        PreparedLanPacket::Http { request, .. } => execute_lan_http_request(request)
-            .map(|_| ())
-            .map_err(|e| e.to_string()),
+        PreparedLanPacket::Http { request, .. } => {
+            let (code, _) = execute_lan_http_request(request).map_err(|e| e.to_string())?;
+            if (200..300).contains(&code) {
+                Ok(())
+            } else {
+                Err(format!("HTTP {code}"))
+            }
+        }
         PreparedLanPacket::GoveeUdp {
             host,
             port,
@@ -538,10 +621,13 @@ impl FeatureRuntime for ProductivityDomain {
                 }
                 if entity.eq_ignore_ascii_case("profile") {
                     let pkts = self.on_workspace_profile_activated(command);
+                    if let Some(e) = &self.light_error {
+                        return ActionOutcome::rejected(FeatureId::F46SmartHomeControls, e.clone());
+                    }
                     return ActionOutcome::handled(
                         FeatureId::F46SmartHomeControls,
                         format!(
-                            "Triggered Smart Home workspace profile `{command}` ({} LAN command(s))",
+                            "Prepared Smart Home workspace profile `{command}` ({} LAN command(s))",
                             pkts.len()
                         ),
                         DirtyFlags::DOCK,
@@ -556,17 +642,19 @@ impl FeatureRuntime for ProductivityDomain {
                         )
                     }
                 };
-                match self
-                    .smart_home
-                    .prepare_device_command(entity, &parsed_cmd, None)
-                {
+                let mut prepared = self.smart_home.clone();
+                match prepared.prepare_device_command(entity, &parsed_cmd, None) {
                     Ok(pkt) => {
                         if self.execute_side_effects {
-                            let _ = dispatch_prepared_lan_packet(&pkt);
+                            if let Err(e) = self.queue_lights(vec![pkt]) {
+                                return ActionOutcome::rejected(FeatureId::F46SmartHomeControls, e);
+                            }
+                        } else {
+                            self.smart_home = prepared;
                         }
                         ActionOutcome::handled(
                             FeatureId::F46SmartHomeControls,
-                            format!("Sent local LAN command `{command}` to `{entity}`"),
+                            format!("Queued local LAN command `{command}` for `{entity}`"),
                             DirtyFlags::DOCK,
                         )
                     }

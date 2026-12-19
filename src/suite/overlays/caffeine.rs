@@ -198,7 +198,7 @@ impl AwakePreset {
             Self::Indefinite => None,
             Self::Minutes30 => Some(30 * 60),
             Self::Hours2 => Some(120 * 60),
-            Self::UntilMidnight => Some(secs_until_midnight.max(60)),
+            Self::UntilMidnight => Some(secs_until_midnight.max(1)),
             Self::CustomMinutes(m) => Some(u64::from(m.max(1)) * 60),
         }
     }
@@ -339,6 +339,10 @@ impl CaffeineController {
     }
 
     pub fn set_enabled(&mut self, enabled: bool) -> Result<(), String> {
+        if !enabled && self.is_awake() {
+            self.backend.apply(ExecutionMode::Normal)?;
+            self.applied_mode = ExecutionMode::Normal;
+        }
         self.enabled = enabled;
         if !enabled {
             self.manual_preset = None;
@@ -397,7 +401,15 @@ impl CaffeineController {
         now_ms: u64,
         secs_until_midnight: u64,
     ) -> Result<CaffeineSnapshot, String> {
-        self.enabled = true;
+        if !self.enabled {
+            return Err("Keep-awake is disabled".into());
+        }
+        self.apply_mode(if keep_display_on {
+            ExecutionMode::SystemAndDisplay
+        } else {
+            ExecutionMode::SystemOnly
+        })?;
+        self.presentation_active = false;
         self.manual_preset = Some(preset);
         self.manual_keep_display = keep_display_on;
         self.manual_expires_at_ms = preset
@@ -409,10 +421,22 @@ impl CaffeineController {
 
     /// Stops manual Keep-Awake and Presentation Mode (restoring `ES_CONTINUOUS` unless an app rule is active).
     pub fn deactivate_manual(&mut self, now_ms: u64) -> Result<CaffeineSnapshot, String> {
+        let previous = (
+            self.manual_preset,
+            self.manual_expires_at_ms,
+            self.presentation_active,
+        );
         self.manual_preset = None;
         self.manual_expires_at_ms = None;
         self.presentation_active = false;
-        self.sync_execution_state()?;
+        if let Err(error) = self.sync_execution_state() {
+            (
+                self.manual_preset,
+                self.manual_expires_at_ms,
+                self.presentation_active,
+            ) = previous;
+            return Err(error);
+        }
         Ok(self.snapshot(now_ms))
     }
 
@@ -423,11 +447,15 @@ impl CaffeineController {
         active: bool,
         now_ms: u64,
     ) -> Result<CaffeineSnapshot, String> {
-        if active {
-            self.enabled = true;
+        if active && !self.enabled {
+            return Err("Keep-awake is disabled".into());
         }
+        let previous = self.presentation_active;
         self.presentation_active = active;
-        self.sync_execution_state()?;
+        if let Err(error) = self.sync_execution_state() {
+            self.presentation_active = previous;
+            return Err(error);
+        }
         Ok(self.snapshot(now_ms))
     }
 
@@ -484,9 +512,14 @@ impl CaffeineController {
 
     /// Advances timed presets and restores `ES_CONTINUOUS` automatically upon expiry.
     pub fn tick(&mut self, now_ms: u64) -> Result<bool, String> {
+        let previous = (self.manual_preset, self.manual_expires_at_ms);
         let expired = self.check_expiry(now_ms);
         if expired {
-            self.sync_execution_state()?;
+            if let Err(error) = self.sync_execution_state() {
+                // Keep the expired request visible and retry its release on the next tick.
+                (self.manual_preset, self.manual_expires_at_ms) = previous;
+                return Err(error);
+            }
         }
         Ok(expired)
     }
@@ -528,12 +561,10 @@ impl CaffeineController {
             (AwakeTrigger::Inactive, None)
         };
 
-        let awake = !matches!(trigger, AwakeTrigger::Inactive);
+        let awake = self.is_awake();
         let summary = match &trigger {
             AwakeTrigger::Inactive => "Normal Windows sleep".into(),
-            AwakeTrigger::PresentationMode => {
-                "Presentation Mode · Awake, Desktop Clean & DND".into()
-            }
+            AwakeTrigger::PresentationMode => "Presentation · display and system awake".into(),
             AwakeTrigger::Manual { preset, .. } => match remaining_secs {
                 Some(secs) => format!("Awake · {} left", format_compact_duration(secs)),
                 None => format!("Awake · {}", preset.label()),
@@ -590,7 +621,10 @@ impl CaffeineController {
     }
 
     fn sync_execution_state(&mut self) -> Result<(), String> {
-        let next = self.desired_mode();
+        self.apply_mode(self.desired_mode())
+    }
+
+    fn apply_mode(&mut self, next: ExecutionMode) -> Result<(), String> {
         if next != self.applied_mode {
             self.backend.apply(next)?;
             self.applied_mode = next;
@@ -639,6 +673,27 @@ fn format_compact_duration(secs: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn disabled_or_failed_awake_request_never_claims_success() {
+        struct Failing;
+        impl ExecutionStateBackend for Failing {
+            fn apply(&self, _: ExecutionMode) -> Result<(), String> {
+                Err("denied".into())
+            }
+        }
+        let mut ctrl = CaffeineController::with_backend(Box::new(Failing));
+        assert!(ctrl.set_presentation_mode(true, 0).is_err());
+        assert!(!ctrl.is_presentation_mode());
+        assert!(ctrl
+            .activate_preset_with_midnight(AwakePreset::Hours2, true, 0, 60)
+            .is_err());
+        assert!(!ctrl.snapshot(100).awake);
+        let mut ctrl = CaffeineController::with_backend(Box::new(MockExecutionStateBackend::new()));
+        ctrl.set_enabled(false).unwrap();
+        assert!(ctrl.set_presentation_mode(true, 0).is_err());
+        assert!(!ctrl.is_awake());
+    }
 
     #[test]
     fn real_win32_execution_state_sets_and_restores_cleanly_on_drop() {

@@ -43,6 +43,23 @@ unsafe fn exercise(hwnd: HWND) -> Result<()> {
     let screen = Screen::fit(area, area, 1125, 120, false);
     let mut view = View::new(hwnd, &state, screen)?;
     let idle = view.layout;
+    assert!(idle.orbit());
+    assert_eq!(
+        view.hit(idle.media.x + 162., idle.media.y + 20.),
+        Action::Show(Mode::Day)
+    );
+    assert_eq!(
+        view.hit(idle.clock().x + 24., idle.date.y + 17.),
+        Action::Desktop(Tool::Month)
+    );
+    assert_eq!(
+        view.hit(idle.battery().x + 30., idle.date.y + 17.),
+        Action::Control(Quick::Page(QuickPage::Power))
+    );
+    for i in 0..idle.slots {
+        let rect = idle.icon(i);
+        assert_eq!(view.hit(rect.x + 16., rect.y + 20.), Action::Dock(i));
+    }
     assert_eq!(
         view.hit(idle.desk.x + 16., idle.desk.y + 17.),
         Action::Expose
@@ -72,7 +89,7 @@ unsafe fn exercise(hwnd: HWND) -> Result<()> {
             let f = view.fly.as_mut().unwrap();
             assert_eq!(
                 f.layer.bounds.y + f.layer.bounds.h,
-                idle.media.y + idle.media.h
+                idle.apps.y + idle.apps.h
             );
             if owner == Owner::Activity {
                 assert_eq!(f.layer.bounds.h, 432.);

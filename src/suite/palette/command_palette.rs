@@ -783,6 +783,7 @@ pub struct CommandPaletteEngine {
     pub settings: Vec<SettingEntry>,
     pub rates: CurrencyTable,
     pub dictionary: OfflineDictionary,
+    enabled_flags: std::collections::BTreeMap<FeatureId, bool>,
     cached_snapshot: Option<PaletteSnapshot>,
 }
 
@@ -807,8 +808,21 @@ impl CommandPaletteEngine {
             settings: default_settings_catalog(),
             rates: CurrencyTable::bundled_offline(),
             dictionary: OfflineDictionary::new(),
+            enabled_flags: Default::default(),
             cached_snapshot: None,
         }
+    }
+
+    pub(super) fn enabled(&self, feature: FeatureId) -> bool {
+        self.enabled_flags
+            .get(&feature)
+            .copied()
+            .unwrap_or_else(|| feature.meta().enabled_default)
+    }
+
+    pub(super) fn set_enabled(&mut self, feature: FeatureId, enabled: bool) {
+        self.enabled_flags.insert(feature, enabled);
+        self.cached_snapshot = None;
     }
 
     pub fn open_with_query(&mut self, initial_query: Option<String>) -> PaletteSnapshot {
@@ -894,8 +908,14 @@ impl CommandPaletteEngine {
     /// Evaluates the live query across Live Answer Cards + all 5 fuzzy-ranked sections.
     pub fn rebuild_snapshot(&mut self) -> PaletteSnapshot {
         let q = self.query.trim();
-        let answer_card = self.evaluate_live_answer_card(q);
-        let results = self.rank_all_sections(q, 8);
+        let (answer_card, results) = if self.enabled(FeatureId::F01CommandPalette) {
+            (
+                self.evaluate_live_answer_card(q),
+                self.rank_all_sections(q, 8),
+            )
+        } else {
+            (None, Vec::new())
+        };
         if self.selected_index >= results.len() {
             self.selected_index = 0;
         }
@@ -918,13 +938,16 @@ impl CommandPaletteEngine {
         }
         // 1. Inline QR generator preview (`qr <payload>`)
         if let Some(rest) = strip_prefix_ci(q, "qr ") {
+            if !self.enabled(FeatureId::F41QrTool) {
+                return None;
+            }
             let payload = rest.trim();
             if !payload.is_empty() {
                 return Some(EvalAnswer {
                     kind: EvalKind::QrPreview,
                     expression: "Instant QR Code".into(),
                     primary: payload.to_owned(),
-                    secondary: "Enter · Open Nightfall QR Card & Copy PNG".into(),
+                    secondary: "Enter · Copy QR image as PNG".into(),
                     copy_text: payload.to_owned(),
                     badge: EvalKind::QrPreview.badge().into(),
                     swatch_argb: None,
@@ -933,6 +956,9 @@ impl CommandPaletteEngine {
         }
         // 2. Inline Dictionary (`define <word>`) & Translator (`tr <lang> <text>`)
         if let Some(lq) = parse_language_query(q) {
+            if !self.enabled(FeatureId::F44TranslatorDictionary) {
+                return None;
+            }
             match lq {
                 LanguageQuery::Define(word) => {
                     if let Some(entry) = self.dictionary.lookup(&word) {
@@ -970,8 +996,10 @@ impl CommandPaletteEngine {
             }
         }
         // 3. Inline Dev Hub utilities (`uuid`, `jwt`, `base64`, `epoch`, `sha256`)
-        if let Some(dev_ans) = eval_dev_util(q) {
-            return Some(dev_ans);
+        if self.enabled(FeatureId::F35DevCommandHub) {
+            if let Some(dev_ans) = eval_dev_util(q) {
+                return Some(dev_ans);
+            }
         }
         // 4. Math / Unit / Color / Base / Timezone / Currency evaluators
         evaluate_query(q, &self.rates)

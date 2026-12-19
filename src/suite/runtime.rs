@@ -26,8 +26,10 @@ use crate::{
         hardware::{visualizer::SpectrumFrame, HardwareDomain},
         overlays::{
             caffeine::{CaffeineController, MockExecutionStateBackend},
-            eyecare::{EyeCareConfig, EyeCareController},
-            live_activity::{DynamicPillView, LiveActivityEngine, MockMicBackend},
+            eyecare::{EyeCareConfig, EyeCareController, MockIdleProbe},
+            live_activity::{
+                DynamicPillView, LiveActivityEngine, MockMicBackend, PrivacyRegistryWatcher,
+            },
             power_overlay::{MockPowerBackend, PowerOverlayController},
             prism_pet::{CompanionGeometry, PrismCompanion},
             privacy_shield::{
@@ -131,7 +133,12 @@ pub struct SuiteRuntime {
     live_mode: bool,
     material_studio_open: bool,
     last_tick_ms: Option<u64>,
-    last_poll_ms: u64,
+    last_wall_ms: Option<u64>,
+    last_poll_ms: Option<u64>,
+    last_probe_ms: Option<u64>,
+    pub(crate) yield_override: Option<bool>,
+    motion_allowed: bool,
+    privacy_watcher: Option<PrivacyRegistryWatcher>,
     app_count_hint: usize,
     last_cursor_dip: Option<(f32, f32)>,
 }
@@ -168,7 +175,12 @@ impl SuiteRuntime {
             live_mode: true,
             material_studio_open: false,
             last_tick_ms: None,
-            last_poll_ms: 0,
+            last_wall_ms: None,
+            last_poll_ms: None,
+            last_probe_ms: None,
+            yield_override: None,
+            motion_allowed: true,
+            privacy_watcher: None,
             app_count_hint: 9,
             last_cursor_dip: None,
         };
@@ -179,7 +191,8 @@ impl SuiteRuntime {
 
     /// Loads persisted suite configuration, active `.glinttheme`, profiles, and vaults from `%LOCALAPPDATA%\Glint`.
     pub fn load_or_default() -> Self {
-        let config = SuiteConfig::load();
+        let mut config = SuiteConfig::load();
+        config.gaming_yield.enabled = config.is_enabled(FeatureId::F20GamingAutoYield);
         let theme_studio = ThemeStudio::load_or_default();
         let mut gaming_yield = GamingYieldEngine::new(config.gaming_yield.clone());
         gaming_yield.set_perf_override(config.perf_override);
@@ -203,11 +216,17 @@ impl SuiteRuntime {
             live_mode: true,
             material_studio_open: false,
             last_tick_ms: None,
-            last_poll_ms: 0,
+            last_wall_ms: None,
+            last_poll_ms: None,
+            last_probe_ms: None,
+            yield_override: None,
+            motion_allowed: true,
+            privacy_watcher: None,
             app_count_hint: 9,
             last_cursor_dip: None,
         };
         rt.apply_config_feature_overrides();
+        rt.sync_privacy_watcher();
         rt.sync_theme_tokens_everywhere();
         rt.sync_environment_gates_everywhere();
         rt
@@ -230,7 +249,10 @@ impl SuiteRuntime {
         overlays.privacy_shield = PrivacyShieldController::with_affinity_backend(Box::new(
             MockDisplayAffinityBackend::new(),
         ));
-        overlays.eyecare = EyeCareController::new(EyeCareConfig::default());
+        overlays.eyecare = EyeCareController::with_idle_probe(
+            EyeCareConfig::default(),
+            Box::new(MockIdleProbe::new(0)),
+        );
         overlays.prism_pet = PrismCompanion::new();
 
         let mut rt = Self {
@@ -253,7 +275,12 @@ impl SuiteRuntime {
             live_mode: false,
             material_studio_open: false,
             last_tick_ms: None,
-            last_poll_ms: 0,
+            last_wall_ms: None,
+            last_poll_ms: None,
+            last_probe_ms: None,
+            yield_override: None,
+            motion_allowed: true,
+            privacy_watcher: None,
             app_count_hint: 9,
             last_cursor_dip: None,
         };
@@ -265,6 +292,12 @@ impl SuiteRuntime {
     /// Starts the native Win32 Named Pipe server (`\\.\pipe\GlintLiveActivity` by default)
     /// feeding external CLI/CI/download frames directly into `SuiteBus` + `SuiteHub`.
     pub fn start_live_activity_pipe(&mut self, pipe_name: Option<&str>) -> io::Result<()> {
+        if !self.config.is_enabled(FeatureId::F06DynamicPill) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Dynamic Pill disabled",
+            ));
+        }
         self.stop_live_activity_pipe();
         let target = pipe_name.unwrap_or(DEFAULT_LIVE_ACTIVITY_PIPE);
         let handle = NamedPipeServer::start(target, self.bus.clone(), self.hub.clone())?;
@@ -275,11 +308,38 @@ impl SuiteRuntime {
     pub fn stop_live_activity_pipe(&mut self) {
         if let Some(handle) = self.pipe_server.take() {
             handle.stop();
+            self.hub.clear_activities();
+            self.overlays.live_activity.clear_external();
+            self.bus.mark_dirty(DirtyFlags::CENTER_PILL);
         }
     }
 
     pub fn has_live_activity_pipe(&self) -> bool {
         self.pipe_server.is_some()
+    }
+
+    fn sync_privacy_watcher(&mut self) {
+        if !self.live_mode {
+            return;
+        }
+        if !self.config.is_enabled(FeatureId::F06DynamicPill) {
+            self.privacy_watcher = None;
+            self.hub.set_privacy_state(false, false, None);
+        } else if self.privacy_watcher.is_none() {
+            self.privacy_watcher =
+                PrivacyRegistryWatcher::start(self.bus.clone(), self.hub.clone()).ok();
+            if let Some(watcher) = &self.privacy_watcher {
+                self.overlays
+                    .live_activity
+                    .set_privacy_snapshot(watcher.latest_snapshot());
+            } else {
+                self.overlays.live_activity.refresh_privacy_live();
+            }
+        }
+    }
+
+    pub fn set_motion_allowed(&mut self, allowed: bool) {
+        self.motion_allowed = allowed;
     }
 
     pub fn bind_ui_hwnd(&self, hwnd: HWND, msg: u32) {
@@ -323,9 +383,61 @@ impl SuiteRuntime {
         self.on_theme_updated(rev);
     }
 
+    /// Entry point for the local power panel after its second confirmation.
+    pub(crate) fn confirmed_power_action(
+        &mut self,
+        action: crate::suite::PowerAction,
+    ) -> ActionOutcome {
+        if !self.config.is_enabled(FeatureId::F21PowerOverlay) {
+            return ActionOutcome::rejected(FeatureId::F21PowerOverlay, "Power overlay disabled");
+        }
+        let out = self
+            .overlays
+            .handle_action(&SuiteAction::TriggerPowerAction { action });
+        if out.is_handled() {
+            self.overlays.power_error = None;
+            self.bus
+                .mark_dirty(DirtyFlags::DOCK | DirtyFlags::CENTER_PILL);
+        }
+        out
+    }
+
     /// Unified dispatch routing EVERY `SuiteAction` across all 50 features with cross-domain sync.
     pub fn dispatch(&mut self, action: &SuiteAction) -> ActionOutcome {
         let now_ms = now_epoch_ms();
+        if let Some(id) = action_feature(action) {
+            if !self.config.is_enabled(id) {
+                return ActionOutcome::rejected(id, format!("{} is disabled", id.title()));
+            }
+        }
+        if let SuiteAction::ToggleFeature { feature } = action {
+            if matches!(
+                feature,
+                FeatureId::F02ClipboardVault
+                    | FeatureId::F06DynamicPill
+                    | FeatureId::F20GamingAutoYield
+                    | FeatureId::F21PowerOverlay
+                    | FeatureId::F22KeepAwake
+                    | FeatureId::F49EyeCareGuard
+                    | FeatureId::F50PrismCompanion
+            ) {
+                return self.dispatch(&SuiteAction::SetFeatureEnabled {
+                    feature: *feature,
+                    enabled: !self.config.is_enabled(*feature),
+                });
+            }
+        }
+        // No generic action (including a queued bus command) may arm or
+        // execute a live power change. The local panel confirms a specific row.
+        if self.live_mode
+            && (matches!(action, SuiteAction::TriggerPowerAction { .. })
+                || matches!(action, SuiteAction::Custom {feature:FeatureId::F21PowerOverlay,command,..} if command.trim().eq_ignore_ascii_case("schedule_shutdown")))
+        {
+            return ActionOutcome::rejected(
+                FeatureId::F21PowerOverlay,
+                "Confirm this action in the Power panel",
+            );
+        }
         let outcome = match action {
             // ----------------------------------------------------------------
             // Wave 0: #11 Material & Theme Studio
@@ -411,14 +523,17 @@ impl SuiteRuntime {
             // Wave 0: #20 Global Gaming & Fullscreen Auto-Yield Mode
             // ----------------------------------------------------------------
             SuiteAction::SetGamingYieldOverride { force_yield } => {
+                self.yield_override = *force_yield;
+                self.last_probe_ms = None;
                 let transition = self.gaming_yield.set_manual_override(*force_yield, now_ms);
                 self.on_yield_transition(&transition, now_ms);
                 ActionOutcome::handled(
                     FeatureId::F20GamingAutoYield,
-                    format!(
-                        "Gaming Auto-Yield override={force_yield:?} (active={})",
-                        self.gaming_yield.should_yield_gpu()
-                    ),
+                    match force_yield {
+                        Some(true) => "Gaming yield active",
+                        Some(false) => "Automatic detection paused",
+                        None => "Automatic detection enabled",
+                    },
                     DirtyFlags::GAMING_YIELD
                         | DirtyFlags::DOCK
                         | DirtyFlags::WIDGETS
@@ -436,28 +551,6 @@ impl SuiteRuntime {
                 ),
                 DirtyFlags::GAMING_YIELD,
             ),
-            SuiteAction::ToggleFeature {
-                feature: FeatureId::F20GamingAutoYield,
-            } => {
-                let next = !self.gaming_yield.config.enabled;
-                self.gaming_yield.config.enabled = next;
-                self.config.gaming_yield.enabled = next;
-                self.config.set_enabled(FeatureId::F20GamingAutoYield, next);
-                if !next {
-                    let tr = self.gaming_yield.set_manual_override(Some(false), now_ms);
-                    self.on_yield_transition(&tr, now_ms);
-                    let _ = self.gaming_yield.set_manual_override(None, now_ms);
-                }
-                self.sync_environment_gates_everywhere();
-                ActionOutcome::handled(
-                    FeatureId::F20GamingAutoYield,
-                    format!(
-                        "Gaming Auto-Yield {}",
-                        if next { "enabled" } else { "disabled" }
-                    ),
-                    DirtyFlags::GAMING_YIELD | DirtyFlags::SUITE_CONFIG,
-                )
-            }
             SuiteAction::SetFeatureEnabled {
                 feature: FeatureId::F20GamingAutoYield,
                 enabled,
@@ -466,6 +559,12 @@ impl SuiteRuntime {
                 self.config.gaming_yield.enabled = *enabled;
                 self.config
                     .set_enabled(FeatureId::F20GamingAutoYield, *enabled);
+                self.last_probe_ms = None;
+                if !enabled {
+                    self.yield_override = None;
+                    let tr = self.gaming_yield.set_manual_override(None, now_ms);
+                    self.on_yield_transition(&tr, now_ms);
+                }
                 self.sync_environment_gates_everywhere();
                 ActionOutcome::handled(
                     FeatureId::F20GamingAutoYield,
@@ -497,12 +596,6 @@ impl SuiteRuntime {
                 self.config.streamer_shield_enabled =
                     self.overlays.privacy_shield.is_shield_active();
                 let _ = self.overlays.privacy_shield.sync_capture_exclusions();
-                self.sync_environment_gates_everywhere();
-                out
-            }
-            SuiteAction::SetKeepAwake { .. } => {
-                let out = self.overlays.handle_action(action);
-                self.config.presentation_mode = self.overlays.caffeine.is_presentation_mode();
                 self.sync_environment_gates_everywhere();
                 out
             }
@@ -563,7 +656,24 @@ impl SuiteRuntime {
             }
         };
 
-        if let ActionOutcome::Handled { dirty, .. } = &outcome {
+        if let ActionOutcome::Handled { dirty, feature, .. } = &outcome {
+            if *feature == FeatureId::F22KeepAwake {
+                self.overlays.awake_error = None;
+                self.sync_environment_gates_everywhere();
+            }
+            if let SuiteAction::SetFeatureEnabled {
+                feature: FeatureId::F06DynamicPill,
+                enabled,
+            } = action
+            {
+                self.sync_privacy_watcher();
+                if !enabled {
+                    self.stop_live_activity_pipe();
+                } else if self.live_mode && !self.has_live_activity_pipe() {
+                    let _ = self.start_live_activity_pipe(None);
+                }
+                self.sync_environment_gates_everywhere();
+            }
             if *dirty != 0 {
                 self.bus.mark_dirty(DirtyFlags(*dirty));
             }
@@ -571,93 +681,128 @@ impl SuiteRuntime {
         outcome
     }
 
-    /// Background tick honoring Feature #20 Gaming Auto-Yield (`0.0%` work when yielding)
-    /// and `PerfTier` cadence (`LowSpec` 5s / `Balanced` 2s / `HighRefresh` 1.5s).
+    /// Timers use elapsed awake time. Only integration steps for visual
+    /// animation are capped. Simulated runs use the caller's clock throughout.
     pub fn tick_background(&mut self, now_ms: u64, viewport: ResponsiveMetrics) -> TickSummary {
+        let clock = if self.live_mode {
+            awake_clock_ms().unwrap_or(now_ms)
+        } else {
+            now_ms
+        };
+        self.tick_at(now_ms, clock, viewport)
+    }
+
+    fn tick_at(&mut self, now_ms: u64, clock: u64, viewport: ResponsiveMetrics) -> TickSummary {
         let dt_ms = self
             .last_tick_ms
-            .map_or(16, |prev| now_ms.saturating_sub(prev).min(250));
-        self.last_tick_ms = Some(now_ms);
-        let dt_sec = dt_ms as f32 / 1_000.0;
+            .replace(clock)
+            .map_or(0, |prev| clock.saturating_sub(prev));
+        let dt_sec = dt_ms.min(250) as f32 / 1_000.0;
+        let wall_elapsed = self
+            .last_wall_ms
+            .replace(now_ms)
+            .map_or(0, |prev| now_ms.saturating_sub(prev));
+        // A resume or a forward wall-clock adjustment can leave a sleep
+        // deadline in the past. Never put a just-woken machine back to sleep.
+        if wall_elapsed.saturating_sub(dt_ms) > 5_000
+            && self
+                .overlays
+                .power_overlay
+                .scheduled_timer()
+                .is_some_and(|timer| timer.is_due(now_ms))
+        {
+            self.overlays.power_overlay.cancel_schedule();
+            self.overlays.power_error =
+                Some("Sleep timer cancelled after resume or clock change".into());
+            self.overlays.live_activity.clear_activity("power-schedule");
+            self.bus
+                .mark_dirty(DirtyFlags::DOCK | DirtyFlags::CENTER_PILL);
+        }
 
         self.overlays.set_viewport_metrics(viewport);
         self.capture.set_viewport_metrics(viewport);
         self.continuity.set_viewport_metrics(viewport);
         self.widgets_v2.set_viewport_metrics(viewport);
 
-        // 1. Drain coalesced bus events (including Win32 Named Pipe Live Activities & IPC actions).
         let drained = self.bus.drain_events();
-        let mut pipe_events_ingested = 0usize;
-        if !drained.is_empty() {
-            pipe_events_ingested += self.overlays.live_activity.ingest_events(&drained, now_ms);
-            for ev in &drained {
-                if let SuiteEvent::Action(act) = ev {
-                    let _ = self.dispatch(act);
-                    pipe_events_ingested += 1;
-                }
+        let pipe_events_ingested = self.overlays.live_activity.ingest_events(&drained, now_ms);
+        if drained
+            .iter()
+            .any(|e| matches!(e, SuiteEvent::PrivacyStateChanged { .. }))
+        {
+            if let Some(watcher) = &self.privacy_watcher {
+                self.overlays
+                    .live_activity
+                    .set_privacy_snapshot(watcher.latest_snapshot());
+                let _ = self.overlays.live_activity.refresh_mute();
+            }
+        }
+        for ev in &drained {
+            if let SuiteEvent::Action(act) = ev {
+                let _ = self.dispatch(act);
             }
         }
 
-        // 2. Refresh Gaming Auto-Yield live probe when in production live mode.
-        if self.live_mode && now_ms.saturating_sub(self.last_poll_ms) >= 500 {
+        // This cadence must advance even when the telemetry poll is suspended.
+        if self.live_mode
+            && self.gaming_yield.config.enabled
+            && self.yield_override.is_none()
+            && cadence_due(&mut self.last_probe_ms, clock, 500)
+        {
             let tr = self.gaming_yield.poll_live(now_ms);
             self.on_yield_transition(&tr, now_ms);
         }
 
         self.sync_environment_gates_everywhere();
-
         let perf_tier = self.gaming_yield.effective_perf_tier();
         let yielded =
             self.gaming_yield.should_yield_gpu() || self.gaming_yield.should_suspend_polls();
-
-        // 3. Gaming Auto-Yield fast path: 0% telemetry polls, 0% GPU/spring work.
-        if yielded {
-            let dirty = self.bus.take_dirty();
-            return TickSummary {
-                now_ms,
-                dt_ms,
-                perf_tier,
-                yielded: true,
-                polls_run: 0,
-                pipe_events_ingested,
-                active_activities: self.overlays.live_activity.activity_count(),
-                dirty,
-            };
-        }
-
-        // 4. Lightweight non-blocking frame-step animations (skipped on LowSpec when animations off).
         let budget = self.gaming_yield.adaptive_budget();
         let mut tick_dirty = DirtyFlags::NONE;
-        if budget.animations_enabled {
-            self.shell_dock.tick(dt_sec, &budget);
+        let mut polls_run = 0;
+
+        if !yielded {
+            if budget.animations_enabled && !self.overlays.reduce_motion {
+                self.shell_dock.tick(dt_sec, &budget);
+            }
+            let _ = self.vaults.tick(now_ms);
+            if cadence_due(&mut self.last_poll_ms, clock, budget.poll_interval_ms) {
+                polls_run = 1;
+                if self.live_mode && self.overlays.live_activity.is_enabled() {
+                    if self
+                        .privacy_watcher
+                        .as_ref()
+                        .is_none_or(|watcher| !watcher.is_monitoring_both())
+                    {
+                        self.overlays.live_activity.refresh_privacy_live();
+                        tick_dirty |= DirtyFlags::CENTER_PILL;
+                    }
+                    if self.overlays.live_activity.privacy_snapshot().mic_active
+                        && self.overlays.live_activity.refresh_mute().unwrap_or(false)
+                    {
+                        tick_dirty |= DirtyFlags::CENTER_PILL | DirtyFlags::AUDIO;
+                    }
+                }
+                self.sync_cross_domain_live_activities(now_ms);
+                // The widget domain also handles #28 and gates its features independently.
+                tick_dirty |= self.widgets_v2.tick(now_ms, dt_sec);
+            }
         }
+
+        // Do not defer a keep-awake release or retain stale reminders while
+        // yielded. The overlay controller skips visual work in this state.
         tick_dirty |= self.overlays.tick(now_ms, dt_ms, self.last_cursor_dip);
-        let _ = self.vaults.tick(now_ms);
-
-        // 5. Cadence-gated background polls governed by PerfTier (`LowSpec` 5s / `Balanced` 2s / `HighRefresh` 1.5s).
-        let mut polls_run = 0usize;
-        let poll_due = self.last_poll_ms == 0
-            || now_ms.saturating_sub(self.last_poll_ms) >= budget.poll_interval_ms;
-        if poll_due {
-            self.last_poll_ms = now_ms;
-            polls_run += 1;
-            self.sync_cross_domain_live_activities(now_ms);
-            tick_dirty |= self.widgets_v2.tick(now_ms, dt_sec);
-        }
-
-        if !tick_dirty.is_empty() {
-            self.bus.mark_dirty(tick_dirty);
-        }
-        let dirty = self.bus.take_dirty();
+        // Return paint invalidations directly. Posting a wake from our own
+        // frame would create a self-sustaining WM_APP loop for animations.
         TickSummary {
             now_ms,
             dt_ms,
             perf_tier,
-            yielded: false,
+            yielded,
             polls_run,
             pipe_events_ingested,
             active_activities: self.overlays.live_activity.activity_count(),
-            dirty,
+            dirty: self.bus.take_dirty() | tick_dirty,
         }
     }
 
@@ -726,6 +871,16 @@ impl SuiteRuntime {
         report.extend(self.widgets_v2.health_report());
         report.extend(self.productivity.health_report());
 
+        for row in &mut report {
+            if !self.config.is_enabled(row.feature)
+                && row.status != crate::suite::DomainStatus::Degraded
+            {
+                *row = FeatureHealth::disabled(
+                    row.feature,
+                    format!("{} disabled", row.feature.title()),
+                );
+            }
+        }
         report.sort_by_key(|h| h.feature.rank());
         report
     }
@@ -763,14 +918,17 @@ impl SuiteRuntime {
                 .compute_primary_dock_layout(&viewport, &budget, self.app_count_hint);
 
         let dynamic_pill = self.overlays.live_activity.current_view();
-        let visualizer_frame = if gaming_yielding {
-            SpectrumFrame::default()
-        } else {
-            self.hardware.visualizer.current_frame()
-        };
+        let visualizer_frame =
+            if gaming_yielding || !self.config.is_enabled(FeatureId::F48MediaVisualizer) {
+                SpectrumFrame::default()
+            } else {
+                self.hardware.visualizer.current_frame()
+            };
         let prism_companion = if self.overlays.prism_pet.is_enabled()
             && !gaming_yielding
             && !self.config.reduce_motion
+            && self.motion_allowed
+            && self.config.is_enabled(FeatureId::F50PrismCompanion)
         {
             Some(self.overlays.prism_pet.build_geometry(&viewport, &tokens))
         } else {
@@ -836,14 +994,22 @@ impl SuiteRuntime {
         let mut dirty = DirtyFlags::DOCK | DirtyFlags::WIDGETS | DirtyFlags::SUITE_CONFIG;
 
         // Propagate to Widget Engine 2.0 (#7).
-        let _ = self.widgets_v2.handle_action(&action);
+        if self.config.is_enabled(FeatureId::F07WidgetEngine) {
+            let _ = self.widgets_v2.handle_action(&action);
+        }
 
         // Propagate to Smart Home LAN Controls (#46).
-        let _ = self.productivity.on_workspace_profile_activated(profile);
+        if self.config.is_enabled(FeatureId::F46SmartHomeControls) {
+            let _ = self.productivity.on_workspace_profile_activated(profile);
+        }
 
         // Propagate hardware audio device (#3), DDC/CI brightness (#9), and Gaming Yield (#20).
         if let Some(prof) = self.window_mgr.tiling.store.profile(profile).cloned() {
-            if let Some(dev_id) = prof.audio_device_id.as_ref().filter(|s| !s.is_empty()) {
+            if let Some(dev_id) = prof
+                .audio_device_id
+                .as_ref()
+                .filter(|s| !s.is_empty() && self.config.is_enabled(FeatureId::F03AudioStudio))
+            {
                 let _ = self
                     .hardware
                     .handle_action(&SuiteAction::SetMasterAudioDevice {
@@ -851,7 +1017,10 @@ impl SuiteRuntime {
                     });
                 dirty |= DirtyFlags::AUDIO;
             }
-            if let Some(pct) = prof.monitor_brightness_pct {
+            if let Some(pct) = prof
+                .monitor_brightness_pct
+                .filter(|_| self.config.is_enabled(FeatureId::F09MonitorStudio))
+            {
                 let _ = self
                     .hardware
                     .handle_action(&SuiteAction::SetMonitorBrightness {
@@ -860,16 +1029,15 @@ impl SuiteRuntime {
                     });
                 dirty |= DirtyFlags::DISPLAYS;
             }
-            let override_yield = if prof.gaming_auto_yield {
-                Some(true)
-            } else {
-                None
-            };
-            let tr = self
-                .gaming_yield
-                .set_manual_override(override_yield, now_ms);
-            self.on_yield_transition(&tr, now_ms);
-            if prof.hide_widgets {
+            if self.config.is_enabled(FeatureId::F20GamingAutoYield) {
+                self.yield_override = prof.gaming_auto_yield.then_some(true);
+                self.last_probe_ms = None;
+                let tr = self
+                    .gaming_yield
+                    .set_manual_override(self.yield_override, now_ms);
+                self.on_yield_transition(&tr, now_ms);
+            }
+            if prof.hide_widgets && self.config.is_enabled(FeatureId::F07WidgetEngine) {
                 self.widgets_v2.engine.set_gaming_yielded(true);
             }
             dirty |= DirtyFlags::GAMING_YIELD;
@@ -906,7 +1074,20 @@ impl SuiteRuntime {
         } else {
             !self.overlays.live_activity.is_mic_muted()
         };
-        let _ = self.overlays.live_activity.set_mic_muted(target_muted);
+        if self.live_mode {
+            // Audio Studio already performed the write. Verify the resulting
+            // endpoint state instead of writing to a possibly different device.
+            if self.overlays.live_activity.refresh_mute().is_err()
+                || self.overlays.live_activity.is_mic_muted() != target_muted
+            {
+                return ActionOutcome::rejected(
+                    FeatureId::F03AudioStudio,
+                    "Could not verify microphone mute status",
+                );
+            }
+        } else {
+            let _ = self.overlays.live_activity.set_mic_muted(target_muted);
+        }
         let privacy = self.overlays.live_activity.privacy_snapshot();
         self.hub.set_privacy_state(
             privacy.mic_active,
@@ -927,7 +1108,9 @@ impl SuiteRuntime {
         if !prod_out.is_handled() {
             return prod_out;
         }
-        let _ = self.widgets_v2.handle_action(&action);
+        if self.config.is_enabled(FeatureId::F07WidgetEngine) {
+            let _ = self.widgets_v2.handle_action(&action);
+        }
         self.overlays.focus_active = true;
         self.sync_cross_domain_live_activities(now_ms);
         prod_out
@@ -1164,7 +1347,11 @@ impl SuiteRuntime {
                 });
             }
             YieldTransition::ExitedYield { summary } => {
-                if self.gaming_yield.config.show_exit_summary_pill && summary.duration_secs > 0 {
+                self.last_poll_ms = None;
+                if self.gaming_yield.config.enabled
+                    && self.gaming_yield.config.show_exit_summary_pill
+                    && summary.duration_secs > 0
+                {
                     let frame = LiveActivityFrame {
                         id: "gaming-session-summary".into(),
                         title: summary.format_pill_summary(),
@@ -1187,11 +1374,11 @@ impl SuiteRuntime {
     }
 
     fn sync_environment_gates_everywhere(&mut self) {
-        let yielding = self.gaming_yield.should_yield_gpu();
         let suspend = self.gaming_yield.should_suspend_polls();
-        let reduce_motion = self.config.reduce_motion;
-        let presentation =
-            self.config.presentation_mode || self.overlays.caffeine.is_presentation_mode();
+        let yielding = self.gaming_yield.should_yield_gpu() || suspend;
+        self.config.presentation_mode = self.overlays.caffeine.is_presentation_mode();
+        let reduce_motion = self.config.reduce_motion || !self.motion_allowed;
+        let presentation = self.config.presentation_mode;
         let privacy = self.overlays.live_activity.privacy_snapshot();
         let in_voice_call = privacy.mic_active;
         let focus_active = self.overlays.focus_active;
@@ -1210,6 +1397,9 @@ impl SuiteRuntime {
     }
 
     fn sync_cross_domain_live_activities(&mut self, now_ms: u64) {
+        if !self.overlays.live_activity.is_enabled() {
+            return;
+        }
         let now_s = (now_ms / 1_000) as i64;
         for frame in self.continuity.active_live_activities() {
             self.overlays.live_activity.push_activity(frame, now_ms);
@@ -1228,7 +1418,11 @@ impl SuiteRuntime {
             .map(|(&f, &e)| (f, e))
             .collect();
         for (feature, enabled) in overrides {
-            let _ = self.dispatch_to_domains(&SuiteAction::SetFeatureEnabled { feature, enabled });
+            let out =
+                self.dispatch_to_domains(&SuiteAction::SetFeatureEnabled { feature, enabled });
+            if feature == FeatureId::F02ClipboardVault && enabled && !out.is_handled() {
+                self.config.set_enabled(feature, false);
+            }
         }
     }
 }
@@ -1239,8 +1433,253 @@ impl Drop for SuiteRuntime {
     }
 }
 
+fn cadence_due(last: &mut Option<u64>, now: u64, interval: u64) -> bool {
+    if last.is_some_and(|prev| now >= prev && now - prev < interval) {
+        return false;
+    }
+    *last = Some(now);
+    true
+}
+
+// Unlike the epoch clock, this counter excludes suspend and hibernation.
+// The windows crate's WindowsProgramming bindings aren't part of this build.
+fn awake_clock_ms() -> Option<u64> {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn QueryUnbiasedInterruptTime(time: *mut u64) -> i32;
+    }
+    let mut value = 0;
+    (unsafe { QueryUnbiasedInterruptTime(&mut value) } != 0).then_some(value / 10_000)
+}
+
+/// Resolve ownership before dispatch so a shortcut or queued action cannot
+/// bypass the same configuration check applied to the native panel.
+fn action_feature(action: &SuiteAction) -> Option<FeatureId> {
+    use FeatureId::*;
+    use SuiteAction::*;
+    Some(match action {
+        ToggleFeature { .. } | SetFeatureEnabled { .. } => return None,
+        OpenFeature { feature } | Custom { feature, .. } => *feature,
+        OpenCommandPalette { .. } => F01CommandPalette,
+        OpenClipboardVault { .. } | PasteClipboardItem { .. } => F02ClipboardVault,
+        ToggleMicMute | RouteAppAudio { .. } | SetMasterAudioDevice { .. } => F03AudioStudio,
+        ApplyWorkspaceProfile { .. } | SnapActiveWindow { .. } => F04WindowTiling,
+        StartCapture { .. } => F05CaptureStudio,
+        PushLiveActivity { .. } | ClearLiveActivity { .. } => F06DynamicPill,
+        ToggleWidgetStack { .. } | RefreshWidgets => F07WidgetEngine,
+        OpenPocket | StageFilesInPocket { .. } => F08GlintPocket,
+        SetMonitorBrightness { .. } | SetMonitorInput { .. } | SetNightShiftKelvin { .. } => {
+            F09MonitorStudio
+        }
+        QuickLookFile { .. } => F10QuickLook,
+        ApplyThemeFamily { .. } | ApplyThemeFile { .. } => F11MaterialStudio,
+        PhoneSyncClipboard | PhoneStartContinuityCamera => F12PhoneBridge,
+        OpenSystemTrayHub => F13SystemTrayHub,
+        OpenEmojiPicker { .. } => F15EmojiPicker,
+        OpenExpose { .. } | MoveWindowToDesktop { .. } => F16ExposePro,
+        CycleWindows { .. } => F17FastAltTab,
+        ExpandSnippet { .. } => F19TextSnippets,
+        SetGamingYieldOverride { .. } => F20GamingAutoYield,
+        OpenPowerOverlay | TriggerPowerAction { .. } => F21PowerOverlay,
+        SetKeepAwake { .. } => F22KeepAwake,
+        JoinMeetingUrl { .. } => F23CalendarSync,
+        StartFocusSession { .. } => F25FocusStudio,
+        StartColorPicker | StartPixelRuler => F26ColorPickerRuler,
+        EndProcess { .. } | SetProcessEcoMode { .. } => F28ActivityMonitorPro,
+        ExportProfile { .. } | ImportProfile { .. } => F29ProfileSync,
+        ToggleAlwaysOnTop { .. } | AdjustWindowOpacity { .. } | StartRegionPip => F30WindowPinPip,
+        OpenDockStack { .. } => F31DockStacks,
+        ToggleVpn { .. } | SetDnsPreset { .. } => F32NetworkVpnSwitcher,
+        KillListeningPort { .. } | ToggleContainer { .. } => F35DevCommandHub,
+        AiQuickAsk { .. } => F36AiQuickAsk,
+        BatchConvertFiles { .. } => F37BatchConverter,
+        GenerateQr { .. } | ScanScreenQr => F41QrTool,
+        ToggleStreamerShield | TogglePanicBlur => F42StreamerShield,
+        CleanUninstallApp { .. } => F43AppUninstaller,
+        LookupOrTranslate { .. } => F44TranslatorDictionary,
+        SmartHomeCommand { .. } => F46SmartHomeControls,
+        TriggerEyeBreak { .. } => F49EyeCareGuard,
+        TriggerPrismCelebration => F50PrismCompanion,
+    })
+}
+
 fn now_epoch_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as u64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::suite::{
+        overlays::{
+            caffeine::{AwakePreset, ExecutionMode},
+            eyecare::EyeCarePhase,
+        },
+        PowerAction,
+    };
+
+    fn simulated() -> SuiteRuntime {
+        SuiteRuntime::new_simulated(
+            HardwareProfile::default(),
+            std::env::temp_dir().join("glint-simulated-overlays"),
+        )
+    }
+    fn set(rt: &mut SuiteRuntime, feature: FeatureId, enabled: bool) {
+        assert!(rt
+            .dispatch(&SuiteAction::SetFeatureEnabled { feature, enabled })
+            .is_handled());
+    }
+
+    #[test]
+    fn probes_are_independent_of_background_polls_and_zero_is_a_valid_start_time() {
+        let mut probe = None;
+        let mut poll = None;
+        let mut probes = Vec::new();
+        let mut polls = Vec::new();
+        for time in (0..=3_000).step_by(10) {
+            if cadence_due(&mut probe, time, 500) {
+                probes.push(time);
+            }
+            if !(500..=2_200).contains(&time) && cadence_due(&mut poll, time, 2_000) {
+                polls.push(time);
+            }
+        }
+        assert_eq!(probes, [0, 500, 1000, 1500, 2000, 2500, 3000]);
+        assert_eq!(polls, [0, 2210]);
+    }
+
+    #[test]
+    fn eye_timer_counts_active_seconds_and_expiry_still_runs_during_yield() {
+        let mut rt = simulated();
+        let vp = ResponsiveMetrics::for_viewport(1920, 1080, 96);
+        let mock = MockExecutionStateBackend::new();
+        rt.overlays.caffeine = CaffeineController::with_backend(Box::new(mock.clone()));
+        rt.overlays
+            .caffeine
+            .activate_preset_with_midnight(AwakePreset::CustomMinutes(1), true, 0, 60)
+            .unwrap();
+        set(&mut rt, FeatureId::F49EyeCareGuard, true);
+        assert_eq!(rt.tick_background(0, vp).dt_ms, 0);
+        for i in 1..=15 {
+            assert_eq!(rt.tick_background(i * 2_000, vp).dt_ms, 2_000);
+        }
+        assert!(matches!(
+            rt.overlays.eyecare.phase(),
+            EyeCarePhase::Working {
+                elapsed_secs: 30,
+                ..
+            }
+        ));
+        rt.dispatch(&SuiteAction::SetGamingYieldOverride {
+            force_yield: Some(true),
+        });
+        assert!(rt.tick_background(60_000, vp).yielded);
+        assert_eq!(mock.last_mode(), Some(ExecutionMode::Normal));
+        assert!(matches!(
+            rt.overlays.eyecare.phase(),
+            EyeCarePhase::Yielded { .. }
+        ));
+        set(&mut rt, FeatureId::F20GamingAutoYield, false);
+        assert!(!rt.gaming_yield.should_yield_gpu());
+        assert!(!rt
+            .dispatch(&SuiteAction::SetGamingYieldOverride {
+                force_yield: Some(true)
+            })
+            .is_handled());
+        assert!(!rt.tick_background(180_000, vp).yielded);
+        assert!(matches!(
+            rt.overlays.eyecare.phase(),
+            EyeCarePhase::Working {
+                elapsed_secs: 30,
+                ..
+            }
+        ));
+        rt.tick_background(1_350_000, vp);
+        assert_eq!(
+            *rt.overlays.eyecare.phase(),
+            EyeCarePhase::Countdown { remaining_secs: 10 }
+        );
+        rt.tick_background(1_360_000, vp);
+        assert!(rt
+            .overlays
+            .live_activity
+            .current_view()
+            .title
+            .starts_with("Look 20 feet away"));
+    }
+
+    #[test]
+    fn suspended_time_does_not_advance_reminders_or_trigger_overdue_sleep() {
+        let mut rt = simulated();
+        let vp = ResponsiveMetrics::for_viewport(1920, 1080, 96);
+        let mock = MockPowerBackend::new();
+        rt.overlays.power_overlay = PowerOverlayController::with_backend(Box::new(mock.clone()));
+        rt.overlays
+            .power_overlay
+            .execute(PowerAction::ScheduleSleepMinutes(1), 1000)
+            .unwrap();
+        set(&mut rt, FeatureId::F49EyeCareGuard, true);
+        rt.tick_at(1000, 1000, vp);
+        let resumed = rt.tick_at(3_601_000, 3000, vp);
+        assert_eq!(resumed.dt_ms, 2000);
+        assert!(matches!(
+            rt.overlays.eyecare.phase(),
+            EyeCarePhase::Working {
+                elapsed_secs: 2,
+                ..
+            }
+        ));
+        assert!(rt.overlays.power_overlay.scheduled_timer().is_none());
+        assert!(rt.overlays.power_error.is_some());
+        assert!(mock.recorded().is_empty());
+    }
+
+    #[test]
+    fn disabled_features_drop_timers_state_and_pending_frame_work() {
+        let mut rt = simulated();
+        let vp = ResponsiveMetrics::for_viewport(1920, 1080, 96);
+        let mock = MockPowerBackend::new();
+        rt.overlays.power_overlay = PowerOverlayController::with_backend(Box::new(mock.clone()));
+        assert!(!rt.vaults.clipboard.enabled);
+        let schedule = PowerAction::ScheduleSleepMinutes(30);
+        assert!(rt.confirmed_power_action(schedule).is_handled());
+        set(&mut rt, FeatureId::F21PowerOverlay, false);
+        assert!(rt.overlays.power_overlay.scheduled_timer().is_none());
+        assert!(!rt.confirmed_power_action(PowerAction::Sleep).is_handled());
+        assert!(mock.recorded().is_empty());
+        assert!(rt
+            .dispatch(&SuiteAction::SetKeepAwake {
+                minutes: None,
+                presentation: true
+            })
+            .is_handled());
+        set(&mut rt, FeatureId::F22KeepAwake, false);
+        assert!(!rt.overlays.caffeine.is_awake());
+        assert!(!rt.config.presentation_mode);
+        set(&mut rt, FeatureId::F06DynamicPill, false);
+        rt.bus.publish(SuiteEvent::PrivacyStateChanged {
+            mic_active: true,
+            cam_active: true,
+            app_name: None,
+        });
+        rt.tick_background(0, vp);
+        assert!(!rt.overlays.live_activity.privacy_snapshot().any_active());
+        set(&mut rt, FeatureId::F50PrismCompanion, true);
+        assert!(rt
+            .dispatch(&SuiteAction::TriggerPrismCelebration)
+            .is_handled());
+        let summary = rt.tick_background(42, vp);
+        assert!(summary.dirty.contains(DirtyFlags::DOCK));
+        assert!(!rt.bus.is_wake_pending());
+        assert!(rt.dock_overlay_snapshot(vp).prism_companion.is_some());
+        rt.set_motion_allowed(false);
+        rt.tick_background(84, vp);
+        assert!(rt.dock_overlay_snapshot(vp).prism_companion.is_none());
+        assert!(rt.overlays.prism_pet.particles().is_empty());
+        assert!(!rt
+            .dispatch(&SuiteAction::TriggerPrismCelebration)
+            .is_handled());
+    }
 }

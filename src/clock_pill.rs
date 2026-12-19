@@ -17,7 +17,7 @@ impl ClockPill {
         Ok(Self {
             base,
             clock,
-            width: layout.date.w,
+            width: 204.,
         })
     }
     pub fn paint(&self, scene: &Scene, s: &State) -> Result<()> {
@@ -32,7 +32,8 @@ impl ClockPill {
         if width == self.width && duration > 0 {
             return Ok(());
         }
-        let hide = width < to.w;
+        // The compact Orbit wing clips the weekday but retains the time.
+        let hide = width < 144.;
         self.width = width;
         let label = xyz(if hide { -22. } else { 0. }, 0., 0.);
         let opacity = if hide { 0. } else { 1. };

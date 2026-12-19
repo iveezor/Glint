@@ -189,7 +189,7 @@ impl Host {
         reflow: bool,
         avoid: bool,
     ) {
-        let mut ids: Vec<usize> = (0..24)
+        let mut ids: Vec<usize> = (0..crate::widgets::TOTAL_IDS)
             .filter(|&i| enabled & (1 << i) != 0)
             .take(6)
             .collect();
@@ -203,7 +203,7 @@ impl Host {
         if !self.loaded && !s.demo {
             self.loaded = true;
             self.anchors = serde_json::from_str(&shell::load(FILE).join("\n")).unwrap_or_default();
-            self.anchors.retain(|&id, _| id < 24);
+            self.anchors.retain(|&id, _| id < crate::widgets::TOTAL_IDS);
         }
         let fallback;
         let monitors = if s.quick.monitors.is_empty() {

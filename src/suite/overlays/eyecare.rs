@@ -287,7 +287,11 @@ impl EyeCareController {
     }
 
     pub fn set_enabled(&mut self, enabled: bool) {
+        if self.enabled == enabled {
+            return;
+        }
         self.enabled = enabled;
+        self.snooze_total_ms = 0;
         self.elapsed_work_ms = 0;
         self.phase_elapsed_ms = 0;
         self.phase = if enabled {
@@ -349,6 +353,7 @@ impl EyeCareController {
             return false;
         }
         self.phase_elapsed_ms = 0;
+        self.snooze_total_ms = 0;
         self.phase = EyeCarePhase::Countdown {
             remaining_secs: self.config.countdown_secs,
         };
@@ -363,23 +368,26 @@ impl EyeCareController {
             return &self.phase;
         }
 
-        // 1. Strict Auto-Yield: never interrupt games, calls, or presentations.
         if let Some(reason) = ctx.yield_reason() {
-            if matches!(
-                self.phase,
-                EyeCarePhase::Countdown { .. } | EyeCarePhase::BreakVignette { .. }
-            ) {
+            // A snooze pauses across a call. Restart an interrupted warning from
+            // the work phase rather than showing a half-finished break.
+            if self.snooze_total_ms == 0 {
                 self.phase_elapsed_ms = 0;
             }
             self.phase = EyeCarePhase::Yielded { reason };
             return &self.phase;
         }
 
-        // Resuming from Yielded returns smoothly to Working (preserving progress).
-        if matches!(self.phase, EyeCarePhase::Yielded { .. }) {
-            self.phase = EyeCarePhase::Working {
-                elapsed_secs: (self.elapsed_work_ms / 1_000) as u32,
-                interval_secs: self.config.work_interval_secs,
+        let resumed = matches!(self.phase, EyeCarePhase::Yielded { .. });
+        let dt_ms = if resumed { 0 } else { dt_ms };
+        if resumed {
+            self.phase = if self.snooze_total_ms != 0 {
+                EyeCarePhase::Snoozed { remaining_secs: 0 }
+            } else {
+                EyeCarePhase::Working {
+                    elapsed_secs: (self.elapsed_work_ms / 1_000) as u32,
+                    interval_secs: self.config.work_interval_secs,
+                }
             };
         }
 
@@ -400,91 +408,71 @@ impl EyeCareController {
             return &self.phase;
         }
 
-        // 3. Advance active phase cleanly.
-        match self.phase {
-            EyeCarePhase::Disabled | EyeCarePhase::Yielded { .. } => {}
-            EyeCarePhase::Working { .. } => {
-                self.elapsed_work_ms = self.elapsed_work_ms.saturating_add(dt_ms);
-                let target_ms = u64::from(self.config.work_interval_secs) * 1_000;
-                if self.elapsed_work_ms >= target_ms {
-                    self.phase_elapsed_ms = 0;
-                    self.phase = EyeCarePhase::Countdown {
-                        remaining_secs: self.config.countdown_secs,
-                    };
-                } else {
-                    self.phase = EyeCarePhase::Working {
-                        elapsed_secs: (self.elapsed_work_ms / 1_000) as u32,
-                        interval_secs: self.config.work_interval_secs,
-                    };
-                }
-            }
-            EyeCarePhase::Countdown { .. } => {
-                self.phase_elapsed_ms = self.phase_elapsed_ms.saturating_add(dt_ms);
-                let total_ms = u64::from(self.config.countdown_secs) * 1_000;
-                if self.phase_elapsed_ms >= total_ms {
-                    self.phase_elapsed_ms = 0;
-                    let nudge = self.next_posture_nudge();
-                    self.phase = EyeCarePhase::BreakVignette {
-                        remaining_secs: self.config.break_duration_secs,
-                        total_secs: self.config.break_duration_secs,
-                        breath_phase: if ctx.reduce_motion { 0.5 } else { 0.0 },
-                        posture_nudge: nudge,
-                    };
-                } else {
-                    let rem = total_ms
-                        .saturating_sub(self.phase_elapsed_ms)
-                        .div_ceil(1_000) as u32;
-                    self.phase = EyeCarePhase::Countdown {
-                        remaining_secs: rem,
-                    };
-                }
-            }
-            EyeCarePhase::BreakVignette {
-                ref posture_nudge, ..
-            } => {
-                let nudge = posture_nudge.clone();
-                self.phase_elapsed_ms = self.phase_elapsed_ms.saturating_add(dt_ms);
-                let total_ms = u64::from(self.config.break_duration_secs) * 1_000;
-                if self.phase_elapsed_ms >= total_ms {
-                    self.completed_breaks = self.completed_breaks.saturating_add(1);
-                    self.reset_to_working();
-                } else {
-                    let rem = total_ms
-                        .saturating_sub(self.phase_elapsed_ms)
-                        .div_ceil(1_000) as u32;
-                    // Calm 5-second inhale/exhale breathing cycle (0.2 Hz sinusoid).
-                    let breath_phase = if ctx.reduce_motion {
-                        0.5
-                    } else {
-                        let t_secs = self.phase_elapsed_ms as f32 / 1_000.0;
-                        0.5 - 0.5 * (t_secs * std::f32::consts::TAU / 5.0).cos()
-                    };
-                    self.phase = EyeCarePhase::BreakVignette {
-                        remaining_secs: rem,
-                        total_secs: self.config.break_duration_secs,
-                        breath_phase,
-                        posture_nudge: nudge,
-                    };
-                }
+        // A single active-time position carries fractional seconds and overshoot
+        // across phase boundaries, even when polls are several seconds apart.
+        let work = u64::from(self.config.work_interval_secs.max(1)) * 1_000;
+        let warning = u64::from(self.config.countdown_secs.max(1)) * 1_000;
+        let rest = u64::from(self.config.break_duration_secs.max(1)) * 1_000;
+        let cycle = work + warning + rest;
+        let position = match self.phase {
+            EyeCarePhase::Working { .. } => self.elapsed_work_ms.saturating_add(dt_ms),
+            EyeCarePhase::Countdown { .. } => (work + self.phase_elapsed_ms).saturating_add(dt_ms),
+            EyeCarePhase::BreakVignette { .. } => {
+                (work + warning + self.phase_elapsed_ms).saturating_add(dt_ms)
             }
             EyeCarePhase::Snoozed { .. } => {
                 self.phase_elapsed_ms = self.phase_elapsed_ms.saturating_add(dt_ms);
-                if self.phase_elapsed_ms >= self.snooze_total_ms {
-                    self.phase_elapsed_ms = 0;
-                    self.phase = EyeCarePhase::Countdown {
-                        remaining_secs: self.config.countdown_secs,
-                    };
-                } else {
-                    let rem = self
-                        .snooze_total_ms
-                        .saturating_sub(self.phase_elapsed_ms)
-                        .div_ceil(1_000) as u32;
+                if self.phase_elapsed_ms < self.snooze_total_ms {
                     self.phase = EyeCarePhase::Snoozed {
-                        remaining_secs: rem,
+                        remaining_secs: (self.snooze_total_ms - self.phase_elapsed_ms)
+                            .div_ceil(1_000) as u32,
                     };
+                    return &self.phase;
                 }
+                let extra = self.phase_elapsed_ms - self.snooze_total_ms;
+                self.snooze_total_ms = 0;
+                work.saturating_add(extra)
             }
-        }
+            _ => return &self.phase,
+        };
+        let cycles = position / cycle;
+        self.completed_breaks = self
+            .completed_breaks
+            .saturating_add(cycles.min(u32::MAX as u64) as u32);
+        let offset = position % cycle;
+        self.elapsed_work_ms = offset.min(work);
+        self.phase = if offset < work {
+            self.phase_elapsed_ms = 0;
+            EyeCarePhase::Working {
+                elapsed_secs: (offset / 1_000) as u32,
+                interval_secs: self.config.work_interval_secs,
+            }
+        } else if offset < work + warning {
+            self.phase_elapsed_ms = offset - work;
+            EyeCarePhase::Countdown {
+                remaining_secs: (warning - self.phase_elapsed_ms).div_ceil(1_000) as u32,
+            }
+        } else {
+            self.phase_elapsed_ms = offset - work - warning;
+            let posture_nudge = match &self.phase {
+                EyeCarePhase::BreakVignette { posture_nudge, .. } if cycles == 0 => {
+                    posture_nudge.clone()
+                }
+                _ => self.next_posture_nudge(),
+            };
+            let breath_phase = if ctx.reduce_motion {
+                0.5
+            } else {
+                let t_secs = self.phase_elapsed_ms as f32 / 1_000.0;
+                0.5 - 0.5 * (t_secs * std::f32::consts::TAU / 5.0).cos()
+            };
+            EyeCarePhase::BreakVignette {
+                remaining_secs: (rest - self.phase_elapsed_ms).div_ceil(1_000) as u32,
+                total_secs: self.config.break_duration_secs,
+                breath_phase,
+                posture_nudge,
+            }
+        };
         &self.phase
     }
 
@@ -497,13 +485,26 @@ impl EyeCareController {
                 Some(LiveActivityFrame {
                     id: "eyecare-countdown".into(),
                     title: format!("Rest eyes in {remaining_secs}s"),
-                    subtitle: Some("Skip or +5m · 20-20-20 Eye-Care".into()),
+                    subtitle: Some("Skip or snooze in Eye Care".into()),
                     progress: Some(progress),
                     accent_argb: Some(EYECARE_HALO_GLACIER),
-                    priority: 70,
-                    expires_in_secs: Some(*remaining_secs + 2),
+                    priority: 98,
+                    expires_in_secs: Some(remaining_secs.saturating_add(2)),
                 })
             }
+            EyeCarePhase::BreakVignette {
+                remaining_secs,
+                posture_nudge,
+                ..
+            } => Some(LiveActivityFrame {
+                id: "eyecare-countdown".into(),
+                title: self.vignette_caption()?,
+                subtitle: Some(posture_nudge.clone()),
+                progress: None,
+                accent_argb: Some(EYECARE_HALO_GLACIER),
+                priority: 98,
+                expires_in_secs: Some(remaining_secs.saturating_add(2)),
+            }),
             _ => None,
         }
     }
@@ -519,6 +520,7 @@ impl EyeCareController {
     }
 
     fn reset_to_working(&mut self) {
+        self.snooze_total_ms = 0;
         self.elapsed_work_ms = 0;
         self.phase_elapsed_ms = 0;
         self.phase = EyeCarePhase::Working {
@@ -643,6 +645,40 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn sparse_and_dense_ticks_agree_across_boundaries_and_yield_pauses_snooze() {
+        let mut sparse = EyeCareController::default();
+        let mut dense = EyeCareController::default();
+        let normal = EyeCareYieldContext::default();
+        sparse.set_enabled(true);
+        dense.set_enabled(true);
+        sparse.tick(1_213_250, normal);
+        for _ in 0..4853 {
+            dense.tick(250, normal);
+        }
+        assert_eq!(sparse.phase(), dense.phase());
+        assert!(sparse.pill_countdown_frame().unwrap().title.contains("17s"));
+        sparse.snooze(1);
+        sparse.tick(12_000, normal);
+        sparse.tick(
+            50_000,
+            EyeCareYieldContext {
+                gaming_yielding: true,
+                ..normal
+            },
+        );
+        sparse.tick(75_000, normal);
+        assert_eq!(
+            *sparse.phase(),
+            EyeCarePhase::Snoozed { remaining_secs: 48 }
+        );
+        sparse.tick(49_000, normal);
+        assert_eq!(
+            *sparse.phase(),
+            EyeCarePhase::Countdown { remaining_secs: 9 }
+        );
     }
 
     #[test]

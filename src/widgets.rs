@@ -7,12 +7,15 @@ pub const WIDTH: f32 = 460.;
 pub const HEIGHT: f32 = 544.;
 const GROUPS: [&str; 6] = ["Time", "Dates", "Tasks", "Audio", "System", "Devices"];
 const COUNT: usize = widget_art::NAMES.len();
+pub(crate) const TOTAL_IDS: usize = COUNT + 6;
+pub(crate) const CORE_MASK: u32 = (1 << COUNT) - 1;
 const LIMIT: u32 = 6;
 const DRIVE: u32 = 1 << 19;
 const DEVICES: u32 = (7 << 13) | (3 << 20);
 
 pub struct Prefs {
-    enabled: u32,
+    pub(crate) enabled: u32,
+    pub(crate) studio: Vec<widget_art::StudioCard>,
     pub tab: usize,
     message: &'static str,
     pub disk: Option<(u64, u64)>,
@@ -34,6 +37,7 @@ impl Prefs {
         };
         Self {
             enabled,
+            studio: Vec::new(),
             tab: 0,
             message: "",
             disk: None,
@@ -255,14 +259,15 @@ impl App {
         let old = self.s.widgets.enabled;
         let next = old ^ (1 << id);
         let adding = next & (1 << id) != 0;
-        self.s.widgets.message = if !valid(next) {
+        self.s.widgets.message = if next.count_ones() > LIMIT {
             "Remove a widget before adding another."
         } else {
             self.widgets.sync(self.v.hwnd, &self.v.scene, &self.s, next);
             if adding && self.widgets.visible() & (1 << id) == 0 {
                 self.widgets.sync(self.v.hwnd, &self.v.scene, &self.s, old);
                 "Couldn’t place this widget. Try freeing some space."
-            } else if !self.s.demo && !shell::save("widgets.txt", &[next.to_string()]) {
+            } else if !self.s.demo && !shell::save("widgets.txt", &[(next & CORE_MASK).to_string()])
+            {
                 self.widgets.sync(self.v.hwnd, &self.v.scene, &self.s, old);
                 "Couldn’t save this change."
             } else {
@@ -340,7 +345,17 @@ impl App {
             self.reflow_widgets();
             return Ok(());
         }
-        if self.hidden || id >= COUNT || self.widgets.visible() & (1 << id) == 0 {
+        if self.hidden || id >= TOTAL_IDS || self.widgets.visible() & (1 << id) == 0 {
+            return Ok(());
+        }
+        if id >= COUNT {
+            if let Err(e) = crate::actions::productivity::studio_click(
+                self,
+                id - COUNT,
+                msg == widget_host::REMOVE,
+            ) {
+                return self.note(&e);
+            }
             return Ok(());
         }
         if msg == widget_host::REMOVE {

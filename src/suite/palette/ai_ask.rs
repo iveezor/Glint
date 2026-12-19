@@ -190,6 +190,28 @@ impl Drop for CredGuard {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct WinCredSecretStore;
 
+// Generic credentials entered via Credential Manager use UTF-16LE. Glint's
+// own CredWriteW backend uses UTF-8. Reject embedded controls in either form.
+fn decode_secret(bytes: &[u8]) -> Result<String, String> {
+    let key = if bytes.contains(&0) && bytes.len().is_multiple_of(2) {
+        let units: Vec<_> = bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .copied()
+            .map(u16::from_le_bytes)
+            .collect();
+        String::from_utf16(&units).map_err(|_| "Invalid credential encoding")?
+    } else {
+        String::from_utf8(bytes.to_vec()).map_err(|_| "Invalid credential encoding")?
+    };
+    let key = key.trim_end_matches('\0');
+    if key.chars().any(char::is_control) {
+        return Err("Invalid control character in API key".into());
+    }
+    Ok(key.to_owned())
+}
+
 impl SecretStore for WinCredSecretStore {
     fn write_secret(&self, target: &str, secret: &str) -> Result<(), String> {
         let clean_target = target.trim();
@@ -257,9 +279,7 @@ impl SecretStore for WinCredSecretStore {
                                 cred.CredentialBlob,
                                 cred.CredentialBlobSize as usize,
                             );
-                            String::from_utf8(slice.to_vec())
-                                .map(Some)
-                                .map_err(|_| "stored credential is not valid UTF-8".to_owned())
+                            decode_secret(slice).map(Some)
                         }
                     };
                 }
@@ -467,7 +487,7 @@ pub enum StreamEvent {
 /// Stateful incremental SSE (`data: ...`) & Ollama NDJSON line parser handling split TCP reads.
 pub struct SseStreamParser {
     provider: AiProvider,
-    pending: String,
+    pending: Vec<u8>,
     finished: bool,
 }
 
@@ -475,7 +495,7 @@ impl SseStreamParser {
     pub fn new(provider: AiProvider) -> Self {
         Self {
             provider,
-            pending: String::new(),
+            pending: Vec::new(),
             finished: false,
         }
     }
@@ -484,11 +504,13 @@ impl SseStreamParser {
         if self.finished {
             return Vec::new();
         }
-        self.pending.push_str(&String::from_utf8_lossy(bytes));
+        // A TCP boundary can split a UTF-8 scalar. Decode complete lines only.
+        self.pending.extend_from_slice(bytes);
         let mut events = Vec::new();
-        while let Some(nl) = self.pending.find('\n') {
-            let line = self.pending[..nl].trim_end_matches('\r').to_owned();
-            self.pending.drain(..=nl);
+        let mut offset = 0;
+        while let Some(nl) = self.pending[offset..].iter().position(|&c| c == b'\n') {
+            let line = String::from_utf8_lossy(&self.pending[offset..offset + nl]);
+            offset += nl + 1;
             if let Some(ev) = self.parse_line(&line) {
                 let is_done = matches!(ev, StreamEvent::Done);
                 events.push(ev);
@@ -498,6 +520,7 @@ impl SseStreamParser {
                 }
             }
         }
+        self.pending.drain(..offset);
         events
     }
 
@@ -506,8 +529,7 @@ impl SseStreamParser {
             return Vec::new();
         }
         let mut events = Vec::new();
-        let rem = self.pending.trim().to_owned();
-        self.pending.clear();
+        let rem = String::from_utf8_lossy(&std::mem::take(&mut self.pending)).into_owned();
         if !rem.is_empty() {
             if let Some(ev) = self.parse_line(&rem) {
                 events.push(ev);
@@ -614,14 +636,29 @@ impl Drop for HttpHandle {
 
 /// Native WinHTTP SSE streaming client delivering token deltas to `on_event`.
 /// Return `false` from `on_event` to cancel the stream immediately.
-pub fn stream_chat_winhttp<F>(spec: &AiRequestSpec, mut on_event: F) -> Result<String, String>
+pub fn stream_chat_winhttp<F>(spec: &AiRequestSpec, on_event: F) -> Result<String, String>
 where
     F: FnMut(&StreamEvent) -> bool,
 {
+    stream_cancellable(spec, || false, on_event)
+}
+
+pub(crate) fn stream_cancellable(
+    spec: &AiRequestSpec,
+    stopped: impl Fn() -> bool,
+    mut on_event: impl FnMut(&StreamEvent) -> bool,
+) -> Result<String, String> {
+    if stopped() {
+        return Err("Cancelled".into());
+    }
     unsafe {
         let session = HttpHandle::open(WinHttpOpen(
             w!("GlintAiAsk/1.0"),
-            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+            if spec.provider == AiProvider::Ollama {
+                WINHTTP_ACCESS_TYPE_NO_PROXY
+            } else {
+                WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY
+            },
             PCWSTR::null(),
             PCWSTR::null(),
             0,
@@ -660,12 +697,14 @@ where
         ))
         .ok_or_else(|| "WinHttpOpenRequest failed".to_owned())?;
 
-        let disable = WINHTTP_DISABLE_COOKIES | WINHTTP_DISABLE_AUTHENTICATION;
-        let _ = WinHttpSetOption(
+        let disable =
+            WINHTTP_DISABLE_COOKIES | WINHTTP_DISABLE_AUTHENTICATION | WINHTTP_DISABLE_REDIRECTS;
+        WinHttpSetOption(
             Some(req.0),
             WINHTTP_OPTION_DISABLE_FEATURE,
             Some(&disable.to_ne_bytes()),
-        );
+        )
+        .map_err(|e| format!("WinHttpSetOption: {e}"))?;
 
         let mut header_block = String::new();
         for (k, v) in &spec.headers {
@@ -685,6 +724,9 @@ where
         }
 
         let body_bytes = spec.body_json.as_bytes();
+        if stopped() {
+            return Err("Cancelled".into());
+        }
         WinHttpSendRequest(
             req.0,
             None,
@@ -718,8 +760,11 @@ where
         let mut parser = SseStreamParser::new(spec.provider);
         let mut full_text = String::new();
         let mut chunk = [0u8; 4096];
-        let mut cancelled = false;
+        let mut received = 0usize;
         loop {
+            if stopped() {
+                return Err("Cancelled".into());
+            }
             let mut read = 0u32;
             WinHttpReadData(
                 req.0,
@@ -731,26 +776,32 @@ where
             if read == 0 {
                 break;
             }
+            received += read as usize;
+            if received > 4 * 1024 * 1024 {
+                return Err("Response exceeds the stream limit".into());
+            }
             for ev in parser.push_bytes(&chunk[..read as usize]) {
                 if let StreamEvent::Delta(d) = &ev {
                     full_text.push_str(d);
                 }
-                if !on_event(&ev) {
-                    cancelled = true;
-                    break;
+                if stopped() || !on_event(&ev) {
+                    return Err("Stream stopped".into());
                 }
             }
-            if cancelled {
+            if parser.finished {
                 break;
             }
         }
-        if !cancelled {
-            for ev in parser.finish() {
-                if let StreamEvent::Delta(d) = &ev {
-                    full_text.push_str(d);
-                }
-                let _ = on_event(&ev);
+        for ev in parser.finish() {
+            if let StreamEvent::Delta(d) = &ev {
+                full_text.push_str(d);
             }
+            if stopped() || !on_event(&ev) {
+                return Err("Stream stopped".into());
+            }
+        }
+        if full_text.trim().is_empty() {
+            return Err("The provider returned no answer".into());
         }
         Ok(full_text)
     }
@@ -851,6 +902,10 @@ impl AiAskController {
         if !enabled {
             self.popover_open = false;
             self.streaming = false;
+            self.last_prompt.clear();
+            self.last_selection = None;
+            self.streamed_response.clear();
+            self.last_error = None;
         }
     }
 
@@ -939,6 +994,24 @@ mod tests {
     use super::*;
     use std::sync::Mutex;
 
+    #[test]
+    fn credential_formats_and_fragmented_unicode() {
+        let bytes: Vec<u8> = "sk-test"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        assert_eq!(decode_secret(&bytes).unwrap(), "sk-test");
+        assert_eq!(decode_secret(b"sk-test").unwrap(), "sk-test");
+        assert!(decode_secret(b"key\r\nHeader").is_err());
+        let mut p = SseStreamParser::new(AiProvider::Ollama);
+        let events: Vec<_> = "{\"message\":{\"content\":\"☕🥐\"}}\n"
+            .as_bytes()
+            .chunks(1)
+            .flat_map(|b| p.push_bytes(b))
+            .collect();
+        assert_eq!(events, vec![StreamEvent::Delta("☕🥐".into())]);
+    }
+
     #[derive(Default)]
     struct MockSecretStore {
         entries: Mutex<std::collections::HashMap<String, String>>,
@@ -958,6 +1031,28 @@ mod tests {
         fn delete_secret(&self, target: &str) -> Result<bool, String> {
             Ok(self.entries.lock().unwrap().remove(target).is_some())
         }
+    }
+
+    #[test]
+    fn cancelled_mock_request_stops_before_transport() {
+        let store = MockSecretStore::default();
+        let mut ctrl = AiAskController::new();
+        ctrl.set_enabled(true);
+        let spec = ctrl
+            .prepare_ask(
+                &store,
+                AiQuickAction::AskFreeform,
+                "summarize",
+                Some("pasted selection"),
+            )
+            .unwrap();
+        assert!(spec.body_json.contains("pasted selection"));
+        assert_eq!(
+            stream_cancellable(&spec, || true, |_| panic!("unexpected event")),
+            Err("Cancelled".into())
+        );
+        ctrl.set_enabled(false);
+        assert!(ctrl.last_selection.is_none() && ctrl.last_prompt.is_empty());
     }
 
     #[test]

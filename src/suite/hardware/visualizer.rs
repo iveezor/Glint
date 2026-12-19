@@ -15,7 +15,10 @@
 
 use crate::{
     paint::{b, Box2},
-    suite::hardware::audio_studio::ComGuard,
+    suite::{
+        bus::{DirtyFlags, SuiteBus},
+        hardware::audio_studio::ComGuard,
+    },
     theme_studio::ResponsiveMetrics,
 };
 use serde::{Deserialize, Serialize};
@@ -26,7 +29,7 @@ use std::{
         Arc, RwLock,
     },
     thread::{self, JoinHandle},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use windows::{
     core::GUID,
@@ -447,12 +450,20 @@ struct LoopbackWorker {
 }
 
 impl LoopbackWorker {
-    fn start(shared: Arc<RwLock<SpectrumFrame>>) -> Option<Self> {
+    fn start(shared: Arc<RwLock<SpectrumFrame>>, bus: Option<SuiteBus>) -> Option<Self> {
         let stop = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&stop);
         let join = thread::Builder::new()
             .name("glint-wasapi-loopback-fft".into())
-            .spawn(move || loopback_capture_loop(&flag, &shared))
+            .spawn(move || {
+                loopback_capture_loop(&flag, &shared, bus.as_ref());
+                if let Ok(mut frame) = shared.write() {
+                    *frame = SpectrumFrame::default();
+                }
+                if let Some(bus) = bus {
+                    bus.mark_dirty(DirtyFlags::CENTER_PILL);
+                }
+            })
             .ok()?;
         Some(Self {
             stop,
@@ -470,7 +481,11 @@ impl Drop for LoopbackWorker {
     }
 }
 
-fn loopback_capture_loop(stop: &AtomicBool, shared: &Arc<RwLock<SpectrumFrame>>) {
+fn loopback_capture_loop(
+    stop: &AtomicBool,
+    shared: &Arc<RwLock<SpectrumFrame>>,
+    bus: Option<&SuiteBus>,
+) {
     let _com = ComGuard::enter();
     let fft = Fft256Engine::new();
     let mut smoother = SpectrumSmoother::default();
@@ -521,10 +536,32 @@ fn loopback_capture_loop(stop: &AtomicBool, shared: &Arc<RwLock<SpectrumFrame>>)
             return;
         }
 
+        let mut last_paint = Instant::now();
+        let mut last_frame = SpectrumFrame::default();
+        let mut last_device_check = Instant::now();
+        let endpoint_id = |dev: &windows::Win32::Media::Audio::IMMDevice| {
+            let id = dev.GetId().ok()?;
+            let name = id.to_string().ok();
+            CoTaskMemFree(Some(id.0.cast()));
+            name
+        };
+        let initial = endpoint_id(&device);
         while !stop.load(Ordering::Acquire) {
+            if last_device_check.elapsed() >= Duration::from_secs(2) {
+                last_device_check = Instant::now();
+                let current = enumerator
+                    .GetDefaultAudioEndpoint(eRender, eMultimedia)
+                    .ok()
+                    .and_then(|d| endpoint_id(&d));
+                if current != initial {
+                    break;
+                }
+            }
             let mut got_audio = false;
             loop {
-                let packet_len = capture.GetNextPacketSize().unwrap_or(0);
+                let Ok(packet_len) = capture.GetNextPacketSize() else {
+                    return;
+                };
                 if packet_len == 0 {
                     break;
                 }
@@ -535,7 +572,7 @@ fn loopback_capture_loop(stop: &AtomicBool, shared: &Arc<RwLock<SpectrumFrame>>)
                     .GetBuffer(&mut data_ptr, &mut num_frames, &mut flags, None, None)
                     .is_err()
                 {
-                    break;
+                    return;
                 }
                 let frames = num_frames as usize;
                 let silent =
@@ -568,7 +605,9 @@ fn loopback_capture_loop(stop: &AtomicBool, shared: &Arc<RwLock<SpectrumFrame>>)
                     }
                     got_audio = true;
                 }
-                let _ = capture.ReleaseBuffer(num_frames);
+                if capture.ReleaseBuffer(num_frames).is_err() {
+                    return;
+                }
             }
 
             let next = if got_audio {
@@ -585,6 +624,16 @@ fn loopback_capture_loop(stop: &AtomicBool, shared: &Arc<RwLock<SpectrumFrame>>)
 
             if let Ok(mut guard) = shared.write() {
                 *guard = next;
+            }
+            if let Some(bus) = bus {
+                if next != last_frame
+                    && (next.active || last_frame.active)
+                    && last_paint.elapsed() >= Duration::from_millis(32)
+                {
+                    last_frame = next;
+                    last_paint = Instant::now();
+                    bus.mark_dirty(DirtyFlags::CENTER_PILL);
+                }
             }
             thread::sleep(Duration::from_millis(16)); // ~60fps cadence while playing.
         }
@@ -622,6 +671,8 @@ pub struct VisualizerController {
     palette: VisualizerPalette,
     shared: Arc<RwLock<SpectrumFrame>>,
     worker: Option<LoopbackWorker>,
+    bus: Option<SuiteBus>,
+    retry_after: Option<Instant>,
     fft: Fft256Engine,
     smoother: SpectrumSmoother,
 }
@@ -642,6 +693,8 @@ impl VisualizerController {
             palette: VisualizerPalette::default(),
             shared: Arc::new(RwLock::new(SpectrumFrame::default())),
             worker: None,
+            bus: None,
+            retry_after: None,
             fft: Fft256Engine::new(),
             smoother: SpectrumSmoother::default(),
         }
@@ -652,7 +705,38 @@ impl VisualizerController {
     }
 
     pub fn is_running(&self) -> bool {
-        self.worker.is_some()
+        self.worker
+            .as_ref()
+            .and_then(|w| w.join.as_ref())
+            .is_some_and(|j| !j.is_finished())
+    }
+
+    pub(crate) fn bind_bus(&mut self, bus: &SuiteBus) {
+        if self.bus.is_none() {
+            self.bus = Some(bus.clone());
+        }
+    }
+
+    pub(super) fn update_gates(&mut self, reduce_motion: bool, gaming_yield: bool) {
+        self.set_playback_and_gates(self.media_playing, reduce_motion, gaming_yield);
+    }
+
+    pub(crate) fn status(&self) -> &'static str {
+        if !self.enabled {
+            "Off"
+        } else if self.gaming_yield {
+            "Paused for gaming"
+        } else if self.reduce_motion {
+            "Paused for reduced motion"
+        } else if !self.media_playing {
+            "Waiting for media playback"
+        } else if !self.is_running() {
+            "Loopback unavailable · retrying"
+        } else if self.current_frame().active {
+            "Live output spectrum"
+        } else {
+            "Waiting for audio samples"
+        }
     }
 
     pub fn should_capture(&self) -> bool {
@@ -680,10 +764,19 @@ impl VisualizerController {
     /// states guarantee strictly **0% CPU & 0 background threads**.
     pub fn sync_worker_lifecycle(&mut self) {
         if self.should_capture() {
-            if self.worker.is_none() {
-                self.worker = LoopbackWorker::start(Arc::clone(&self.shared));
+            if self.worker.is_some() && !self.is_running() {
+                self.worker = None;
+                self.retry_after = Some(Instant::now() + Duration::from_secs(2));
+            }
+            if self.worker.is_none() && self.retry_after.is_none_or(|when| Instant::now() >= when) {
+                self.worker = LoopbackWorker::start(Arc::clone(&self.shared), self.bus.clone());
+                self.retry_after = self
+                    .worker
+                    .is_none()
+                    .then(|| Instant::now() + Duration::from_secs(2));
             }
         } else {
+            self.retry_after = None;
             // Drop joins & exits loopback thread cleanly.
             self.worker = None;
             self.smoother.reset();
@@ -813,6 +906,18 @@ mod tests {
             elapsed_us < 100.0,
             "256-point FFT + 16-band analysis exceeded 0.1ms budget: {elapsed_us:.2} µs"
         );
+    }
+
+    #[test]
+    fn playback_intent_survives_a_yield_without_starting_a_test_worker() {
+        let mut ctrl = VisualizerController::new();
+        ctrl.set_playback_and_gates(true, false, true);
+        ctrl.update_gates(false, false);
+        assert!(ctrl.media_playing);
+        ctrl.set_playback_and_gates(false, false, true);
+        ctrl.update_gates(false, false);
+        assert!(!ctrl.media_playing);
+        assert!(!ctrl.is_running());
     }
 
     #[test]

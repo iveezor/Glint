@@ -52,6 +52,23 @@
         <span><strong>Send files to PC</strong><small>Save to Downloads</small></span>
         <svg class="plus"><use href="#plus"/></svg>
       </button>
+      <input id="camera" type="file" accept="image/*" capture="environment" hidden>
+      <button id="photo" class="quiet"><svg><use href="#image"/></svg>Take a photo for Downloads</button>
+      <section id="bridge" hidden>
+        <h2>Clipboard <button class="plain" id="revoke">Turn off</button></h2>
+        <div class="stack clip">
+          <label for="outgoing">Paste text to offer to this PC</label>
+          <textarea id="outgoing" dir="auto" rows="3" maxlength="2048" autocomplete="off" autocorrect="off" spellcheck="false" placeholder="Avoid passwords and login codes"></textarea>
+          <button class="quiet" id="offer-text">Offer text to PC</button>
+          <div id="received-text" hidden>
+            <label for="incoming">From your PC · clears in 60 seconds</label>
+            <textarea id="incoming" dir="auto" rows="3" autocomplete="off" spellcheck="false" readonly></textarea>
+            <button class="quiet" id="copy-text">Copy text</button>
+            <button class="plain" id="dismiss-text">Dismiss</button>
+          </div>
+          <small role="status" id="clipstatus"></small>
+        </div>
+      </section>
       <section id="activity" hidden>
         <h2>In progress <span id="queued"></span></h2><div class="stack" id="active"></div>
       </section>

@@ -1,5 +1,6 @@
 //! On-demand local phone transfer. No listener exists until the user starts
 //! pairing. The window thread only exchanges commands and coalesced snapshots.
+pub(crate) mod clipboard;
 mod files;
 mod network;
 pub mod panel;
@@ -8,6 +9,7 @@ mod server;
 mod transfer;
 mod wire;
 
+pub(crate) use picker::choose_for_pocket;
 use qrcodegen::QrCode;
 use std::{
     io,
@@ -64,6 +66,7 @@ enum Request {
     #[cfg(test)]
     DropConnection,
     Tap(Tap),
+    Text(u32, clipboard::Command),
     Files(Result<Vec<PathBuf>, &'static str>),
 }
 
@@ -86,6 +89,9 @@ struct Snapshot {
     device: &'static str,
     online: bool,
     code: u32,
+    connection: u32,
+    text_enabled: bool,
+    text_offer: Option<clipboard::Offer>,
     progress: Option<Progress>,
     offers: Vec<(u32, String, u64)>,
     received: u32,
@@ -128,16 +134,44 @@ impl Drop for Service {
 #[derive(Default)]
 pub struct Phone {
     view: Snapshot,
+    disabled: bool,
     service: Option<Service>,
     picking: Arc<AtomicBool>,
     adapter: usize,
     offset: usize,
 }
 impl Phone {
+    pub(crate) fn set_enabled(&mut self, enabled: bool) {
+        let disabled = !enabled;
+        if self.disabled != disabled {
+            self.disabled = disabled;
+            self.stop();
+        }
+    }
+    pub(crate) fn status_message(&self) -> &str {
+        &self.view.message
+    }
+    pub(crate) fn offer_pocket_files(&self, paths: Vec<PathBuf>) -> Result<(), String> {
+        if self.connection().is_none() {
+            return Err("Connect and approve your phone first.".into());
+        }
+        if paths.is_empty() || self.view.offers.len() + paths.len() > files::MAX_FILES {
+            return Err("Share 1 to 32 files at a time, including existing offers.".into());
+        }
+        self.service
+            .as_ref()
+            .ok_or("No phone session.")?
+            .tx
+            .send(Request::Files(Ok(paths)))
+            .map_err(|_| "Phone session ended.".to_owned())
+    }
     pub fn widget_transfer(&self) -> Option<(u64, u64)> {
         self.view.progress.as_ref().map(|p| (p.done, p.size))
     }
     pub fn widget_status(&self) -> &'static str {
+        if self.disabled {
+            return "Phone off";
+        }
         match self.view.stage {
             Stage::Idle => "Link phone",
             Stage::Starting => "Starting",
@@ -158,6 +192,9 @@ impl Phone {
         self.picking.load(Ordering::Acquire)
     }
     pub fn stop(&mut self) {
+        if let Some(offer) = &self.view.text_offer {
+            offer.withdraw();
+        }
         self.service.take();
         self.view = Snapshot::default();
         self.offset = 0;
@@ -215,6 +252,10 @@ impl Phone {
     pub fn tap(&mut self, hwnd: HWND, action: Tap, demo: bool) {
         if demo {
             self.view.message = "Use the installed dock to pair a phone.".into();
+            return;
+        }
+        if self.disabled && action != Tap::Stop {
+            self.view.message = "Enable Phone Bridge in Studio first.".into();
             return;
         }
         match action {

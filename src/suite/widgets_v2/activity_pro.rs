@@ -592,10 +592,39 @@ pub fn set_process_eco_mode_live(pid: u32, exe_name: &str, enabled: bool) -> Res
             "refused to throttle protected system/Glint process PID {pid} ({exe_name})"
         ));
     }
-    let raw = unsafe { OpenProcess(PROCESS_SET_INFORMATION, false, pid) }
-        .map_err(|e| format!("OpenProcess(PROCESS_SET_INFORMATION) failed for PID {pid}: {e}"))?;
+    let raw = unsafe {
+        OpenProcess(
+            PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION,
+            false,
+            pid,
+        )
+    }
+    .map_err(|e| format!("OpenProcess(PROCESS_SET_INFORMATION) failed for PID {pid}: {e}"))?;
     let guard =
         WinHandle::from_raw(raw).ok_or_else(|| format!("invalid process handle for PID {pid}"))?;
+    // PIDs can be reused while a confirmation is on screen. Resolve the
+    // executable on the same handle on which throttling will be applied.
+    let mut buf = [0u16; 1024];
+    let mut len = buf.len() as u32;
+    unsafe {
+        QueryFullProcessImageNameW(
+            guard.raw(),
+            PROCESS_NAME_WIN32,
+            PWSTR(buf.as_mut_ptr()),
+            &mut len,
+        )
+    }
+    .map_err(|e| format!("Cannot verify PID {pid}: {e}"))?;
+    let path = String::from_utf16_lossy(&buf[..len as usize]);
+    let current = path.rsplit('\u{5c}').next().unwrap_or_default();
+    if current.is_empty()
+        || !exe_name.eq_ignore_ascii_case(current)
+        || is_protected_process(pid, current)
+    {
+        return Err(format!(
+            "PID {pid} changed. Refresh Activity and try again."
+        ));
+    }
     apply_power_throttling_on_handle(guard.raw(), enabled)
 }
 
@@ -869,6 +898,10 @@ impl ActivityMonitorPro {
         } else {
             format!("Disabled Efficiency / Eco Mode for PID {pid}")
         })
+    }
+
+    pub fn eco_pid(&self, pid: u32) -> bool {
+        self.eco_pids.contains(&pid)
     }
 
     fn lookup_exe_name(&self, pid: u32) -> Option<String> {

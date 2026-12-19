@@ -602,6 +602,9 @@ pub struct StackDotIndicator {
 /// Up to 3 widgets stacked inside a single desktop slot footprint, cycling smoothly.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct WidgetStack {
+    /// The presence of a preset in a profile does not opt it into desktop display.
+    #[serde(default)]
+    pub pinned: bool,
     pub slot_id: String,
     pub cards: Vec<WidgetId>,
     pub active_index: usize,
@@ -626,6 +629,7 @@ impl WidgetStack {
             size_class,
             smart_rotate: false,
             grid_cell: None,
+            pinned: false,
             scroll_offset: 0.0,
         }
     }
@@ -659,6 +663,7 @@ impl WidgetStack {
             size_class,
             smart_rotate: true,
             grid_cell: None,
+            pinned: false,
             scroll_offset: 0.0,
         })
     }
@@ -1085,6 +1090,28 @@ impl WidgetEngine2 {
             self.dim_states.remove(slot_id);
         }
         removed
+    }
+
+    pub fn pin_stack(&mut self, index: usize, pinned: bool) -> Result<(), String> {
+        let stack = self
+            .profiles
+            .get_mut(&self.active_profile)
+            .and_then(|set| set.stacks.get_mut(index))
+            .ok_or("Widget stack changed")?;
+        stack.pinned = pinned;
+        Ok(())
+    }
+
+    pub fn forget_community_card(&mut self, id: &str) {
+        for set in self.profiles.values_mut() {
+            set.stacks.retain_mut(|stack| {
+                stack
+                    .cards
+                    .retain(|w| !matches!(w,WidgetId::Community(name) if name==id));
+                stack.active_index = stack.active_index.min(stack.cards.len().saturating_sub(1));
+                !stack.cards.is_empty()
+            });
+        }
     }
 
     /// Stacks a second or third widget into an existing slot (`MAX_STACK_CARDS = 3`).

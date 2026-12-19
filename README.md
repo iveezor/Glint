@@ -2,6 +2,8 @@
 
 A native Rust dock and launcher for Windows 11. Search your apps, switch windows, check notifications and send files to a phone over your local network.
 
+**Glint 1.0 preview** · [Orbit and the 50 Studio workflows](docs/Orbit.md) are available on this development branch. The image and download below show the published release.
+
 ![Glint’s graphite dock with the clock, Desktop tools, Quick Settings, media, apps and desktop controls](docs/dock.png)
 
 [**Download for Windows 11 x64**](https://raw.githubusercontent.com/iveezor/Glint/glint-updates/Glint-Windows11-x64.msi) · [Watch the 25-second demo](https://github.com/iveezor/Glint/releases/download/v0.11.1/Glint-Steady.mp4) · [User guide](docs/Guide.md) · [Design and performance](docs/Design-and-performance.md) · [Windows checks](https://github.com/iveezor/Glint/actions/workflows/windows.yml)

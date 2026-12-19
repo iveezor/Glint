@@ -8,7 +8,7 @@
 //!   (`CLSID {870af99c-171d-4f9e-af0d-e63df40c2bc9}`, `IID {f8679f50-850a-41cf-9c72-430f290290c8}`)
 //!   with automatic `IPolicyConfigVista` fallback and safe `ms-settings:apps-volume` fallback.
 //! - Per-app session volume, mute, live VU peak metering, and per-app output routing matrix
-//!   (persisted cleanly by executable & PID with best-effort WinRT `AudioPolicyConfig` dispatch).
+//!   via Windows AudioPolicyConfig, with session identity and preference readback.
 //! - Global `Ctrl+Shift+M` Hardware Mic Guard toggling `eCapture` mute + live mic peak meter.
 //! - Responsive Nightfall Audio Studio panel layout guaranteed non-overlapping across all 9
 //!   viewport / DPI profiles.
@@ -367,14 +367,7 @@ impl AudioStudioController {
 
         let outputs = enumerate_endpoints_with(&enumerator, EndpointFlow::Render, include_meters);
         let inputs = enumerate_endpoints_with(&enumerator, EndpointFlow::Capture, include_meters);
-        let mut sessions = enumerate_sessions_with(&enumerator, include_meters);
-
-        for sess in &mut sessions {
-            sess.routed_device_id = self
-                .routing
-                .route_for(sess.pid, &sess.process_name)
-                .map(str::to_owned);
-        }
+        let sessions = enumerate_sessions_with(&enumerator, include_meters);
 
         self.default_output_id = outputs
             .iter()
@@ -452,36 +445,28 @@ impl AudioStudioController {
                 detail: "empty audio device id".into(),
             };
         }
-        let res = set_default_endpoint_all_roles(device_id);
-        match res {
-            Ok(()) => {
-                if self.outputs.iter().any(|e| e.id == device_id) {
-                    self.default_output_id = Some(device_id.to_owned());
-                    for e in &mut self.outputs {
-                        let is_sel = e.id == device_id;
-                        e.is_default_multimedia = is_sel;
-                        e.is_default_communications = is_sel;
-                    }
-                } else if self.inputs.iter().any(|e| e.id == device_id) {
-                    self.default_input_id = Some(device_id.to_owned());
-                    for e in &mut self.inputs {
-                        let is_sel = e.id == device_id;
-                        e.is_default_multimedia = is_sel;
-                        e.is_default_communications = is_sel;
-                    }
-                }
-                PolicySwitchResult {
-                    applied_native: true,
-                    used_fallback: false,
-                    fallback_uri: None,
-                    detail: format!("Switched default audio device to {device_id}"),
-                }
+        let res = set_default_endpoint_all_roles(device_id).and_then(|_| {
+            let snapshot = self.refresh_live()?;
+            if snapshot.outputs.iter().chain(&snapshot.inputs).any(|e| {
+                e.id == device_id && e.is_default_multimedia && e.is_default_communications
+            }) {
+                Ok(())
+            } else {
+                Err("Windows did not confirm the default endpoint".into())
             }
+        });
+        match res {
+            Ok(()) => PolicySwitchResult {
+                applied_native: true,
+                used_fallback: false,
+                fallback_uri: None,
+                detail: format!("Switched default audio device to {device_id}"),
+            },
             Err(err) => {
                 self.last_error = Some(err.clone());
                 PolicySwitchResult {
                     applied_native: false,
-                    used_fallback: true,
+                    used_fallback: false,
                     fallback_uri: Some(WINDOWS_APP_VOLUME_URI.into()),
                     detail: format!(
                         "IPolicyConfig fallback ({err}); open {WINDOWS_APP_VOLUME_URI}"
@@ -538,59 +523,26 @@ impl AudioStudioController {
         Ok(())
     }
 
-    /// Routes an application's audio output to a target endpoint device ID.
-    /// Persists the route in the routing matrix and attempts native routing with safe fallback.
+    /// Windows owns the persisted preference. A stale local PID mapping is never
+    /// evidence of the current route and must not be replayed on a different app.
     pub fn route_app_audio(&mut self, pid: u32, device_id: &str) -> PolicySwitchResult {
-        if device_id.trim().is_empty() {
-            return PolicySwitchResult {
-                applied_native: false,
+        let session = self.sessions.iter().find(|s| s.pid == pid).cloned();
+        let result = session
+            .ok_or_else(|| "Refresh audio sessions first".to_owned())
+            .and_then(|session| set_app_output(&session, Some(device_id)));
+        match result {
+            Ok(detail) => PolicySwitchResult {
+                applied_native: true,
                 used_fallback: false,
                 fallback_uri: None,
-                detail: "target output device id is empty".into(),
-            };
-        }
-        let proc_name = self
-            .sessions
-            .iter()
-            .find(|s| s.pid == pid)
-            .map(|s| s.process_name.clone())
-            .or_else(|| query_process_image_name(pid));
-
-        self.routing
-            .set_route(pid, proc_name.as_deref(), device_id.to_owned());
-        let _ = self.routing.save_to(&AppRoutingMatrix::storage_path());
-
-        for s in &mut self.sessions {
-            if s.pid == pid {
-                s.routed_device_id = Some(device_id.to_owned());
-            }
-        }
-
-        // Verify the target endpoint exists on the system if possible.
-        let target_known =
-            self.outputs.iter().any(|e| e.id == device_id) || endpoint_exists(device_id);
-        if !target_known {
-            return PolicySwitchResult {
+                detail,
+            },
+            Err(detail) => PolicySwitchResult {
                 applied_native: false,
-                used_fallback: true,
+                used_fallback: false,
                 fallback_uri: Some(WINDOWS_APP_VOLUME_URI.into()),
-                detail: format!(
-                    "Recorded app route (PID {pid} -> {device_id}); endpoint not active, fallback {WINDOWS_APP_VOLUME_URI}"
-                ),
-            };
-        }
-
-        // Best-effort per-app routing via PolicyConfig / Windows AudioPolicyConfig.
-        // Windows keeps IAudioPolicyConfigFactory undocumented & build-versioned; when native
-        // per-process persistence is rejected on a given build, fall back safely to Windows mixer.
-        PolicySwitchResult {
-            applied_native: false,
-            used_fallback: true,
-            fallback_uri: Some(WINDOWS_APP_VOLUME_URI.into()),
-            detail: format!(
-                "Routed PID {pid} ({}) -> {device_id} (matrix persisted; Windows policy fallback ready)",
-                proc_name.as_deref().unwrap_or("app")
-            ),
+                detail,
+            },
         }
     }
 
@@ -614,11 +566,7 @@ impl AudioStudioController {
                 return state;
             }
         }
-        // Deterministic local fallback if no capture device is plugged in (e.g. headless PC).
-        self.mic_muted = !self.mic_muted;
-        if self.mic_muted {
-            self.mic_peak = 0.0;
-        }
+        // Keep the last confirmed state on errors or disconnects.
         MicGuardState {
             muted: self.mic_muted,
             endpoint_id: self.default_input_id.clone(),
@@ -942,6 +890,43 @@ fn default_endpoint_id(
     }
 }
 
+/// Query session states only. Does not open a recording stream, retrieve app
+/// names or depend on optional privacy activity tracking being enabled.
+pub(crate) fn capture_in_use() -> windows::core::Result<bool> {
+    let _com = ComGuard::enter();
+    let enumerator = create_enumerator()?;
+    unsafe {
+        let inputs = enumerator.EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE)?;
+        for i in 0..inputs.GetCount()? {
+            let manager = inputs
+                .Item(i)?
+                .Activate::<IAudioSessionManager2>(CLSCTX_ALL, None)?;
+            let sessions = manager.GetSessionEnumerator()?;
+            for index in 0..sessions.GetCount()? {
+                if sessions.GetSession(index)?.GetState()? == AudioSessionStateActive {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
+pub(super) fn mic_available(id: &str) -> bool {
+    let _com = ComGuard::enter();
+    let Ok(enumerator) = create_enumerator() else {
+        return false;
+    };
+    let id = HSTRING::from(id);
+    unsafe {
+        enumerator
+            .GetDevice(PCWSTR(id.as_ptr()))
+            .and_then(|dev| dev.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None))
+            .and_then(|vol| vol.GetMute())
+            .is_ok_and(|m| !m.as_bool())
+    }
+}
+
 fn read_device_vu(dev: &IMMDevice) -> VuReading {
     unsafe {
         let Ok(meter) = dev.Activate::<IAudioMeterInformation>(CLSCTX_ALL, None) else {
@@ -980,15 +965,6 @@ fn read_endpoint_vu_by_id(enumerator: &IMMDeviceEnumerator, device_id: &str) -> 
         let dev = enumerator.GetDevice(PCWSTR(wide.as_ptr())).ok()?;
         Some(read_device_vu(&dev))
     }
-}
-
-fn endpoint_exists(device_id: &str) -> bool {
-    let _com = ComGuard::enter();
-    let Ok(enumerator) = create_enumerator() else {
-        return false;
-    };
-    let wide = HSTRING::from(device_id);
-    unsafe { enumerator.GetDevice(PCWSTR(wide.as_ptr())).is_ok() }
 }
 
 fn enumerate_endpoints_with(
@@ -1074,11 +1050,14 @@ fn enumerate_sessions_with(
     enumerator: &IMMDeviceEnumerator,
     include_meters: bool,
 ) -> Vec<AppAudioSession> {
+    unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eMultimedia) }
+        .map(|dev| sessions_on(&dev, include_meters))
+        .unwrap_or_default()
+}
+
+fn sessions_on(dev: &IMMDevice, include_meters: bool) -> Vec<AppAudioSession> {
     let mut out = Vec::new();
     unsafe {
-        let Ok(dev) = enumerator.GetDefaultAudioEndpoint(eRender, eMultimedia) else {
-            return out;
-        };
         let Ok(manager) = dev.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) else {
             return out;
         };
@@ -1144,6 +1123,144 @@ fn enumerate_sessions_with(
             .then_with(|| a.app_name.to_lowercase().cmp(&b.app_name.to_lowercase()))
     });
     out
+}
+
+/// Enumerate all render endpoints so apps remain selectable after a move.
+pub(crate) fn routing_sessions() -> Result<(Vec<AudioEndpointInfo>, Vec<AppAudioSession>), String> {
+    let _com = ComGuard::enter();
+    let enumerator = create_enumerator().map_err(|e| e.to_string())?;
+    let outputs = enumerate_endpoints_with(&enumerator, EndpointFlow::Render, false);
+    let mut sessions = Vec::new();
+    for output in &outputs {
+        let id = HSTRING::from(output.id.as_str());
+        if let Ok(dev) = unsafe { enumerator.GetDevice(PCWSTR(id.as_ptr())) } {
+            for mut session in sessions_on(&dev, false) {
+                if session.pid != 0 && !session.process_name.is_empty() {
+                    session.routed_device_id = Some(output.id.clone());
+                    sessions.push(session);
+                }
+            }
+        }
+    }
+    sessions.sort_by_key(|s| (!s.active, s.app_name.to_lowercase()));
+    Ok((outputs, sessions))
+}
+
+// Windows 11, 21H2+ only. The IID identifies this exact IInspectable vtable.
+// Layout reference: EarTrumpet/Interop/MMDeviceAPI/IAudioPolicyConfigFactoryVariantFor21H2.cs.
+// Fail closed on other builds. Never substitute the system default-device API.
+windows_core::imp::define_interface!(
+    IAudioPolicy,
+    AudioPolicyVtbl,
+    0xab3d4648_e242_459f_b02f_541c70306324
+);
+#[repr(C)]
+pub struct AudioPolicyVtbl {
+    base: windows_core::IInspectable_Vtbl,
+    volume_and_chat: [usize; 19],
+    set: unsafe extern "system" fn(*mut c_void, u32, EDataFlow, ERole, *mut c_void) -> HRESULT,
+    get: unsafe extern "system" fn(*mut c_void, u32, EDataFlow, ERole, *mut HSTRING) -> HRESULT,
+}
+
+fn policy_id(id: Option<&str>) -> String {
+    id.map(|id| format!(r"\\?\SWD#MMDEVAPI#{id}#{{e6327cad-dcec-4949-ae8a-991e976a79d2}}"))
+        .unwrap_or_default()
+}
+
+fn apply_roles(
+    desired: &str,
+    mut read: impl FnMut(ERole) -> Result<String, String>,
+    mut write: impl FnMut(ERole, &str) -> Result<(), String>,
+) -> Result<(), String> {
+    let old = [
+        (eMultimedia, read(eMultimedia)?),
+        (eConsole, read(eConsole)?),
+    ];
+    let mut changed = Vec::new();
+    let result = (|| {
+        for (role, previous) in &old {
+            if !previous.eq_ignore_ascii_case(desired) {
+                write(*role, desired)?;
+                changed.push((*role, previous));
+            }
+        }
+        for (role, _) in &old {
+            if !read(*role)?.eq_ignore_ascii_case(desired) {
+                return Err("Windows did not confirm the app output".to_string());
+            }
+        }
+        Ok(())
+    })();
+    if let Err(err) = result {
+        let mut restored = true;
+        for (role, previous) in changed.into_iter().rev() {
+            restored &= write(role, previous).is_ok()
+                && read(role).is_ok_and(|v| v.eq_ignore_ascii_case(previous));
+        }
+        return Err(if restored {
+            err
+        } else {
+            format!("Check Volume mixer, rollback unconfirmed. {err}")
+        });
+    }
+    Ok(())
+}
+
+pub(crate) fn set_app_output(
+    selected: &AppAudioSession,
+    device: Option<&str>,
+) -> Result<String, String> {
+    use windows::Win32::System::WinRT::RoGetActivationFactory;
+    let _com = ComGuard::enter();
+    let pid = selected.pid;
+    let (outputs, sessions) = routing_sessions()?;
+    if pid == 0
+        || !sessions.iter().any(|s| {
+            s.pid == pid
+                && s.session_id == selected.session_id
+                && s.process_name == selected.process_name
+        })
+        || query_process_image_name(pid).as_deref() != Some(&selected.process_name)
+    {
+        return Err("App session changed. Refresh the list first.".into());
+    }
+    if device.is_some_and(|d| d.is_empty() || !outputs.iter().any(|o| o.id == d)) {
+        return Err("Output disconnected. Choose an active output.".into());
+    }
+    let policy: IAudioPolicy = unsafe {
+        RoGetActivationFactory(&HSTRING::from("Windows.Media.Internal.AudioPolicyConfig"))
+    }
+    .map_err(|_| "Per-app policy unavailable. Use Windows Volume mixer.")?;
+    apply_roles(
+        &policy_id(device),
+        |role| {
+            let mut id = HSTRING::new();
+            let hr = unsafe { (policy.vtable().get)(policy.as_raw(), pid, eRender, role, &mut id) };
+            // ERROR_NOT_FOUND means there is no persisted override.
+            if hr == HRESULT::from_win32(1168) {
+                return Ok(String::new());
+            }
+            hr.ok()
+                .map_err(|e| format!("Cannot read app policy. {e}"))?;
+            Ok(id.to_string())
+        },
+        |role, id| {
+            let arg = HSTRING::from(id);
+            // The empty HSTRING is a null handle and clears only this role.
+            unsafe {
+                (policy.vtable().set)(
+                    policy.as_raw(),
+                    pid,
+                    eRender,
+                    role,
+                    std::mem::transmute_copy(&arg),
+                )
+            }
+            .ok()
+            .map_err(|e| format!("Windows rejected app policy. {e}"))
+        },
+    )?;
+    Ok("Windows confirmed the output preference. Restart playback if needed.".into())
 }
 
 fn read_session_peaks(enumerator: &IMMDeviceEnumerator) -> BTreeMap<String, VuReading> {
@@ -1267,17 +1384,25 @@ fn toggle_capture_mute_with(enumerator: &IMMDeviceEnumerator) -> Result<MicGuard
         let vol: IAudioEndpointVolume = dev
             .Activate(CLSCTX_ALL, None)
             .map_err(|e| format!("mic endpoint volume unavailable: {e}"))?;
-        let currently_muted = vol.GetMute().map(|b| b.as_bool()).unwrap_or(false);
+        let currently_muted = vol.GetMute().map_err(|e| e.to_string())?.as_bool();
         let next_muted = !currently_muted;
         vol.SetMute(next_muted, null())
             .map_err(|e| format!("SetMute failed: {e}"))?;
+
+        if vol.GetMute().map_err(|e| e.to_string())?.as_bool() != next_muted {
+            return Err("Windows did not confirm mic state".into());
+        }
 
         // If multimedia default capture differs from communications capture, keep both in sync.
         if let Ok(media_dev) = enumerator.GetDefaultAudioEndpoint(eCapture, eMultimedia) {
             let media_id = media_dev.GetId().ok().and_then(|p| take_pwstr(p));
             if media_id != endpoint_id {
                 if let Ok(mvol) = media_dev.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None) {
-                    let _ = mvol.SetMute(next_muted, null());
+                    mvol.SetMute(next_muted, null())
+                        .map_err(|e| e.to_string())?;
+                    if mvol.GetMute().map_err(|e| e.to_string())?.as_bool() != next_muted {
+                        return Err("Check the multimedia mic state".into());
+                    }
                 }
             }
         }
@@ -1347,6 +1472,30 @@ fn query_process_image_name(pid: u32) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn app_output_rolls_back_partial_writes_and_checks_readback() {
+        use std::cell::RefCell;
+        let roles = RefCell::new(["a".to_owned(), "b".to_owned()]);
+        let read = |role: ERole| Ok(roles.borrow()[role.0 as usize].clone());
+        assert!(apply_roles("c", read, |role, id| {
+            if role == eConsole {
+                return Err("denied".into());
+            }
+            roles.borrow_mut()[role.0 as usize] = id.to_owned();
+            Ok(())
+        })
+        .is_err());
+        assert_eq!(*roles.borrow(), ["a", "b"]);
+        assert!(apply_roles("c", read, |_, _| Ok(())).is_err());
+        assert!(apply_roles("", read, |role, id| {
+            roles.borrow_mut()[role.0 as usize] = id.into();
+            Ok(())
+        })
+        .is_ok());
+        assert_eq!(*roles.borrow(), ["", ""]);
+        assert!(policy_id(None).is_empty());
+    }
 
     #[test]
     fn vu_polling_is_strictly_zero_cpu_when_panel_closed() {

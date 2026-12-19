@@ -117,11 +117,12 @@ impl HardwareDomain {
         match feature {
             FeatureId::F03AudioStudio if !enabled => self.audio.set_panel_open(false),
             FeatureId::F09MonitorStudio if !enabled => {
+                self.monitors.cancel_writes();
                 self.monitors
                     .restore_night_shift(self.apply_hardware_side_effects);
             }
             FeatureId::F13SystemTrayHub if !enabled => self.tray.set_open(false),
-            FeatureId::F39AudioCodecGuard => self.codec_guard.set_a2dp_stereo_lock(enabled),
+            FeatureId::F39AudioCodecGuard if !enabled => self.codec_guard.arm(None),
             FeatureId::F45GlintAcoustics => self.acoustics.set_enabled(enabled),
             FeatureId::F48MediaVisualizer => self.visualizer.set_enabled(enabled),
             _ => {}
@@ -143,9 +144,7 @@ impl HardwareDomain {
         self.in_voice_call = in_voice_call;
         self.acoustics
             .set_suppression_context(in_voice_call, gaming_yield, presentation_mode);
-        let playing = self.visualizer.should_capture() || self.visualizer.current_frame().active;
-        self.visualizer
-            .set_playback_and_gates(playing, reduce_motion, gaming_yield);
+        self.visualizer.update_gates(reduce_motion, gaming_yield);
     }
 
     fn handle_custom(
@@ -235,9 +234,12 @@ impl HardwareDomain {
                 "restore_gamma" => {
                     self.monitors
                         .restore_night_shift(self.apply_hardware_side_effects);
+                    if let Some(error) = self.monitors.gamma_error.clone() {
+                        return ActionOutcome::rejected(feature, error);
+                    }
                     ActionOutcome::handled(
                         feature,
-                        "Restored original display gamma ramp",
+                        "No pending display gamma changes",
                         DirtyFlags::DISPLAYS,
                     )
                 }
@@ -255,11 +257,13 @@ impl HardwareDomain {
                         return ActionOutcome::rejected(feature, "invalid contrast percentage");
                     };
                     if self.apply_hardware_side_effects {
-                        self.monitors.set_contrast(mon_id.trim(), pct.min(100));
+                        if let Err(err) = self.monitors.set_contrast(mon_id.trim(), pct.min(100)) {
+                            return ActionOutcome::rejected(feature, err);
+                        }
                     }
                     ActionOutcome::handled(
                         feature,
-                        format!("Contrast set to {}% on {}", pct.min(100), mon_id.trim()),
+                        format!("Contrast request · {}% on {}", pct.min(100), mon_id.trim()),
                         DirtyFlags::DISPLAYS,
                     )
                 }
@@ -333,7 +337,7 @@ impl HardwareDomain {
                     self.codec_guard.set_a2dp_stereo_lock(true);
                     ActionOutcome::handled(
                         feature,
-                        "Bluetooth Hi-Fi Stereo A2DP Lock enabled",
+                        "Stereo preferred · choose a call mic in Codec Guard",
                         DirtyFlags::AUDIO,
                     )
                 }
@@ -341,21 +345,24 @@ impl HardwareDomain {
                     self.codec_guard.set_a2dp_stereo_lock(false);
                     ActionOutcome::handled(
                         feature,
-                        "Bluetooth Hi-Fi Stereo A2DP Lock disabled",
+                        "Stereo preference off · automatic switching stopped",
                         DirtyFlags::AUDIO,
                     )
                 }
                 "enforce" => {
-                    let actions = if self.apply_hardware_side_effects {
-                        self.codec_guard.enforce_live()
-                    } else {
-                        Vec::new()
-                    };
-                    ActionOutcome::handled(
-                        feature,
-                        format!("A2DP Codec Guard checked ({} actions)", actions.len()),
-                        DirtyFlags::AUDIO,
-                    )
+                    if !self.apply_hardware_side_effects {
+                        return ActionOutcome::handled(
+                            feature,
+                            "Simulated guard check",
+                            DirtyFlags::NONE,
+                        );
+                    }
+                    match self.codec_guard.enforce_live(
+                        self.in_voice_call || audio_studio::capture_in_use().unwrap_or(true),
+                    ) {
+                        Ok(msg) => ActionOutcome::handled(feature, msg, DirtyFlags::AUDIO),
+                        Err(err) => ActionOutcome::rejected(feature, err),
+                    }
                 }
                 _ => {
                     ActionOutcome::rejected(feature, format!("unknown Codec Guard command `{cmd}`"))
@@ -370,7 +377,8 @@ impl HardwareDomain {
                         .as_str()
                     {
                         "pin" => acoustics::UiSoundCue::Pin,
-                        "capture" => acoustics::UiSoundCue::Capture,
+                        "error" => acoustics::UiSoundCue::Error,
+                        "close" | "capture" => acoustics::UiSoundCue::Capture,
                         "complete" => acoustics::UiSoundCue::Complete,
                         _ => acoustics::UiSoundCue::Snap,
                     };
@@ -381,7 +389,7 @@ impl HardwareDomain {
                     ActionOutcome::handled(
                         feature,
                         if played {
-                            format!("Played Glint Glass cue {cue:?}")
+                            format!("Queued Glint Glass cue {cue:?}")
                         } else {
                             "Acoustics muted or disabled".into()
                         },
@@ -430,6 +438,13 @@ impl HardwareDomain {
             },
             FeatureId::F48MediaVisualizer => match cmd.as_str() {
                 "media_playing" => {
+                    if !self.apply_hardware_side_effects {
+                        return ActionOutcome::handled(
+                            feature,
+                            "Simulated media playback",
+                            DirtyFlags::CENTER_PILL,
+                        );
+                    }
                     self.visualizer.set_playback_and_gates(
                         true,
                         self.reduce_motion,
@@ -481,7 +496,14 @@ impl FeatureRuntime for HardwareDomain {
                     );
                 }
                 let muted = if self.apply_hardware_side_effects {
-                    self.audio.toggle_mic_guard().muted
+                    let state = self.audio.toggle_mic_guard();
+                    if !state.applied_to_hardware {
+                        return ActionOutcome::rejected(
+                            FeatureId::F03AudioStudio,
+                            "Mic update unconfirmed. Check Windows Sound.",
+                        );
+                    }
+                    state.muted
                 } else {
                     !self.audio.mic_muted()
                 };
@@ -503,7 +525,11 @@ impl FeatureRuntime for HardwareDomain {
                     );
                 }
                 let detail = if self.apply_hardware_side_effects {
-                    self.audio.route_app_audio(*pid, device_id).detail
+                    let result = self.audio.route_app_audio(*pid, device_id);
+                    if !result.applied_native {
+                        return ActionOutcome::rejected(FeatureId::F03AudioStudio, result.detail);
+                    }
+                    result.detail
                 } else {
                     self.audio
                         .routing_matrix_mut()
@@ -520,7 +546,11 @@ impl FeatureRuntime for HardwareDomain {
                     );
                 }
                 let msg = if self.apply_hardware_side_effects {
-                    self.audio.switch_default_device(device_id).detail
+                    let result = self.audio.switch_default_device(device_id);
+                    if !result.applied_native {
+                        return ActionOutcome::rejected(FeatureId::F03AudioStudio, result.detail);
+                    }
+                    result.detail
                 } else {
                     format!("Simulated default audio device switch to {device_id}")
                 };
@@ -532,13 +562,20 @@ impl FeatureRuntime for HardwareDomain {
             } => {
                 let pct = (*percent).min(100);
                 let count = if self.apply_hardware_side_effects {
-                    self.monitors.set_brightness(monitor_id, pct).len()
+                    match self.monitors.set_brightness(monitor_id, pct) {
+                        Ok(count) => count,
+                        Err(err) => {
+                            return ActionOutcome::rejected(FeatureId::F09MonitorStudio, err)
+                        }
+                    }
                 } else {
                     1
                 };
                 ActionOutcome::handled(
                     FeatureId::F09MonitorStudio,
-                    format!("Brightness set to {pct}% across {count} monitor(s)"),
+                    format!(
+                        "Queued {pct}% brightness for {count} display(s) · check Monitor Studio"
+                    ),
                     DirtyFlags::DISPLAYS,
                 )
             }
@@ -548,20 +585,25 @@ impl FeatureRuntime for HardwareDomain {
             } => {
                 let src = ddcci::MonitorInputSource::from_vcp_code(*vcp_code);
                 if self.apply_hardware_side_effects {
-                    self.monitors.set_input_source(monitor_id, *vcp_code);
+                    if let Err(err) = self.monitors.set_input_source(monitor_id, *vcp_code) {
+                        return ActionOutcome::rejected(FeatureId::F09MonitorStudio, err);
+                    }
                 }
                 ActionOutcome::handled(
                     FeatureId::F09MonitorStudio,
-                    format!("Switched {monitor_id} input to {}", src.label()),
+                    format!("Queued {monitor_id} input switch to {}", src.label()),
                     DirtyFlags::DISPLAYS,
                 )
             }
             SuiteAction::SetNightShiftKelvin { kelvin } => {
                 let clamped =
                     (*kelvin).clamp(ddcci::MIN_NIGHT_SHIFT_KELVIN, ddcci::MAX_NIGHT_SHIFT_KELVIN);
-                let _ = self
+                if let Err(err) = self
                     .monitors
-                    .set_night_shift_kelvin(clamped, self.apply_hardware_side_effects);
+                    .set_night_shift_kelvin(clamped, self.apply_hardware_side_effects)
+                {
+                    return ActionOutcome::rejected(FeatureId::F09MonitorStudio, err);
+                }
                 ActionOutcome::handled(
                     FeatureId::F09MonitorStudio,
                     format!("Circadian Night Shift set to {clamped}K"),
@@ -731,6 +773,8 @@ impl FeatureRuntime for HardwareDomain {
 
         let f09 = if !self.is_feature_enabled(FeatureId::F09MonitorStudio) {
             FeatureHealth::disabled(FeatureId::F09MonitorStudio, "Monitor Studio disabled")
+        } else if let Some(error) = &self.monitors.gamma_error {
+            FeatureHealth::ready(FeatureId::F09MonitorStudio, error.clone())
         } else if self.monitors.night_shift().enabled {
             FeatureHealth::active(
                 FeatureId::F09MonitorStudio,
@@ -774,8 +818,8 @@ impl FeatureRuntime for HardwareDomain {
             FeatureHealth::ready(
                 FeatureId::F32NetworkVpnSwitcher,
                 format!(
-                    "DNS={}, {} VPNs",
-                    self.network.active_dns_preset().id(),
+                    "{} adapters · {} VPNs",
+                    self.network.adapters().len(),
                     self.network.vpns().len()
                 ),
             )
@@ -783,16 +827,19 @@ impl FeatureRuntime for HardwareDomain {
 
         let f39 = if !self.is_feature_enabled(FeatureId::F39AudioCodecGuard) {
             FeatureHealth::disabled(FeatureId::F39AudioCodecGuard, "BT A2DP Guard disabled")
-        } else if self.codec_guard.is_a2dp_stereo_lock_enabled() {
+        } else if self.codec_guard.approved_mic().is_some() {
             FeatureHealth::active(
                 FeatureId::F39AudioCodecGuard,
                 format!(
-                    "A2DP Stereo Lock armed ({} mitigations)",
+                    "Communications mic guard armed ({} changes)",
                     self.codec_guard.mitigations_applied()
                 ),
             )
         } else {
-            FeatureHealth::ready(FeatureId::F39AudioCodecGuard, "A2DP Lock standby")
+            FeatureHealth::ready(
+                FeatureId::F39AudioCodecGuard,
+                "Choose an alternative mic to arm Codec Guard",
+            )
         };
 
         let f45 = if !self.acoustics.config().enabled {
@@ -822,13 +869,10 @@ impl FeatureRuntime for HardwareDomain {
                 FeatureId::F48MediaVisualizer,
                 "Yielded (Gaming / Reduce Motion, 0% CPU)",
             )
-        } else if self.visualizer.is_running() {
-            FeatureHealth::active(
-                FeatureId::F48MediaVisualizer,
-                "WASAPI Loopback 256-pt FFT active",
-            )
+        } else if self.visualizer.is_running() && self.visualizer.current_frame().active {
+            FeatureHealth::active(FeatureId::F48MediaVisualizer, self.visualizer.status())
         } else {
-            FeatureHealth::ready(FeatureId::F48MediaVisualizer, "Paused (0% CPU)")
+            FeatureHealth::ready(FeatureId::F48MediaVisualizer, self.visualizer.status())
         };
 
         vec![f03, f09, f13, f32, f39, f45, f48]

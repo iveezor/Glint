@@ -185,7 +185,7 @@ impl MaterialFamily {
             },
             Self::LiquidGlass => ThemeTokens {
                 optics: OpticalTokens {
-                    frost_sigma: 28.0,
+                    frost_sigma: 7.5,
                     specular_rim_opacity: 0.48,
                     corner_radius_scale: 1.12,
                     dock_scale: 1.02,

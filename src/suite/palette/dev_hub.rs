@@ -515,12 +515,12 @@ pub fn copy_url(port: u16) -> Result<String, String> {
 
 /// Writes UTF-16 text (`CF_UNICODETEXT`) to the native Windows clipboard safely.
 pub fn copy_text_to_clipboard(text: &str) -> Result<(), String> {
+    if text.is_empty() || text.contains('\0') {
+        return Err("Cannot copy empty or binary text".into());
+    }
     let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
     let byte_len = wide.len() * size_of::<u16>();
     unsafe {
-        OpenClipboard(None).map_err(|e| format!("OpenClipboard failed: {e}"))?;
-        let _clip_guard = ClipboardGuard;
-        let _ = EmptyClipboard();
         let hmem =
             GlobalAlloc(GMEM_MOVEABLE, byte_len).map_err(|e| format!("GlobalAlloc failed: {e}"))?;
         let mut mem_guard = GlobalMemGuard::new(hmem);
@@ -532,6 +532,11 @@ pub fn copy_text_to_clipboard(text: &str) -> Result<(), String> {
             let _lock_guard = GlobalLockGuard(hmem);
             ptr::copy_nonoverlapping(wide.as_ptr().cast::<u8>(), dst.cast::<u8>(), byte_len);
         }
+        let owner = windows::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow();
+        OpenClipboard((!owner.is_invalid()).then_some(owner))
+            .map_err(|e| format!("OpenClipboard failed: {e}"))?;
+        let _clip_guard = ClipboardGuard;
+        EmptyClipboard().map_err(|e| format!("EmptyClipboard failed: {e}"))?;
         SetClipboardData(CF_UNICODETEXT_FMT, Some(HANDLE(hmem.0)))
             .map_err(|e| format!("SetClipboardData failed: {e}"))?;
         // Ownership of `hmem` transfers to the Windows clipboard once SetClipboardData succeeds.

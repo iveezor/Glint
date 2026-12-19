@@ -1006,9 +1006,8 @@ impl ColorRulerController {
             return Err("Color Picker & Ruler is disabled".into());
         }
         if execute_win32 {
-            if let Ok(frame) = capture_screen_freeze(CaptureRegion::VirtualDesktop) {
-                self.cached_frame = Some(frame.image);
-            }
+            self.dismiss();
+            self.cached_frame = Some(capture_screen_freeze(CaptureRegion::VirtualDesktop)?.image);
         }
         self.mode = ColorRulerMode::ColorPicker;
         Ok(format!(
@@ -1022,9 +1021,8 @@ impl ColorRulerController {
             return Err("Color Picker & Ruler is disabled".into());
         }
         if execute_win32 {
-            if let Ok(frame) = capture_screen_freeze(CaptureRegion::VirtualDesktop) {
-                self.cached_frame = Some(frame.image);
-            }
+            self.dismiss();
+            self.cached_frame = Some(capture_screen_freeze(CaptureRegion::VirtualDesktop)?.image);
         }
         self.mode = ColorRulerMode::PixelRuler;
         Ok("Smart Edge-Snapping Pixel Ruler active".into())
@@ -1070,6 +1068,9 @@ impl ColorRulerController {
 
     pub fn dismiss(&mut self) {
         self.mode = ColorRulerMode::Idle;
+        self.cached_frame = None;
+        self.last_sample = None;
+        self.last_measurement = None;
     }
 }
 

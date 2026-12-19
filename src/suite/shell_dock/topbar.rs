@@ -173,9 +173,15 @@ impl AppBarHandle {
         }
         let desired_h = desired_rect_px.height().max(20);
         unsafe {
-            let _ = SHAppBarMessage(ABM_QUERYPOS, &mut abd);
+            if SHAppBarMessage(ABM_QUERYPOS, &mut abd) == 0 {
+                SHAppBarMessage(ABM_REMOVE, &mut abd);
+                return None;
+            }
             abd.rc.bottom = abd.rc.top + desired_h;
-            let _ = SHAppBarMessage(ABM_SETPOS, &mut abd);
+            if SHAppBarMessage(ABM_SETPOS, &mut abd) == 0 {
+                SHAppBarMessage(ABM_REMOVE, &mut abd);
+                return None;
+            }
         }
         Some(Self {
             hwnd_raw: hwnd.0 as isize,
@@ -202,9 +208,17 @@ impl AppBarHandle {
             ..Default::default()
         };
         unsafe {
-            let _ = SHAppBarMessage(ABM_QUERYPOS, &mut abd);
+            if SHAppBarMessage(ABM_QUERYPOS, &mut abd) == 0 {
+                return self.last_rect;
+            }
             abd.rc.bottom = abd.rc.top + desired_h;
-            let _ = SHAppBarMessage(ABM_SETPOS, &mut abd);
+            // Other appbars also receive ABN_POSCHANGED after ABM_SETPOS.
+            // Do not create a notification loop between displays.
+            if RectPx::from_win32(abd.rc) == self.last_rect
+                || SHAppBarMessage(ABM_SETPOS, &mut abd) == 0
+            {
+                return self.last_rect;
+            }
         }
         self.last_rect = RectPx::from_win32(abd.rc);
         self.last_rect

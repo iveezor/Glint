@@ -456,6 +456,10 @@ pub struct AudioCodecGuardController {
     active_headset_id: Option<String>,
     last_decision: CodecGuardDecision,
     mitigations_applied: u64,
+    // Automatic changes require a session-local, explicit choice of microphone.
+    approved_mic: Option<String>,
+    previous_mic: Option<(String, String)>,
+    pub(crate) status: String,
 }
 
 impl Default for AudioCodecGuardController {
@@ -483,6 +487,9 @@ impl AudioCodecGuardController {
             active_headset_id: None,
             last_decision: CodecGuardDecision::Idle,
             mitigations_applied: 0,
+            approved_mic: None,
+            previous_mic: None,
+            status: String::new(),
         }
     }
 
@@ -498,6 +505,8 @@ impl AudioCodecGuardController {
         self.store.a2dp_stereo_lock_enabled = enabled;
         if !enabled {
             self.last_decision = CodecGuardDecision::Disabled;
+            self.approved_mic = None;
+            self.status.clear();
         }
         if let Some(path) = &self.profile_path {
             let _ = self.store.save_to(path);
@@ -628,47 +637,100 @@ impl AudioCodecGuardController {
         actions
     }
 
-    /// Probes live Core Audio endpoints, reconciles profiles, and applies any A2DP lock /
-    /// headset auto-switch changes through `IPolicyConfig`.
-    pub fn enforce_live(&mut self) -> Vec<ProfileSwitchAction> {
+    pub(crate) fn approved_mic(&self) -> Option<&str> {
+        self.approved_mic.as_deref()
+    }
+
+    pub(crate) fn arm(&mut self, id: Option<String>) {
+        self.approved_mic = id;
+        self.status.clear();
+    }
+
+    pub(crate) fn can_restore(&self) -> bool {
+        self.previous_mic.is_some()
+    }
+
+    pub(crate) fn restore(&mut self) -> Result<String, String> {
+        self.arm(None);
+        let (previous, assigned) = self
+            .previous_mic
+            .as_ref()
+            .ok_or("No previous communications microphone")?;
+        Self::switch_checked(assigned, previous)?;
+        self.previous_mic = None;
+        Ok("Previous Windows communications mic confirmed".into())
+    }
+
+    fn switch_checked(current: &str, target: &str) -> Result<(), String> {
+        let (_, inputs) = audio_studio::probe_live_endpoints(false);
+        if !inputs
+            .iter()
+            .any(|ep| ep.is_default_communications && ep.id == current)
+            || !inputs.iter().any(|ep| ep.id == target)
+        {
+            return Err("Microphones changed or disconnected".into());
+        }
+        if !audio_studio::mic_available(current) || !audio_studio::mic_available(target) {
+            return Err("Mic muted or unavailable. No change.".into());
+        }
+        audio_studio::set_default_endpoint(target, EndpointRole::Communications)?;
+        let (_, after) = audio_studio::probe_live_endpoints(false);
+        if !after
+            .iter()
+            .any(|ep| ep.is_default_communications && ep.id == target)
+        {
+            return Err("Windows did not confirm the communications mic".into());
+        }
+        Ok(())
+    }
+
+    /// Only the Windows communications default may change. Never enable, unmute,
+    /// or disable a device, or change the multimedia input or output.
+    pub(crate) fn enforce_live(&mut self, mic_in_use: bool) -> Result<String, String> {
+        let approved = self
+            .approved_mic
+            .as_deref()
+            .ok_or("Select a microphone in Codec Guard first")?;
         let (outputs, inputs) = audio_studio::probe_live_endpoints(false);
-        let actions = self.reconcile_topology(&outputs, &inputs);
-        for action in &actions {
-            match action {
-                ProfileSwitchAction::SwitchOutput {
-                    device_id,
-                    restore_volume,
-                    ..
-                } => {
-                    let _ = audio_studio::set_default_endpoint_all_roles(device_id);
-                    if let Some(vol) = restore_volume {
-                        let mut studio = audio_studio::AudioStudioController::new();
-                        let _ = studio.set_endpoint_volume(device_id, *vol);
-                    }
+        self.last_decision = evaluate_codec_guard(
+            &outputs,
+            &inputs,
+            Some(approved),
+            self.is_a2dp_stereo_lock_enabled(),
+        );
+        if mic_in_use {
+            return Ok("On hold while microphone is in use".into());
+        }
+        match &self.last_decision {
+            CodecGuardDecision::Disabled => Err("Stereo preference disabled".into()),
+            CodecGuardDecision::Idle => Ok("Waiting for a Bluetooth stereo output".into()),
+            CodecGuardDecision::AlreadyProtected {
+                active_mic_name, ..
+            } => Ok(format!("Communications mic · {active_mic_name}")),
+            CodecGuardDecision::NoAlternativeMic { .. } => {
+                Err("No alternative microphone available".into())
+            }
+            CodecGuardDecision::RerouteCommsMic {
+                hfp_mic_id,
+                target_mic_id,
+                target_mic_name,
+                ..
+            } => {
+                if approved != target_mic_id {
+                    return Err("Selected mic unavailable. Other inputs unchanged.".into());
                 }
-                ProfileSwitchAction::RerouteCommsMic {
-                    target_mic_id,
-                    also_switch_console,
-                    ..
-                } => {
-                    if audio_studio::set_default_endpoint(
-                        target_mic_id,
-                        EndpointRole::Communications,
-                    )
-                    .is_ok()
-                    {
-                        self.mitigations_applied = self.mitigations_applied.saturating_add(1);
-                    }
-                    if *also_switch_console {
-                        let _ = audio_studio::set_default_endpoint(
-                            target_mic_id,
-                            EndpointRole::Console,
-                        );
-                    }
+                if !inputs
+                    .iter()
+                    .any(|ep| ep.id == *hfp_mic_id && ep.is_default_communications)
+                {
+                    return Ok("Hands-free input is not the communications default".into());
                 }
+                Self::switch_checked(hfp_mic_id, target_mic_id)?;
+                self.previous_mic = Some((hfp_mic_id.clone(), target_mic_id.clone()));
+                self.mitigations_applied = self.mitigations_applied.saturating_add(1);
+                Ok(format!("Confirmed communications mic · {target_mic_name}"))
             }
         }
-        actions
     }
 }
 
@@ -703,6 +765,17 @@ mod tests {
             is_default_communications: def_comms,
             vu: VuReading::zero(),
         }
+    }
+
+    #[test]
+    fn saved_preference_cannot_authorize_live_mic_changes() {
+        let mut guard = AudioCodecGuardController::with_store(Default::default());
+        assert!(guard.approved_mic().is_none());
+        assert!(guard.enforce_live(false).is_err());
+        guard.arm(Some("manual".into()));
+        guard.set_a2dp_stereo_lock(false);
+        guard.set_a2dp_stereo_lock(true);
+        assert!(guard.approved_mic().is_none());
     }
 
     #[test]

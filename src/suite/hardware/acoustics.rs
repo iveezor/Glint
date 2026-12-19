@@ -14,9 +14,12 @@ use crate::suite::hardware::audio_studio::ComGuard;
 use serde::{Deserialize, Serialize};
 use std::{
     f32::consts::{FRAC_PI_4, TAU},
-    sync::mpsc::{self, Receiver, Sender},
+    sync::{
+        mpsc::{self, Receiver, Sender},
+        Arc, Mutex,
+    },
     thread::{self, JoinHandle},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use windows::{
     core::GUID,
@@ -48,6 +51,8 @@ pub enum UiSoundCue {
     Capture,
     /// Focus timer / transfer complete (#25, #33) — ascending nightfall triad.
     Complete,
+    /// A short descending interval for a rejected action.
+    Error,
 }
 
 /// Mechanical keyboard switch acoustic profiles ("Klack" opt-in mode).
@@ -242,6 +247,7 @@ pub fn synthesize_ui_cue(cue: UiSoundCue, volume: f32, pan: f32) -> StereoPcm {
         UiSoundCue::Pin => 0.042,
         UiSoundCue::Capture => 0.024,
         UiSoundCue::Complete => 0.140,
+        UiSoundCue::Error => 0.092,
     };
     let n = (duration_s * sr_f).round() as usize;
     let mut frames = Vec::with_capacity(n);
@@ -287,6 +293,15 @@ pub fn synthesize_ui_cue(cue: UiSoundCue, volume: f32, pan: f32) -> StereoPcm {
                     0.0
                 };
                 click + body + settle
+            }
+            UiSoundCue::Error => {
+                let (frequency, dt) = if t < 0.038 {
+                    (660., t)
+                } else {
+                    (440., t - 0.038)
+                };
+                let env = (dt / 0.002).min(1.) * (-dt / 0.010).exp();
+                (TAU * frequency * dt).sin() * env * 0.22
             }
             UiSoundCue::Complete => {
                 // Gentle ascending triad (A5 880Hz -> C#6 1108.7Hz -> E6 1318.5Hz).
@@ -416,7 +431,10 @@ enum PlaybackMsg {
     Shutdown,
 }
 
+type PlaybackStatus = Arc<Mutex<Option<String>>>;
+
 struct WasapiPlaybackWorker {
+    last_error: PlaybackStatus,
     tx: Sender<PlaybackMsg>,
     join: Option<JoinHandle<()>>,
 }
@@ -424,13 +442,16 @@ struct WasapiPlaybackWorker {
 impl WasapiPlaybackWorker {
     fn spawn() -> Option<Self> {
         let (tx, rx) = mpsc::channel();
+        let last_error = PlaybackStatus::default();
+        let report = last_error.clone();
         let join = thread::Builder::new()
             .name("glint-acoustics-wasapi".into())
-            .spawn(move || playback_worker_loop(rx))
+            .spawn(move || playback_worker_loop(rx, report))
             .ok()?;
         Some(Self {
             tx,
             join: Some(join),
+            last_error,
         })
     }
 
@@ -448,7 +469,7 @@ impl Drop for WasapiPlaybackWorker {
     }
 }
 
-fn playback_worker_loop(rx: Receiver<PlaybackMsg>) {
+fn playback_worker_loop(rx: Receiver<PlaybackMsg>, report: PlaybackStatus) {
     let _com = ComGuard::enter();
     while let Ok(msg) = rx.recv() {
         match msg {
@@ -466,9 +487,12 @@ fn playback_worker_loop(rx: Receiver<PlaybackMsg>) {
                         }
                     }
                 }
-                let _ = play_pcm_wasapi_once(&latest);
                 if stop {
                     break;
+                }
+                let result = play_pcm_wasapi_once(&latest);
+                if let Ok(mut status) = report.lock() {
+                    *status = result.err();
                 }
             }
         }
@@ -514,8 +538,12 @@ fn play_pcm_wasapi_once(pcm: &StereoPcm) -> Result<(), String> {
 
         client.Start().map_err(|e| e.to_string())?;
         let mut cursor = 0usize;
+        let start = Instant::now();
         while cursor < resampled.len() {
-            let padding = client.GetCurrentPadding().unwrap_or(0) as usize;
+            if start.elapsed() > Duration::from_secs(1) {
+                return Err("Audio output stalled".into());
+            }
+            let padding = client.GetCurrentPadding().map_err(|e| e.to_string())? as usize;
             let avail = buf_frames.saturating_sub(padding);
             if avail == 0 {
                 thread::sleep(Duration::from_millis(2));
@@ -672,6 +700,9 @@ impl AcousticsController {
     pub fn set_volume(&mut self, volume: f32) {
         if volume.is_finite() {
             self.config.volume = volume.clamp(0.0, 1.0);
+            if self.is_suppressed() {
+                self.worker = None;
+            }
         }
     }
 
@@ -684,6 +715,9 @@ impl AcousticsController {
         self.in_voice_call = in_voice_call;
         self.gaming_yield_active = gaming_yield_active;
         self.presentation_mode = presentation_mode;
+        if self.is_suppressed() {
+            self.worker = None;
+        }
     }
 
     /// True whenever acoustics must remain silent (disabled, call active, gaming yield, or presentation).
@@ -698,6 +732,10 @@ impl AcousticsController {
             return true;
         }
         false
+    }
+
+    pub(crate) fn last_error(&self) -> Option<String> {
+        self.worker.as_ref()?.last_error.lock().ok()?.clone()
     }
 
     pub fn has_active_worker(&self) -> bool {
@@ -724,8 +762,9 @@ impl AcousticsController {
             if self.worker.is_none() {
                 self.worker = WasapiPlaybackWorker::spawn();
             }
-            if let Some(worker) = &self.worker {
-                let _ = worker.send(pcm.clone());
+            if !self.worker.as_ref()?.send(pcm.clone()) {
+                self.worker = None;
+                return None;
             }
         }
         Some(pcm)
@@ -800,6 +839,7 @@ mod tests {
             UiSoundCue::Pin,
             UiSoundCue::Capture,
             UiSoundCue::Complete,
+            UiSoundCue::Error,
         ] {
             let pcm = synthesize_ui_cue(cue, 0.4, 0.0);
             assert_eq!(pcm.sample_rate, SYNTH_SAMPLE_RATE);

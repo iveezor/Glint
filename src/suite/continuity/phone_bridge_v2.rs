@@ -1228,6 +1228,7 @@ pub struct MirroredNotificationRecord {
 /// Stateful controller for #12 Phone Bridge 2.0.
 #[derive(Clone, Debug)]
 pub struct PhoneBridgeV2 {
+    browser_status: Option<(&'static str, bool)>,
     telemetry: Option<PairedDeviceTelemetry>,
     pub clipboard: UniversalClipboardSync,
     notifications: VecDeque<MirroredNotificationRecord>,
@@ -1250,6 +1251,7 @@ impl PhoneBridgeV2 {
     pub fn new() -> Self {
         let host = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "glint-pc".to_owned());
         Self {
+            browser_status: None,
             telemetry: None,
             clipboard: UniversalClipboardSync::new(),
             notifications: VecDeque::with_capacity(MAX_MIRRORED_NOTIFICATIONS),
@@ -1268,7 +1270,16 @@ impl PhoneBridgeV2 {
     }
 
     pub fn is_paired_connected(&self) -> bool {
-        self.telemetry.as_ref().is_some_and(|t| t.connected)
+        self.browser_status.map_or_else(
+            || self.telemetry.as_ref().is_some_and(|t| t.connected),
+            |(_, online)| online,
+        )
+    }
+
+    /// The local browser transport does not provide battery or signal
+    /// telemetry. Keep its real connection state separate from those values.
+    pub(crate) fn set_browser_status(&mut self, status: &'static str, online: bool) {
+        self.browser_status = Some((status, online));
     }
 
     pub fn mdns_descriptor(&self) -> &MdnsServiceDescriptor {
@@ -1478,6 +1489,9 @@ impl PhoneBridgeV2 {
     }
 
     pub fn summary(&self) -> String {
+        if let Some((status, _)) = self.browser_status {
+            return status.into();
+        }
         match &self.telemetry {
             Some(t) if t.connected => format!(
                 "{} · {} · {} ({})",

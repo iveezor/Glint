@@ -96,10 +96,10 @@ impl VaultsDomain {
         }
     }
 
-    /// Loads persisted encrypted Clipboard Vault, Emoji preferences, Snippets, and Hotkey Remaps.
+    /// Load the encrypted vault separately on explicit #2 opt-in.
     pub fn load_or_default() -> Self {
         Self {
-            clipboard: ClipboardVault::load_or_default(),
+            clipboard: ClipboardVault::new(),
             emoji: EmojiStudio::load_or_default(),
             snippets: SnippetEngine::load_or_default(),
             hotkeys: HotkeyRemapper::load_or_default(),
@@ -130,9 +130,15 @@ impl VaultsDomain {
     fn set_feature_enabled(&mut self, feature: FeatureId, enabled: bool) -> ActionOutcome {
         match feature {
             FeatureId::F02ClipboardVault => {
-                self.clipboard.enabled = enabled;
-                if !enabled {
-                    self.clipboard.is_open = false;
+                if let Err(error) = self.clipboard.set_capture(enabled, self.execute_win32) {
+                    if enabled {
+                        return ActionOutcome::rejected(feature, error.to_string());
+                    }
+                    return ActionOutcome::handled(
+                        feature,
+                        format!("Capture off. Clipboard changes could not be saved ({error})"),
+                        DirtyFlags::CLIPBOARD | DirtyFlags::SUITE_CONFIG,
+                    );
                 }
                 ActionOutcome::handled(
                     feature,
@@ -199,6 +205,9 @@ impl VaultsDomain {
         command: &str,
         payload: Option<&str>,
     ) -> ActionOutcome {
+        if feature == FeatureId::F02ClipboardVault && !self.clipboard.enabled {
+            return ActionOutcome::rejected(feature, "Clipboard Vault is disabled");
+        }
         let cmd = command.trim().to_ascii_lowercase();
         let now_ms = clipboard_vault::now_epoch_ms();
         match (feature, cmd.as_str()) {
@@ -576,15 +585,7 @@ impl FeatureRuntime for VaultsDomain {
             SuiteAction::OpenFeature { feature } if OWNED_FEATURES.contains(feature) => {
                 match *feature {
                     FeatureId::F02ClipboardVault => {
-                        self.clipboard.is_open = true;
-                        ActionOutcome::handled(
-                            *feature,
-                            format!(
-                                "opened Clipboard Vault ({} items)",
-                                self.clipboard.items.len()
-                            ),
-                            DirtyFlags::CLIPBOARD,
-                        )
+                        self.handle_action(&SuiteAction::OpenClipboardVault { filter: None })
                     }
                     FeatureId::F15EmojiPicker => {
                         self.emoji.open(None, None);
@@ -645,7 +646,9 @@ impl FeatureRuntime for VaultsDomain {
     }
 
     fn health_report(&self) -> Vec<FeatureHealth> {
-        let f02 = if !self.clipboard.enabled {
+        let f02 = if let Some(error) = self.clipboard.persistence_error() {
+            FeatureHealth::degraded(FeatureId::F02ClipboardVault, error)
+        } else if !self.clipboard.enabled {
             FeatureHealth::disabled(FeatureId::F02ClipboardVault, "Clipboard Vault disabled")
         } else if self.clipboard.is_open {
             FeatureHealth::active(
@@ -760,7 +763,17 @@ mod tests {
         assert_eq!(health[1].feature, FeatureId::F15EmojiPicker);
         assert_eq!(health[2].feature, FeatureId::F19TextSnippets);
         assert_eq!(health[3].feature, FeatureId::F38HotkeyRemapper);
-        assert!(health.iter().all(|h| h.status == DomainStatus::Ready));
+        assert_eq!(health[0].status, DomainStatus::Disabled);
+        assert!(health[1..].iter().all(|h| h.status == DomainStatus::Ready));
+        assert!(!domain
+            .handle_action(&SuiteAction::OpenClipboardVault { filter: None })
+            .is_handled());
+        assert!(domain
+            .handle_action(&SuiteAction::SetFeatureEnabled {
+                feature: FeatureId::F02ClipboardVault,
+                enabled: true,
+            })
+            .is_handled());
 
         // Unrelated action returns Unhandled
         assert_eq!(

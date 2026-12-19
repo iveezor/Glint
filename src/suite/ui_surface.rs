@@ -601,7 +601,17 @@ pub fn relative_luminance(argb: u32) -> f32 {
     0.2126 * r + 0.7152 * g + 0.0722 * b
 }
 
-/// Returns high-contrast `(primary_ink, secondary_ink)` guaranteed WCAG AA/AAA against `surface_argb`.
+// Swatches paint directly onto the panel. Keep their colors independent of
+// the currently selected theme, including when previewing a translucent one.
+fn swatch_stops(family: MaterialFamily) -> [(f32, u32); 3] {
+    if family == MaterialFamily::SolarAdaptive {
+        [(0.0, 0xff16_1e34), (0.58, 0xff23_243c), (1.0, 0xff3d_2a2d)]
+    } else {
+        family.default_tokens().for_backdrop(false).surface_stops()
+    }
+}
+
+/// Primary and secondary text colors for the curated material swatches.
 pub fn swatch_inks_for_surface(surface_argb: u32) -> (u32, u32) {
     if relative_luminance(surface_argb) > 0.34 {
         (0xff0f_1726, 0xff36_445a)
@@ -1018,11 +1028,7 @@ fn draw_material(
         hit.push((r, act));
         if let Some(c) = c {
             let t = fam.default_tokens();
-            let stops = if fam == MaterialFamily::SolarAdaptive {
-                [(0.0, 0xff16_1e34), (0.58, 0xff23_243c), (1.0, 0xff3d_2a2d)]
-            } else {
-                t.surface_stops()
-            };
+            let stops = swatch_stops(fam);
             let (swatch_ink, swatch_dim) = swatch_inks_for_surface(stops[1].1);
             c.gradient(r, 12.0, &stops);
             c.border(
@@ -2548,36 +2554,31 @@ mod tests {
     }
 
     #[test]
-    fn material_swatches_meet_wcag_contrast_and_audio_pill_formats_cleanly() {
+    fn material_swatches_meet_wcag_contrast_at_every_stop() {
         fn contrast(a: u32, b: u32) -> f32 {
             let la = relative_luminance(a);
             let lb = relative_luminance(b);
             (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
         }
         for fam in MaterialFamily::ALL {
-            let t = fam.default_tokens();
-            let mid = if fam == MaterialFamily::SolarAdaptive {
-                0xff23_243c
-            } else {
-                t.palette.surface_mid
-            };
-            let (ink, dim) = swatch_inks_for_surface(mid);
-            assert!(
-                contrast(ink, mid) >= 7.0,
-                "{fam:?} primary swatch ink failed WCAG AAA"
-            );
-            assert!(
-                contrast(dim, mid) >= 4.5,
-                "{fam:?} secondary swatch ink failed WCAG AA"
-            );
-            // Liquid Glass must have >= 0.88 opacity so unblurred background text cannot bleed sharply.
-            if fam == MaterialFamily::LiquidGlass {
-                assert!((t.palette.surface_top >> 24) >= 0xe0);
-                assert!((t.palette.surface_mid >> 24) >= 0xe0);
-                assert!((t.palette.surface_bottom >> 24) >= 0xe0);
+            let stops = swatch_stops(fam);
+            let (ink, dim) = swatch_inks_for_surface(stops[1].1);
+            for (pos, surface) in stops {
+                assert_eq!(surface >> 24, 255, "{fam:?} translucent swatch at {pos}");
+                assert!(
+                    contrast(ink, surface) >= 7.0,
+                    "{fam:?} primary swatch ink failed WCAG AAA at {pos}"
+                );
+                assert!(
+                    contrast(dim, surface) >= 4.5,
+                    "{fam:?} secondary swatch ink failed WCAG AA at {pos}"
+                );
             }
         }
+    }
 
+    #[test]
+    fn audio_and_activity_pills_format_cleanly() {
         // Dynamic audio chip width leaves Realtek output name untruncated on wide pills.
         let full = "Speakers (Realtek(R) Audio)";
         let wide_budget = ((644.0f32 - 24.0) / 7.2).floor().max(16.0) as usize;

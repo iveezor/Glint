@@ -568,14 +568,13 @@ impl Pill {
         comp: &Compositor,
         tokens: &crate::theme_studio::ThemeTokens,
     ) -> Result<()> {
-        let clamped = tokens.clamped();
+        let clamped = tokens.clamped().for_backdrop(self.blur_visual.is_some());
         if let Some(vis) = &self.blur_visual {
-            let blur_op = if clamped.optics.frost_sigma <= 0.5 {
-                0.0
-            } else {
+            vis.SetOpacity(if clamped.optics.frost_sigma > 0.0 {
                 1.0
-            };
-            vis.SetOpacity(blur_op)?;
+            } else {
+                0.0
+            })?;
         }
         self.prism_stretch
             .set(clamped.optics.prism_velocity_stretch);

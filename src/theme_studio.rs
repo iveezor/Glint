@@ -498,6 +498,18 @@ impl Default for ThemeTokens {
 }
 
 impl ThemeTokens {
+    /// Keep the chosen tint only over a blurred backdrop. Without blur, sharp
+    /// desktop content would show through the text. Never mutate the preset.
+    pub fn for_backdrop(mut self, has_blur_visual: bool) -> Self {
+        if !has_blur_visual || self.optics.frost_sigma <= 0.5 {
+            self.optics.frost_sigma = 0.0;
+            self.palette.surface_top |= 0xff00_0000;
+            self.palette.surface_mid |= 0xff00_0000;
+            self.palette.surface_bottom |= 0xff00_0000;
+        }
+        self
+    }
+
     pub fn clamped(self) -> Self {
         Self {
             optics: self.optics.clamped(),
@@ -1308,6 +1320,28 @@ fn write_atomic(path: &Path, data: &[u8]) -> Result<(), ThemeError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn liquid_glass_needs_an_active_blur_for_translucency() {
+        let glass = MaterialFamily::LiquidGlass.default_tokens();
+        assert_eq!(glass.for_backdrop(true), glass);
+        for (_, tint) in glass.surface_stops() {
+            assert!((1..255).contains(&(tint >> 24)));
+        }
+        let mut disabled = glass;
+        disabled.optics.frost_sigma = 0.5;
+        for fallback in [glass.for_backdrop(false), disabled.for_backdrop(true)] {
+            assert_eq!(fallback.optics.frost_sigma, 0.0);
+            for ((pos, color), (original_pos, tint)) in fallback
+                .surface_stops()
+                .into_iter()
+                .zip(glass.surface_stops())
+            {
+                assert_eq!(pos, original_pos);
+                assert_eq!(color, tint | 0xff00_0000);
+            }
+        }
+    }
 
     #[test]
     fn all_six_material_families_validate_and_have_distinct_identities() {

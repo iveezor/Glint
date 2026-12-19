@@ -74,11 +74,19 @@ impl HardwareDomain {
             enabled_flags.insert(f, f.meta().enabled_default);
         }
         Self {
-            audio: audio_studio::AudioStudioController::new(),
+            audio: if apply_hardware_side_effects {
+                audio_studio::AudioStudioController::new()
+            } else {
+                audio_studio::AudioStudioController::with_routing(Default::default())
+            },
             monitors: ddcci::MonitorStudioController::new(),
             tray: tray_hub::TrayHubController::new(),
             network: network_vpn::NetworkVpnController::new(),
-            codec_guard: bt_codec::AudioCodecGuardController::new(),
+            codec_guard: if apply_hardware_side_effects {
+                bt_codec::AudioCodecGuardController::new()
+            } else {
+                bt_codec::AudioCodecGuardController::with_store(Default::default())
+            },
             acoustics: acoustics::AcousticsController::new(),
             visualizer: visualizer::VisualizerController::new(),
             enabled_flags,
@@ -494,8 +502,15 @@ impl FeatureRuntime for HardwareDomain {
                         "empty target device_id",
                     );
                 }
-                let res = self.audio.route_app_audio(*pid, device_id);
-                ActionOutcome::handled(FeatureId::F03AudioStudio, res.detail, DirtyFlags::AUDIO)
+                let detail = if self.apply_hardware_side_effects {
+                    self.audio.route_app_audio(*pid, device_id).detail
+                } else {
+                    self.audio
+                        .routing_matrix_mut()
+                        .set_route(*pid, None, device_id.clone());
+                    format!("Simulated routing of PID {pid} to {device_id}")
+                };
+                ActionOutcome::handled(FeatureId::F03AudioStudio, detail, DirtyFlags::AUDIO)
             }
             SuiteAction::SetMasterAudioDevice { device_id } => {
                 if device_id.trim().is_empty() {
@@ -855,6 +870,12 @@ mod tests {
                 device_id: "dev-headphones".into(),
             })
             .is_handled());
+        assert_eq!(
+            domain.audio.routing_matrix().route_for(1234, ""),
+            Some("dev-headphones")
+        );
+        let fresh = HardwareDomain::new_simulated();
+        assert_eq!(fresh.audio.routing_matrix().route_for(1234, ""), None);
         assert!(domain
             .handle_action(&SuiteAction::SetMasterAudioDevice {
                 device_id: "dev-speakers".into(),

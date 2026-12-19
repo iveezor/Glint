@@ -451,6 +451,7 @@ pub fn evaluate_codec_guard(
 /// Stateful controller for Feature #39 Smart Audio Profiles & Bluetooth A2DP/HFP Codec Guard.
 pub struct AudioCodecGuardController {
     store: AudioProfileStore,
+    profile_path: Option<PathBuf>,
     known_output_ids: HashSet<String>,
     active_headset_id: Option<String>,
     last_decision: CodecGuardDecision,
@@ -465,20 +466,19 @@ impl Default for AudioCodecGuardController {
 
 impl AudioCodecGuardController {
     pub fn new() -> Self {
-        let store =
-            AudioProfileStore::load_from(&AudioProfileStore::storage_path()).unwrap_or_default();
+        let path = AudioProfileStore::storage_path();
+        let store = AudioProfileStore::load_from(&path).unwrap_or_default();
         Self {
-            store,
-            known_output_ids: HashSet::new(),
-            active_headset_id: None,
-            last_decision: CodecGuardDecision::Idle,
-            mitigations_applied: 0,
+            profile_path: Some(path),
+            ..Self::with_store(store)
         }
     }
 
+    /// An injected store is in-memory only, including demo and test sessions.
     pub fn with_store(store: AudioProfileStore) -> Self {
         Self {
             store,
+            profile_path: None,
             known_output_ids: HashSet::new(),
             active_headset_id: None,
             last_decision: CodecGuardDecision::Idle,
@@ -499,7 +499,9 @@ impl AudioCodecGuardController {
         if !enabled {
             self.last_decision = CodecGuardDecision::Disabled;
         }
-        let _ = self.store.save_to(&AudioProfileStore::storage_path());
+        if let Some(path) = &self.profile_path {
+            let _ = self.store.save_to(path);
+        }
     }
 
     pub fn is_a2dp_stereo_lock_enabled(&self) -> bool {

@@ -288,6 +288,10 @@ impl AudioStudioController {
     pub fn new() -> Self {
         let routing =
             AppRoutingMatrix::load_from(&AppRoutingMatrix::storage_path()).unwrap_or_default();
+        Self::with_routing(routing)
+    }
+
+    pub(super) fn with_routing(routing: AppRoutingMatrix) -> Self {
         Self {
             panel_open: false,
             noise_gate_enabled: false,
